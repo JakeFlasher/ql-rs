@@ -36,6 +36,7 @@ pub use suites::qccp_clearing_frtb_bnb::*;
 pub use suites::regulatory_ecl::*;
 pub use suites::sa_cva_collateral_bnb::*;
 pub use suites::sprint3_sprint4_parity::*;
+pub use suites::sprint5_parity::*;
 pub use suites::wave_r8_r10_parity::*;
 pub use suites::wave_r11_orea_and_structured_parity::*;
 pub use suites::wave_r14_simd_sota_parity::*;
@@ -92,7 +93,7 @@ pub fn run_benchmark_cli(args: impl IntoIterator<Item = String>) -> std::process
         Ok(None) => {
             println!("{USAGE}");
             println!("  --scale N       set repetitions or fixture size by suite (default 5)");
-            println!("  --extended      run the 30 extended SOTA parity suites");
+            println!("  --extended      run the 36 extended SOTA parity suites");
             println!("  --write-report  write the canonical BENCHMARK_RESULTS.md");
             return ExitCode::SUCCESS;
         }

@@ -70,7 +70,7 @@ fn canvas_and_scalar_renderers_are_deterministic() {
 }
 
 fn assert_public_frame(frame: &ql_terminal::WorkstationFrameData, dashboard: &str) {
-    assert_eq!(TabId::ALL.len(), 154);
+    assert_eq!(TabId::ALL.len(), 155);
     for (index, tab) in TabId::ALL.iter().enumerate() {
         assert!(
             !TabId::ALL[..index].contains(tab),

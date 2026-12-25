@@ -342,7 +342,7 @@ macro_rules! simd_mask_reduce {
     }};
 }
 
-#[inline(always)]
+#[inline]
 fn dual_lanes_in_division_box<const N: usize>(d: &[f64; N]) -> bool {
     simd_mask_reduce!(
         all,
@@ -354,7 +354,7 @@ fn dual_lanes_in_division_box<const N: usize>(d: &[f64; N]) -> bool {
     )
 }
 
-#[inline(always)]
+#[inline]
 fn simd_all_finite<const N: usize>(d: &[f64; N]) -> bool {
     simd_mask_reduce!(
         all,
@@ -366,7 +366,7 @@ fn simd_all_finite<const N: usize>(d: &[f64; N]) -> bool {
     )
 }
 
-#[inline(always)]
+#[inline]
 fn simd_any_nonzero<const N: usize>(d: &[f64; N]) -> bool {
     simd_mask_reduce!(
         any,
@@ -378,52 +378,52 @@ fn simd_any_nonzero<const N: usize>(d: &[f64; N]) -> bool {
     )
 }
 
-#[inline(always)]
+#[inline]
 fn simd_add<const N: usize>(a: &[f64; N], b: &[f64; N]) -> [f64; N] {
     let mut out = [0.0; N];
     simd_map_lanes!(N, out, splats: [], loads: [va = a, vb = b], va + vb);
     out
 }
 
-#[inline(always)]
+#[inline]
 fn simd_add_assign<const N: usize>(a: &mut [f64; N], b: &[f64; N]) {
     simd_map_lanes!(N, a, splats: [], loads: [va = a, vb = b], va + vb);
 }
 
-#[inline(always)]
+#[inline]
 fn simd_sub<const N: usize>(a: &[f64; N], b: &[f64; N]) -> [f64; N] {
     let mut out = [0.0; N];
     simd_map_lanes!(N, out, splats: [], loads: [va = a, vb = b], va - vb);
     out
 }
 
-#[inline(always)]
+#[inline]
 fn simd_sub_assign<const N: usize>(a: &mut [f64; N], b: &[f64; N]) {
     simd_map_lanes!(N, a, splats: [], loads: [va = a, vb = b], va - vb);
 }
 
-#[inline(always)]
+#[inline]
 fn simd_neg<const N: usize>(a: &[f64; N]) -> [f64; N] {
     let mut out = [0.0; N];
     simd_map_lanes!(N, out, splats: [], loads: [va = a], -va);
     out
 }
 
-#[inline(always)]
+#[inline]
 fn simd_scale_finite<const N: usize>(a: &[f64; N], s: f64) -> [f64; N] {
     let mut out = [0.0; N];
     simd_map_lanes!(N, out, splats: [vs = s, z = 0.0], loads: [va = a], va * vs + z);
     out
 }
 
-#[inline(always)]
+#[inline]
 fn simd_div_scalar_add_zero<const N: usize>(a: &[f64; N], u: f64) -> [f64; N] {
     let mut out = [0.0; N];
     simd_map_lanes!(N, out, splats: [vu = u, z = 0.0], loads: [va = a], va / vu + z);
     out
 }
 
-#[inline(always)]
+#[inline]
 fn simd_bilinear_finite<const N: usize>(dx: &[f64; N], a: f64, dy: &[f64; N], b: f64) -> [f64; N] {
     let mut out = [0.0; N];
     simd_map_lanes!(
@@ -436,7 +436,7 @@ fn simd_bilinear_finite<const N: usize>(dx: &[f64; N], a: f64, dy: &[f64; N], b:
     out
 }
 
-#[inline(always)]
+#[inline]
 fn simd_scale_in_division_box<const N: usize>(
     d: &[f64; N],
     s: f64,
@@ -454,7 +454,7 @@ fn simd_scale_in_division_box<const N: usize>(
     )
 }
 
-#[inline(always)]
+#[inline]
 fn simd_div_fast_box<const N: usize>(
     ad: &[f64; N],
     av: f64,
@@ -475,7 +475,7 @@ fn simd_div_fast_box<const N: usize>(
     )
 }
 
-#[inline(always)]
+#[inline]
 fn simd_mul_add_finite<const N: usize>(
     xd: &[f64; N],
     xv: f64,
@@ -496,7 +496,7 @@ fn simd_mul_add_finite<const N: usize>(
     )
 }
 
-#[inline(always)]
+#[inline]
 fn simd_dual2_ln_row<const N: usize>(
     d2_row: &[f64; N],
     u: f64,
@@ -514,7 +514,7 @@ fn simd_dual2_ln_row<const N: usize>(
     out
 }
 
-#[inline(always)]
+#[inline]
 fn simd_dual2_mul_row_finite<const N: usize>(
     sd2_row: &[f64; N],
     od1: &[f64; N],
@@ -533,7 +533,7 @@ fn simd_dual2_mul_row_finite<const N: usize>(
     out
 }
 
-#[inline(always)]
+#[inline]
 fn dual2_lanes_in_division_box<const N: usize>(x: &Dual2<N>) -> bool {
     let mut valid = dual_lanes_in_division_box(&x.d1);
     for row in &x.d2 {
@@ -542,7 +542,7 @@ fn dual2_lanes_in_division_box<const N: usize>(x: &Dual2<N>) -> bool {
     valid
 }
 
-#[inline(always)]
+#[inline]
 fn dual2_division_in_fast_box<const N: usize>(a: &Dual2<N>, b: &Dual2<N>) -> bool {
     denominator_in_division_box(b.val)
         & lane_in_division_box(a.val)
@@ -550,7 +550,7 @@ fn dual2_division_in_fast_box<const N: usize>(a: &Dual2<N>, b: &Dual2<N>) -> boo
         & dual2_lanes_in_division_box(b)
 }
 
-#[inline(always)]
+#[inline]
 fn dual2_scalar_division_in_fast_box<const N: usize>(a: &Dual2<N>, b: f64) -> bool {
     denominator_in_division_box(b) & lane_in_division_box(a.val) & dual2_lanes_in_division_box(a)
 }
@@ -1671,7 +1671,7 @@ pub struct Dual2<const N: usize> {
     pub d2: [[f64; N]; N],
 }
 impl<const N: usize> Default for Dual2<N> {
-    #[inline(always)]
+    #[inline]
     fn default() -> Self {
         Self {
             val: 0.0,
@@ -1683,7 +1683,7 @@ impl<const N: usize> Default for Dual2<N> {
 impl<const N: usize> Dual2<N> {
     /// Seed one first-order derivative lane. Out-of-range indices preserve
     /// the legacy constant result; use [`Self::try_variable`] dynamically.
-    #[inline(always)]
+    #[inline]
     pub fn variable(val: f64, index: usize) -> Self {
         let mut x = Self {
             val,
@@ -1695,7 +1695,7 @@ impl<const N: usize> Dual2<N> {
         }
         x
     }
-    #[inline(always)]
+    #[inline]
     pub fn from_value(val: f64) -> Self {
         Self {
             val,
@@ -1719,7 +1719,7 @@ impl<const N: usize> Dual2<N> {
         }
         Self { val: g, d1, d2 }
     }
-    #[inline(always)]
+    #[inline]
     fn add_assign_in_place(&mut self, o: Self) {
         self.val += o.val;
         simd_add_assign(&mut self.d1, &o.d1);
@@ -1727,7 +1727,7 @@ impl<const N: usize> Dual2<N> {
             simd_add_assign(&mut self.d2[i], &o.d2[i]);
         }
     }
-    #[inline(always)]
+    #[inline]
     fn sub_assign_in_place(&mut self, o: Self) {
         self.val -= o.val;
         simd_sub_assign(&mut self.d1, &o.d1);
@@ -1738,7 +1738,7 @@ impl<const N: usize> Dual2<N> {
 }
 impl<const N: usize> Add for Dual2<N> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn add(self, o: Self) -> Self {
         let mut d2 = [[0.0; N]; N];
         for i in 0..N {
@@ -1753,7 +1753,7 @@ impl<const N: usize> Add for Dual2<N> {
 }
 impl<const N: usize> Sub for Dual2<N> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn sub(self, o: Self) -> Self {
         let mut d2 = [[0.0; N]; N];
         for i in 0..N {
@@ -1905,7 +1905,7 @@ impl<const N: usize> Div for Dual2<N> {
 }
 impl<const N: usize> Neg for Dual2<N> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn neg(self) -> Self {
         let mut d2 = [[0.0; N]; N];
         for i in 0..N {
@@ -1920,7 +1920,7 @@ impl<const N: usize> Neg for Dual2<N> {
 }
 impl<const N: usize> Add<f64> for Dual2<N> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn add(self, o: f64) -> Self {
         Self {
             val: self.val + o,
@@ -1931,7 +1931,7 @@ impl<const N: usize> Add<f64> for Dual2<N> {
 }
 impl<const N: usize> Sub<f64> for Dual2<N> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn sub(self, o: f64) -> Self {
         Self {
             val: self.val - o,
@@ -2133,11 +2133,11 @@ impl<const N: usize> Real for Dual2<N> {
         Self { val: value, d1, d2 }
     }
 
-    #[inline(always)]
+    #[inline]
     fn from_f64(v: f64) -> Self {
         Self::from_value(v)
     }
-    #[inline(always)]
+    #[inline]
     fn val(self) -> f64 {
         self.val
     }
@@ -2481,7 +2481,7 @@ impl<const N: usize> Real for Dual2<N> {
         let (p, first, second) = normal_pdf_jet(self.val);
         self.unary(p, first, second)
     }
-    #[inline(always)]
+    #[inline]
     fn min_val(self, o: Self) -> Self {
         if o.val.is_nan() || self.val <= o.val {
             self
@@ -2489,7 +2489,7 @@ impl<const N: usize> Real for Dual2<N> {
             o
         }
     }
-    #[inline(always)]
+    #[inline]
     fn max_val(self, o: Self) -> Self {
         if o.val.is_nan() || self.val >= o.val {
             self

@@ -10,9 +10,9 @@ use ql_benches::{
 };
 
 #[test]
-fn suite_r14_registry_has_thirty_extended_and_frozen_catalog() {
+fn suite_r14_registry_has_thirty_six_extended_and_frozen_catalog() {
     assert_eq!(benchmark_suite_registry().len(), 210);
-    assert_eq!(extended_parity_suite_registry().len(), 30);
+    assert_eq!(extended_parity_suite_registry().len(), 36);
 }
 
 #[test]

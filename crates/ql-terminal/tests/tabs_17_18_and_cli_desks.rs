@@ -94,7 +94,10 @@ fn cli_parser_supports_desk_and_scenario_selectors_with_backward_compat() {
         ("frtb-drc", DeskKind::FrtbDrc),
         ("frtb-ctp-ima", DeskKind::FrtbCtpIma),
         ("sa-cva", DeskKind::SaCva),
+        ("sprint5-frontier", DeskKind::Sprint5Frontier),
     ];
+    assert_eq!(DeskKind::ALL.len(), 10);
+    assert_eq!(all_desks.len(), DeskKind::ALL.len());
     for (token, expected) in all_desks {
         let cli =
             parse_terminal_cli_args(["--desk".to_owned(), token.to_owned(), "--plain".to_owned()])

@@ -17,8 +17,8 @@ use ql_terminal::{DeskWorkstation, ScenarioKind, TabId};
 
 #[test]
 fn prelude_and_tab_153_exports_and_tab_count() {
-    assert_eq!(TabId::TAB_COUNT, 154);
-    assert_eq!(TabId::ALL.len(), 154);
+    assert_eq!(TabId::TAB_COUNT, 155);
+    assert_eq!(TabId::ALL.len(), 155);
     assert_eq!(
         TabId::ALL[152],
         TabId::CamImpliedDynamicSimmMtmXccyLgmCallableDesk

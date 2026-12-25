@@ -15,9 +15,9 @@ use ql_benches::{
 fn extended_parity_registry_and_frozen_catalog_invariants() {
     assert_eq!(benchmark_suite_registry().len(), 210);
     let ext = extended_parity_suite_registry();
-    assert_eq!(ext.len(), 30);
+    assert_eq!(ext.len(), 36);
     let unique: BTreeSet<usize> = ext.iter().map(|f| *f as usize).collect();
-    assert_eq!(unique.len(), 30);
+    assert_eq!(unique.len(), 36);
 }
 
 #[test]
@@ -73,11 +73,11 @@ fn suite_05_multicurve_portfolio_dag_incremental_risk_parity() {
 }
 
 #[test]
-fn run_extended_parity_suites_runs_all_thirty_with_unique_ids() {
+fn run_extended_parity_suites_runs_all_thirty_six_with_unique_ids() {
     let rows = harness::with_config_override(0, 1, || run_extended_parity_suites(1));
-    assert_eq!(rows.len(), 30);
+    assert_eq!(rows.len(), 36);
     let ids: BTreeSet<&'static str> = rows.iter().map(|r| r.id).collect();
-    assert_eq!(ids.len(), 30);
+    assert_eq!(ids.len(), 36);
     for row in &rows {
         assert_valid_row(row);
     }
@@ -87,8 +87,8 @@ fn run_extended_parity_suites_runs_all_thirty_with_unique_ids() {
 #[test]
 fn zero_sample_override_skips_execution_without_claiming_parity() {
     let rows = harness::with_config_override(0, 0, || run_extended_parity_suites(1));
-    assert_eq!(rows.len(), 30);
-    assert_eq!(rows.iter().map(|r| r.id).collect::<BTreeSet<_>>().len(), 30);
+    assert_eq!(rows.len(), 36);
+    assert_eq!(rows.iter().map(|r| r.id).collect::<BTreeSet<_>>().len(), 36);
     for row in &rows {
         assert!(
             !row.parity_ok,

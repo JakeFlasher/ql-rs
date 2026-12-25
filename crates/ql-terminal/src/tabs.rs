@@ -162,6 +162,7 @@ macro_rules! for_each_tab {
                 CrossAssetJyCirppKlsDimTarfDesk => "152 JY-CIRpp-CAM / KLS-SABR-CM / Reg-DIM-WWR-XVA / Par-Stress / APO-TARF / Index-CDS-FEP" => cross_asset_jy_cirpp_kls_dim_tarf_desk_metric => crate::cross_asset_dim_tarf_desk::cross_asset_jy_cirpp_kls_dim_tarf_desk_live_metric,
                 CamImpliedDynamicSimmMtmXccyLgmCallableDesk => "153 CAM-Implied-TS / Dyn-SIMM-SMRC / Opt-APO-Strip / MtM-XCCY-KIKO / LGM-Call-KO / WorstOf-FVA" => cam_implied_simm_mtm_desk_metric => crate::cam_implied_simm_mtm_desk::cam_implied_simm_mtm_desk_live_metric,
                 SotaCrossAssetV3V4Desk => "154 CAM-Heston-SV / SVJ-PIDE / 3F-PRDC-SLV / SSRD-FMM-JY3F / 2F-Storage-Swing / XVA-CSA-WWR" => sota_cross_asset_desk_metric => crate::sota_cross_asset_desk::sota_cross_asset_desk_live_metric,
+                Sprint5FrontierDesk => "155 2F-SV-Cheyette / SV-JY / LSC-FX-Tri / BSLP-CDO / Dyn-KVA / MLQMC-TCLP-FBSDE" => sprint5_frontier_desk_metric => crate::sprint5_frontier_desk::sprint5_frontier_desk_live_metric,
             ]
         }
     };

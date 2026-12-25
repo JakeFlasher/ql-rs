@@ -43,7 +43,7 @@ time a combined checksum, then compare each output and its four derivatives
 outside the timed loop. The reported difference includes the largest component
 error. Crate tests cover individual identities, limiting cases and sensitivities.
 
-The default tests include the 30 extended parity workloads. Run the 20
+The default tests include the 36 extended parity workloads. Run the 20
 hardware-dependent speedup thresholds on an idle machine with one test
 thread. Each threshold uses a warmup and five samples.
 

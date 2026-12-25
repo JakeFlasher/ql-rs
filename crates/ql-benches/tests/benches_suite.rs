@@ -21,7 +21,7 @@ fn benchmark_cli_keeps_report_writes_explicit_and_checks_scale() {
         (extended.scale, extended.write_report, extended.extended),
         (1, false, true)
     );
-    assert_eq!(ql_benches::extended_parity_suite_registry().len(), 30);
+    assert_eq!(ql_benches::extended_parity_suite_registry().len(), 36);
     assert_eq!(parse(&["--help"]).unwrap(), None);
     for args in [
         &["--scale"][..],

@@ -64,12 +64,12 @@ use ql_xva::{
     try_evaluate_cg_xva_enhanced, try_optimize_cg_xva_compression_kkt,
 };
 
-fn ymd(y: i32, m: u8, d: u8) -> Date {
+pub(super) fn ymd(y: i32, m: u8, d: u8) -> Date {
     Date::from_ymd(y, m, d).expect("valid date")
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bench_parity_pair(
+pub(super) fn bench_parity_pair(
     id: &'static str,
     desc: &'static str,
     tol: f64,
@@ -116,7 +116,7 @@ fn weighted_checksum(out: &[f64], weights: &[f64]) -> f64 {
     out.iter().zip(weights).map(|(&v, &w)| v * w).sum::<f64>() / out.len() as f64
 }
 
-fn central_fd_vec<const N: usize, const M: usize>(
+pub(super) fn central_fd_vec<const N: usize, const M: usize>(
     out: &mut Vec<f64>,
     x0: [f64; N],
     h: [f64; N],
@@ -137,7 +137,7 @@ fn central_fd_vec<const N: usize, const M: usize>(
     }
 }
 
-fn dual_unpack_vec<const N: usize, const M: usize>(
+pub(super) fn dual_unpack_vec<const N: usize, const M: usize>(
     out: &mut Vec<f64>,
     x0: [f64; N],
     mut f: impl FnMut([Dual<N>; N]) -> [Dual<N>; M],
@@ -155,7 +155,7 @@ fn dual_unpack_vec<const N: usize, const M: usize>(
     }
 }
 
-fn central_fd_clone<S: Clone>(
+pub(super) fn central_fd_clone<S: Clone>(
     s: &S,
     h: f64,
     mut bump: impl FnMut(&mut S, f64),

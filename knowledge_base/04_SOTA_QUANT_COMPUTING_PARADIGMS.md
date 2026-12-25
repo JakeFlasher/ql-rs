@@ -13,6 +13,9 @@ operations, storage and sparsity; there is no universal constant speedup.
 `Dual<N>` stores tangents, `Dual2<N>` stores a gradient and dense Hessian, and
 `TapeVar` records reverse operations. Dense second-order storage is quadratic in
 lane count and is distinct from a two-direction hyper-dual representation.
+Arithmetic on tangent and Hessian rows runs in 8-, 4- and 2-wide portable-SIMD
+chunks. Non-finite operands and divisors outside a safe exponent range take the
+scalar path, and the parity tests require bit-identical results between the two.
 
 [The tape implementation](../crates/ql-ad/src/tape.rs) uses indexed arena data
 and a thread-local active recording scope with guards, alongside an 8-lane
@@ -577,7 +580,14 @@ tail-shape misspecification beyond the tested confidence level.
   or when no rational candidate exists) to prevent Runge blow-up; `expm_real`
   evaluates scaling-and-squaring `[13/13]` Padé with primal-anchored linear
   refinement generically over `<T: Real>` (alongside block-triangular
-  `expm_frechet1`/`expm_frechet2`).
+  `expm_frechet1`/`expm_frechet2`). `bivariate_student_t_cdf` lifts the primal
+  value with an exact analytical jet: $\partial_h T_{2,\nu}$ is a Student-$t$
+  density times a conditional $t_{\nu+1}$ CDF, and the Plackett identity
+  $\partial_\rho T_{2,\nu}=(2\pi\sqrt{1-\rho^2})^{-1}(1+Q/\nu)^{-\nu/2}$
+  with $Q=(h^2-2\rho hk+k^2)/(1-\rho^2)$ gives the correlation derivative
+  without finite differences. For $\nu<0.5$
+  the primal value integrates the Plackett identity in $\rho$ instead of
+  tanh-sinh quadrature.
 - Survival-damped Vanna–Volga single-barrier jets (`ql-fx::vv_barrier`):
   propagates an exact truncated 2D Taylor quotient-ring jet `BarrierJet<T>`
   modulo $\langle ds^2, ds\,dv^2, dv^3 \rangle$ over `<T: Real>` to obtain exact
@@ -711,7 +721,14 @@ tail-shape misspecification beyond the tested confidence level.
   Fang–Oosterlee cumulant truncation and `ql-levy::cos` retains a cumulant
   heuristic; Riesz B-spline `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ` (`ql-levy::proj`)
   instead projects transition densities onto compactly supported dual spline
-  frames.
+  frames. `CosHestonEngine::price` advances the COS put coefficients with a
+  re-anchored phasor recurrence and, for first-order AD scalars, evaluates a
+  pure-`f64` forward pass with a holomorphic reverse sweep; `Dual2`, tiny
+  $\sigma_v$, large $\lvert\rho\rvert$ or small $\lvert z\rvert$ fall back to the
+  generic kernel. The matrix-Riccati QRH engine likewise runs Redheffer doubling
+  in `Complex<f64>` and lifts first-order lanes through a holomorphic adjoint.
+  `bergomi_2f_implied_vol_strip_bg` computes the strike-independent
+  Bergomi–Guyon smile moments once per expiry and reuses them across a strip.
 - Generalized forward-market models decay RFR volatility inside accrual periods;
   randomized Hull–White (`ql-rates::cheyette_smile_and_rfr::RandomizedHullWhite`)
   generates swaption skews/smiles via finite Gauss–Hermite mean-reversion mixtures;
@@ -964,6 +981,93 @@ tail-shape misspecification beyond the tested confidence level.
   allocation, `CgXvaBaseNettingCache` $O(N_{\mathrm{deal}})$ incremental
   $\Delta\mathrm{XVA}$ + SIMD AAD + par-quote/swaption-vega pullbacks, and
   DV01/FX-neutral `BoxEqualityQpSpec` KKT-IFT portfolio compression.
+- Two-factor displaced-skew SV-Cheyette (`ql-rates::qg2f_sv_cms_bermudan`):
+  two OIS factors with $0<\kappa_1<\kappa_2$, a symmetric $2\times 2$
+  auxiliary state $Y_t$ and one CIR variance reconstruct bonds exactly as
+  $P^d(t,T)=\frac{P^d(0,T)}{P^d(0,t)}\exp(-G^\top x_t-\tfrac12 G^\top Y_t G)$,
+  with forward curves carried by deterministic multiplicative basis ratios.
+  European swaptions and CMS spreads use Markovian projection and complex
+  Riccati–Lewis pricing; Bermudan swaptions and callable CMS steepeners use 3D
+  HV-ADI and 6-state smooth-QE Monte Carlo with two-pass LSMC lower and
+  Andersen–Broadie upper bounds. Projection, grid and regression errors are
+  separate from sampling error.
+- Affine stochastic-volatility Jarrow–Yildirim inflation
+  (`ql-inflation::sv_jy_inflation`): one CIR variance scales nominal, real and
+  CPI drivers. A fourth-order commutator-free Riccati solver supplies ZC CPI,
+  forward-start YoY and ZCIIS swaption characteristic functions for COS and
+  Lewis pricing, with a removable-singularity series as $\xi_v\to 0^+$.
+  Bermudan ZCIIS/YYIIS swaptions and callable floored linkers use HV-ADI with
+  Rannacher damping and smooth-QE LSMC; OAS sensitivities come from a 1D IFT.
+- Local-stochastic correlation (`ql-exotics::lsc_dispersion_and_autocall`):
+  constituents follow their Dupire local volatilities, and correlation mixes a
+  strictly SPD base matrix with a one-factor term,
+  $\Sigma=(1-\lambda)R^{(0)}+\lambda\mathbf 1\mathbf 1^\top$ with
+  $\lambda(t,I_t,\alpha_t)\in[0,\lambda_{\max}]\subset[0,1)$ driven by the index
+  level and a Jacobi correlation factor $\alpha_t$, so increments need one
+  Cholesky factor at $t=0$ and $O(d)$ work per step. The Langnau quantile and
+  Guyon particle calibrators fit the correlation leverage to the index smile by
+  Gyöngy Markovian projection; the particle method adds kernel-bandwidth and
+  finite-particle error. Dispersion, realized-correlation, worst-of autocallable
+  and barrier payoffs share 8-lane SIMD AAD.
+- Top-down Markovian credit loss (`ql-credit::markov_loss_smile`): defaults
+  $N_t$ and a diffusive spread factor $X_t$ with default-time jumps drive
+  intensity $\lambda_n(t,x)=(N-n)a(t,n)\psi(x)$ and logistic downturn LGD. The
+  forward equation uses an exponentially fitted conservative generator and an
+  $L$-stable two-stage Lawson–Swayne DIRK solved by M-matrix Thomas sweeps,
+  which keeps probabilities non-negative with unit mass; the backward equation
+  is its exact discrete transpose, so forward and backward prices satisfy the
+  same tower identity. Tranches, forward-starting tranches, tranche swaptions
+  and CDX option smiles share this surface.
+- Capital-integrated XVA (`ql-xva::dynamic_capital_kva`): pathwise CRE52
+  SA-CCR runs on `CrossAssetModel` paths, and MAR50 SA-CVA/BA-CVA comes from a
+  differential ridge surrogate trained on pathwise CVA values and state
+  gradients, avoiding nested simulation. Together with the `RBC20.11` output
+  floor and `LEV30` leverage ratio, these capital paths feed an
+  Albanese–Crépey KVA recursion with an FCA reserve deduction. Surrogate degree,
+  ridge weight and $C^2$ smoothing of capital kinks are model choices; the
+  `FrozenSurrogate` adjoint holds the fitted surrogate fixed, whereas
+  `FullRegressionVjp` differentiates through its normal equations.
+- Three-currency FX triangle local correlation (`ql-fx::fx_triangle_local_corr`):
+  two pairs against a common domestic numeraire carry Dupire local
+  volatilities, and the cross-pair local correlation $\rho_{\mathrm{loc}}(t,z)$
+  follows from a Gyöngy projection using the density
+  $d\mathbb Q_2/d\mathbb Q_0=e^{y_t}$, coupled to a conservative 2D HV-ADI
+  Fokker–Planck solve. Correlations are smoothly clamped below
+  `FX_TRIANGLE_DEFAULT_RHO_MAX`. Dual-currency exotics use backward ADI or SIMD
+  Monte Carlo with Brownian-bridge barrier survival; Margrabe, Stulz, quanto and
+  corridor closed forms check the flat-smile limit.
+- Systemic clearing and fire sales (`ql-portfolio::systemic_clearing_firesale`):
+  Eisenberg–Noe / Rogers–Veraart clearing with bankruptcy costs is coupled to
+  overlapping-portfolio price impact, leverage or cash-shortfall deleveraging
+  and a CCP default-fund waterfall. Monotone Tarski iteration from above and
+  below gives the greatest and least clearing equilibria, so a gap between them
+  signals self-fulfilling multiplicity. Sensitivities differentiate the active
+  regime with a fixed M-matrix Jacobian and are undefined at a regime switch.
+- Hierarchical Brownian-bridge multilevel QMC (`ql-mc::mlqmc`): level $\ell$
+  refines the coarse bridge with conditional midpoints placed on new Sobol
+  coordinates, so the coarse path reuses the exact prefix of the fine path's
+  coordinates. Correlated GBM and local-volatility baskets use antithetic
+  Milstein coupling, Heston uses a $C^2$-blended QE step, and conditional
+  pre-integration smooths basket, Asian, digital and barrier payoffs. Level
+  variances come from at least eight Owen-scrambled replicates, and samples are
+  doubled where variance per cost is largest. QMC rates depend on payoff
+  smoothness and effective dimension.
+- Coupled nonlinear and doubly reflected FBSDEs (`ql-dml::nonlinear_fbsde`):
+  Bergman borrowing/lending, endogenous initial-margin XVA, Knightian
+  ambiguity and Cole–Hopf quadratic drivers act on correlated GBM or OU
+  states in up to 30 dimensions, with optional lower and upper obstacles.
+  Deep backward dynamic programming and Bender–Denk projection give primal
+  values; Fenchel–Legendre duals give non-nested upper and lower bounds whose
+  gap measures policy error. Stepwise IFT differentiates through each converged
+  slice, while 8-lane SIMD AAD holds the fitted policy fixed.
+- NIG, Sato and time-changed Lévy (`ql-levy::time_changed_and_sato`):
+  self-decomposable Sato processes scale a base Lévy law as $T^\gamma$, and
+  Carr–Wu time changes integrate a CIR activity clock with leverage. COS
+  truncation is certified from exponential moments, so pricing fails rather
+  than extrapolates outside the moment strip or past the CIR explosion horizon
+  $T^*(\eta)$. Joint surface calibration reports IFT sensitivities from the
+  second-order optimality conditions; Sato `BPROJ`/`APROJ` and CIR `CTMC-BPROJ`
+  price barriers, Bermudans, Asians and cliquets.
 
 Independent identities and financial limits complement AD/FD comparisons. The
 [benchmark methodology](07_BENCHMARK_METHODOLOGY_AND_STUDY.md) explains why a
