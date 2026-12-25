@@ -1706,3 +1706,179 @@ fn bivariate_student_t_exact_analytic_jet_dual_dual2_tapevar_and_edge_parity() {
     assert!((jet_huge.d1[2] - exp_grho).abs() < 1e-12);
     assert!((jet_huge.d2[2][2] - (0.9 * exp_grho / (1.0 - 0.81))).abs() < 1e-10);
 }
+
+#[test]
+fn student_t_and_rectangle_preclamp_finiteness_and_tape_rollback() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_math::bivariate_student_t_cdf;
+
+    // 1. Pre-clamp finiteness checks reject non-finite derivative lanes even when the primal
+    //    hits the [0, 1] clamp boundary in 1D/2D/3D MVN and MVT rectangles.
+    let cfg = MvnQmcConfig::with_samples(128);
+
+    // 1D MVT: huge d1 overflows d2 on a wide [-20, 20] interval whose primal is ~1.0.
+    let lo_1d = [Dual2::<1> {
+        val: -20.0,
+        d1: [1e200],
+        d2: [[0.0]],
+    }];
+    let hi_1d = [Dual2::<1> {
+        val: 20.0,
+        d1: [1e200],
+        d2: [[0.0]],
+    }];
+    let eye1 = DMatrix::from_element(1, 1, Dual2::<1>::from_value(1.0));
+    assert_eq!(
+        mvt_rectangle_cdf(&lo_1d, &hi_1d, &eye1, 5.0, &cfg),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+
+    // 2D MVN & MVT: huge derivative seed on near-singular correlation overflows d/drho
+    // on a tight rectangle near 0 where clamping to [0, 1] would otherwise erase Inf/NaN.
+    let lo_2d = [Dual::<1>::from_value(0.0), Dual::from_value(0.0)];
+    let hi_2d = [Dual::<1>::from_value(1e-15), Dual::from_value(1e-15)];
+    let rho_overflow = Dual::<1> {
+        val: 1.0 - 1e-14,
+        d: [1e308],
+    };
+    let corr2 = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            Dual::from_value(1.0),
+            rho_overflow,
+            rho_overflow,
+            Dual::from_value(1.0),
+        ],
+    );
+    assert_eq!(
+        mvn_rectangle_cdf(&lo_2d, &hi_2d, &corr2, &cfg),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+    assert_eq!(
+        mvt_rectangle_cdf(&lo_2d, &hi_2d, &corr2, 5.0, &cfg),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+
+    // 3D Genz SOV QMC: overflowing second-order derivative on a wide box must fail pre-clamp.
+    let lo_3d = [
+        Dual2::<1> {
+            val: -1.0,
+            d1: [1e200],
+            d2: [[0.0]],
+        },
+        Dual2::from_value(-8.0),
+        Dual2::from_value(-8.0),
+    ];
+    let hi_3d = [
+        Dual2::<1> {
+            val: 1.0,
+            d1: [1e200],
+            d2: [[0.0]],
+        },
+        Dual2::from_value(8.0),
+        Dual2::from_value(8.0),
+    ];
+    let eye3 = DMatrix::from_fn(3, 3, |i, j| {
+        if i == j {
+            Dual2::<1>::from_value(1.0)
+        } else {
+            Dual2::from_value(0.0)
+        }
+    });
+    assert_eq!(
+        mvn_rectangle_cdf(&lo_3d, &hi_3d, &eye3, &cfg),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+    assert_eq!(
+        mvt_rectangle_cdf(&lo_3d, &hi_3d, &eye3, 5.0, &cfg),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+
+    // 2. TapeVar rollback & zero tape poisoning across 1st- and 2nd-order scopes.
+    for hess_mode in [false, true] {
+        let guard = if hess_mode {
+            TapeScope::guard_with_hessian()
+        } else {
+            TapeScope::guard_with_capacity(256)
+        };
+        let x_ok = TapeScope::with_active(|t| t.input(0.35));
+        let y_ok = TapeScope::with_active(|t| t.input(-0.25));
+        let r_ok = TapeScope::with_active(|t| t.input(0.4));
+        let r_bad = TapeScope::with_active(|t| t.input(1.0));
+        let len_before = TapeScope::with_active(|t| t.len());
+
+        assert_eq!(
+            student_t_cdf(x_ok, f64::NAN),
+            Err(MvnExpmAaaError::NonFiniteInput)
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+        assert_eq!(
+            bivariate_student_t_cdf(x_ok, y_ok, r_bad, 5.0),
+            Err(MvnExpmAaaError::NonFiniteInput)
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+        let corr_bad = DMatrix::from_row_slice(
+            2,
+            2,
+            &[TapeVar::from_f64(1.0), r_bad, r_bad, TapeVar::from_f64(1.0)],
+        );
+        assert_eq!(
+            mvt_rectangle_cdf(
+                &[TapeVar::from_f64(-1.0), TapeVar::from_f64(-1.0)],
+                &[x_ok, y_ok],
+                &corr_bad,
+                5.0,
+                &cfg,
+            ),
+            Err(MvnExpmAaaError::NonSpdCorrelation)
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+        let corr_ok = DMatrix::from_row_slice(
+            2,
+            2,
+            &[TapeVar::from_f64(1.0), r_ok, r_ok, TapeVar::from_f64(1.0)],
+        );
+        assert_eq!(
+            mvt_rectangle_cdf(
+                &[TapeVar::from_f64(-1.0), TapeVar::from_f64(-1.0)],
+                &[x_ok, y_ok],
+                &corr_ok,
+                f64::NAN,
+                &cfg,
+            ),
+            Err(MvnExpmAaaError::NonFiniteInput)
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+        // Subsequent valid evaluation on the same tape remains clean and matches Dual2.
+        let out_tv = bivariate_student_t_cdf(x_ok, y_ok, r_ok, 5.0).unwrap();
+        let ref_d2 = bivariate_student_t_cdf(
+            Dual2::<3>::variable(0.35, 0),
+            Dual2::<3>::variable(-0.25, 1),
+            Dual2::<3>::variable(0.4, 2),
+            5.0,
+        )
+        .unwrap();
+        let tape = guard.stop().unwrap();
+        if hess_mode {
+            let (v, g, h) = tape.value_grad_and_hessian(&out_tv, &[x_ok, y_ok, r_ok]);
+            assert!((v - ref_d2.val).abs() < 1e-13);
+            for i in 0..3 {
+                assert!((g[i] - ref_d2.d1[i]).abs() < 1e-12);
+                for j in 0..3 {
+                    assert!((h[i][j] - ref_d2.d2[i][j]).abs() < 1e-11);
+                }
+            }
+        } else {
+            let g = tape.gradient_from(out_tv);
+            assert!((out_tv.val() - ref_d2.val).abs() < 1e-13);
+            assert!((g.gradient(x_ok) - ref_d2.d1[0]).abs() < 1e-12);
+            assert!((g.gradient(y_ok) - ref_d2.d1[1]).abs() < 1e-12);
+            assert!((g.gradient(r_ok) - ref_d2.d1[2]).abs() < 1e-12);
+        }
+    }
+}

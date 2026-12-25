@@ -43,7 +43,7 @@ pub(crate) fn cir_riccati_integrals<T: Real>(x: T) -> [T; 6] {
 }
 
 #[inline]
-fn complex_expm1<T: Real>(w: Complex<T>) -> Complex<T> {
+pub(crate) fn complex_expm1<T: Real>(w: Complex<T>) -> Complex<T> {
     if w.re.val() < -0.5 {
         return w.exp() - Complex::one();
     }

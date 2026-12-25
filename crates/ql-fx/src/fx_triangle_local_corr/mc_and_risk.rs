@@ -82,6 +82,7 @@ fn eval_payoff_simd8(
     payoff: &FxTrianglePayoff<f64>,
     x_spot: F64x8,
     y_spot: F64x8,
+    z_spot: F64x8,
     y0: f64,
 ) -> F64x8 {
     let zero = F64x8::splat(0.0);
@@ -161,8 +162,7 @@ fn eval_payoff_simd8(
             quanto_fx_rate,
             notional,
         } => {
-            let b =
-                F64x8::splat(weight_z) * (x_spot / y_spot) + F64x8::splat(weight_y / y0) * y_spot;
+            let b = F64x8::splat(weight_z) * z_spot + F64x8::splat(weight_y / y0) * y_spot;
             let k = F64x8::splat(strike);
             let intr = if is_call {
                 (b - k).simd_max(zero)
@@ -330,6 +330,8 @@ pub fn try_price_fx_triangle_exotic_mc(
 
     let fwd_x_t = cal.market.forward_x(expiry);
     let fwd_y_t = cal.market.forward_y(expiry);
+    let fwd_z_t = cal.market.forward_z(expiry);
+    let is_quanto = matches!(payoff, FxTrianglePayoff::QuantoCrossBasket { .. });
     let scale = if payoff.settles_in_pivot_c2() {
         cal.market.df_c0(expiry) / y0
     } else {
@@ -428,15 +430,56 @@ pub fn try_price_fx_triangle_exotic_mc(
 
         let x_spot_p = F64x8::splat(fwd_x_t) * <F64x8 as SimdReal>::exp(xp);
         let y_spot_p = F64x8::splat(fwd_y_t) * <F64x8 as SimdReal>::exp(yp);
-        let pay_p =
-            (F64x8::splat(scale) * surv_p * eval_payoff_simd8(payoff, x_spot_p, y_spot_p, y0))
-                .to_array();
+        let z_spot_p = if is_quanto {
+            F64x8::splat(fwd_z_t) * <F64x8 as SimdReal>::exp(xp - yp)
+        } else {
+            zero
+        };
 
         let x_spot_a = F64x8::splat(fwd_x_t) * <F64x8 as SimdReal>::exp(xa);
         let y_spot_a = F64x8::splat(fwd_y_t) * <F64x8 as SimdReal>::exp(ya);
-        let pay_a =
-            (F64x8::splat(scale) * surv_a * eval_payoff_simd8(payoff, x_spot_a, y_spot_a, y0))
-                .to_array();
+        let z_spot_a = if is_quanto {
+            F64x8::splat(fwd_z_t) * <F64x8 as SimdReal>::exp(xa - ya)
+        } else {
+            zero
+        };
+
+        // Check finiteness of simulated log-states and spots BEFORE payoff `.simd_max(zero)`
+        // clamping so overflow/NaN is never silently masked to zero.
+        let p_ok_mask = xp.is_finite()
+            & yp.is_finite()
+            & x_spot_p.is_finite()
+            & y_spot_p.is_finite()
+            & z_spot_p.is_finite()
+            & surv_p.is_finite();
+        let a_ok_mask = xa.is_finite()
+            & ya.is_finite()
+            & x_spot_a.is_finite()
+            & y_spot_a.is_finite()
+            & z_spot_a.is_finite()
+            & surv_a.is_finite();
+        if !(p_ok_mask & a_ok_mask).all() {
+            let p_ok = p_ok_mask.to_array();
+            let a_ok = a_ok_mask.to_array();
+            for lane in 0..8 {
+                let pair_idx = 8 * b + lane;
+                if pair_idx >= n_pairs {
+                    break;
+                }
+                if !p_ok[lane] || (2 * pair_idx + 1 < n_paths && !a_ok[lane]) {
+                    return Err(FxTriangleError::NonFiniteOutput);
+                }
+            }
+        }
+
+        let pay_p = (F64x8::splat(scale)
+            * surv_p
+            * eval_payoff_simd8(payoff, x_spot_p, y_spot_p, z_spot_p, y0))
+        .to_array();
+        let pay_a = (F64x8::splat(scale)
+            * surv_a
+            * eval_payoff_simd8(payoff, x_spot_a, y_spot_a, z_spot_a, y0))
+        .to_array();
 
         for lane in 0..8 {
             let pair_idx = 8 * b + lane;
@@ -446,6 +489,9 @@ pub fn try_price_fx_triangle_exotic_mc(
             if 2 * pair_idx + 1 < n_paths {
                 let p1 = pay_p[lane];
                 let p2 = pay_a[lane];
+                if !p1.is_finite() || !p2.is_finite() {
+                    return Err(FxTriangleError::NonFiniteOutput);
+                }
                 sum_paths += p1 + p2;
                 let avg = 0.5 * (p1 + p2);
                 full_pairs += 1;
@@ -454,6 +500,9 @@ pub fn try_price_fx_triangle_exotic_mc(
                 m2_pair += delta * (avg - mean_pair);
             } else {
                 let p1 = pay_p[lane];
+                if !p1.is_finite() {
+                    return Err(FxTriangleError::NonFiniteOutput);
+                }
                 sum_paths += p1;
                 unpaired_val = Some(p1);
             }
@@ -645,109 +694,6 @@ pub struct FxTriangleNinePillarRiskReport {
     pub local_corr_skew_sensitivities: [f64; 9],
 }
 
-/// Lift an `f64` payoff into a constant `TapeVar` payoff for reverse-mode AAD quote risk.
-fn lift_payoff_to_tape(payoff: &FxTrianglePayoff<f64>) -> FxTrianglePayoff<TapeVar> {
-    let c = TapeVar::from_f64;
-    match payoff {
-        FxTrianglePayoff::LegXVanilla { strike, is_call } => FxTrianglePayoff::LegXVanilla {
-            strike: c(*strike),
-            is_call: *is_call,
-        },
-        FxTrianglePayoff::LegYVanilla { strike, is_call } => FxTrianglePayoff::LegYVanilla {
-            strike: c(*strike),
-            is_call: *is_call,
-        },
-        FxTrianglePayoff::CrossPairVanilla {
-            strike_z,
-            is_call,
-            settle_in_pivot_c2,
-        } => FxTrianglePayoff::CrossPairVanilla {
-            strike_z: c(*strike_z),
-            is_call: *is_call,
-            settle_in_pivot_c2: *settle_in_pivot_c2,
-        },
-        FxTrianglePayoff::MargrabeExchange { weight_x, weight_y } => {
-            FxTrianglePayoff::MargrabeExchange {
-                weight_x: c(*weight_x),
-                weight_y: c(*weight_y),
-            }
-        }
-        FxTrianglePayoff::DualCurrencyRainbow {
-            kind,
-            is_call,
-            scale_x,
-            scale_y,
-            strike,
-            notional,
-        } => FxTrianglePayoff::DualCurrencyRainbow {
-            kind: *kind,
-            is_call: *is_call,
-            scale_x: c(*scale_x),
-            scale_y: c(*scale_y),
-            strike: c(*strike),
-            notional: c(*notional),
-        },
-        FxTrianglePayoff::CompositeFxBasket {
-            weight_x,
-            weight_y,
-            strike,
-            is_call,
-            notional,
-        } => FxTrianglePayoff::CompositeFxBasket {
-            weight_x: c(*weight_x),
-            weight_y: c(*weight_y),
-            strike: c(*strike),
-            is_call: *is_call,
-            notional: c(*notional),
-        },
-        FxTrianglePayoff::QuantoCrossBasket {
-            weight_z,
-            weight_y,
-            strike,
-            is_call,
-            quanto_fx_rate,
-            notional,
-        } => FxTrianglePayoff::QuantoCrossBasket {
-            weight_z: c(*weight_z),
-            weight_y: c(*weight_y),
-            strike: c(*strike),
-            is_call: *is_call,
-            quanto_fx_rate: c(*quanto_fx_rate),
-            notional: c(*notional),
-        },
-        FxTrianglePayoff::CrossPairKnockOut {
-            strike_z,
-            is_call,
-            barrier_y,
-            barrier_dir,
-            monitoring,
-            settle_in_pivot_c2,
-            notional,
-        } => FxTrianglePayoff::CrossPairKnockOut {
-            strike_z: c(*strike_z),
-            is_call: *is_call,
-            barrier_y: c(*barrier_y),
-            barrier_dir: *barrier_dir,
-            monitoring: monitoring.clone(),
-            settle_in_pivot_c2: *settle_in_pivot_c2,
-            notional: c(*notional),
-        },
-        FxTrianglePayoff::DualCurrencyCorridorDigital {
-            lower_x,
-            upper_x,
-            lower_y,
-            upper_y,
-            notional,
-        } => FxTrianglePayoff::DualCurrencyCorridorDigital {
-            lower_x: c(*lower_x),
-            upper_x: c(*upper_x),
-            lower_y: c(*lower_y),
-            upper_y: c(*upper_y),
-            notional: c(*notional),
-        },
-    }
-}
-
 /// Compute all 9 triangle cross-vega quote sensitivities and local-correlation level/skew
 /// sensitivities in an isolated reverse-mode [`TapeScope`] recording (zero tape leaks on error).
 #[allow(clippy::too_many_arguments)]
@@ -796,7 +742,7 @@ pub fn try_compute_fx_triangle_nine_pillar_risk(
                 bf_25d: vars[8],
             },
         };
-        let pay_ad = lift_payoff_to_tape(payoff);
+        let pay_ad = payoff.map_real(TapeVar::from_f64);
         let (cal, adi_rep) = try_calibrate_and_price_triangle_from_quotes(
             TapeVar::from_f64(spot_x),
             TapeVar::from_f64(spot_y),

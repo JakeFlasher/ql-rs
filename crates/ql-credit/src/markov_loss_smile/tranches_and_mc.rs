@@ -6,7 +6,7 @@ use super::{
     DiscountOps, LgdOps, MAX_MARKOV_MC_EVENTS_PER_PATH, MAX_MARKOV_MC_PATHS, MResult,
     MarkovDiscountCurve, MarkovLossSmileError, MarkovLossSmileModel, MarkovLossSolverConfig,
     ModelOps, StepOperator, SweepScratch, build_model_time_grid, build_spatial_discretization,
-    build_time_grid, expect_state_vec, find_period_for_step, forward_macro_step,
+    build_time_grid, expect_state_vec, find_nearest_grid_knot, forward_macro_step,
     resolve_coupon_periods, step_payment_time, tranche_layer_loss,
 };
 use crate::ProtectionSide;
@@ -16,7 +16,7 @@ use ql_math::brent_solve;
 const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 
 // ============================================================================
-// 7. Spot & Forward-Starting Index CDS and CDO Tranche Pricers
+// 1. Spot & Forward-Starting Index CDS and CDO Tranche Pricers
 // ============================================================================
 
 /// Subordination convention for forward-starting CDO tranches ($T_s > 0$) and tranche swaptions.
@@ -56,6 +56,7 @@ pub struct MarkovIndexCdsReport<T = f64> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarkovCdoTrancheSpec<T = f64> {
     pub side: ProtectionSide,
+    /// Reference pool notional (tranche face is `notional * (detachment - attachment)`).
     pub notional: T,
     pub attachment: T,
     pub detachment: T,
@@ -79,6 +80,7 @@ pub struct MarkovCdoTrancheReport<T = f64> {
     pub npv: T,
     pub fair_running_spread: T,
     pub fair_upfront_fraction: T,
+    /// Expected tranche loss earned by maturity per unit reference pool notional.
     pub expected_tranche_loss_at_maturity: T,
 }
 
@@ -128,6 +130,19 @@ pub fn price_markov_index_cds<T: Real>(
         let mut extra = vec![spec.start_time];
         extra.extend_from_slice(&spec.payment_times);
         let grid = build_model_time_grid(model, &spatial, maturity, &extra, cfg, false)?;
+        let start_idx = find_nearest_grid_knot(
+            &grid,
+            spec.start_time,
+            "index CDS start_time missing from PDE grid",
+        )?;
+        let mut cpn_indices = Vec::with_capacity(periods.len());
+        for &(_, pe, _) in &periods {
+            cpn_indices.push(find_nearest_grid_knot(
+                &grid,
+                pe,
+                "index CDS payment knot missing from PDE grid",
+            )?);
+        }
 
         let mut p = spatial.init_state_vector(n_pool);
         let mut scratch = SweepScratch::new(p.len());
@@ -136,8 +151,9 @@ pub fn price_markov_index_cds<T: Real>(
         let (mut u_prot, mut u_sched, mut u_aod, mut cpn_ptr) =
             (T::zero(), T::zero(), T::zero(), 0usize);
 
-        for w in grid.windows(2) {
+        for (step_idx, w) in grid.windows(2).enumerate() {
             let (t_l, t_r) = (w[0], w[1]);
+            let grid_idx = step_idx + 1;
             let sl_idx = model.slice_index_for_step(t_r);
             forward_macro_step(
                 &spatial,
@@ -152,17 +168,16 @@ pub fn price_markov_index_cds<T: Real>(
             )?;
             let cur_loss = expect_state_vec(&p, &cum_losses, 0, n_pool, m);
             let cur_def = expect_state_vec(&p, &def_frac, 0, n_pool, m);
-            if t_r > spec.start_time + 1e-12 {
+            if grid_idx > start_idx {
                 let t_pay = step_payment_time(t_l, t_r, cfg.protection_timing);
                 let df_pay = discount.discount_factor_inner(t_pay);
                 u_prot += df_pay * (cur_loss - prev_loss);
-                if spec.settles_accrual
-                    && let Some((ps, pe, alpha)) = find_period_for_step(&periods, t_r)
-                {
+                if spec.settles_accrual && cpn_ptr < periods.len() {
+                    let (ps, pe, alpha) = periods[cpn_ptr];
                     u_aod += df_pay * (cur_def - prev_def) * (alpha * (t_pay - ps) / (pe - ps));
                 }
             }
-            while cpn_ptr < periods.len() && (periods[cpn_ptr].1 - t_r).abs() <= 1e-11 {
+            while cpn_ptr < periods.len() && cpn_indices[cpn_ptr] == grid_idx {
                 let (_, pe, alpha) = periods[cpn_ptr];
                 u_sched += discount.discount_factor_inner(pe)
                     * expect_state_vec(&p, &surv_not, 0, n_pool, m)
@@ -268,8 +283,21 @@ pub fn price_markov_cdo_tranche<T: Real>(
         let mut extra = vec![spec.start_time];
         extra.extend_from_slice(&spec.payment_times);
         let grid = build_model_time_grid(model, &spatial, maturity, &extra, cfg, false)?;
+        let start_idx = find_nearest_grid_knot(
+            &grid,
+            spec.start_time,
+            "CDO tranche start_time missing from PDE grid",
+        )?;
+        let mut cpn_indices = Vec::with_capacity(periods.len());
+        for &(_, pe, _) in &periods {
+            cpn_indices.push(find_nearest_grid_knot(
+                &grid,
+                pe,
+                "CDO tranche payment knot missing from PDE grid",
+            )?);
+        }
 
-        let (u_prot, u_sched, u_aod, etl_earned) = if spec.start_time <= 1e-14
+        let (u_prot, u_sched, u_aod, etl_earned) = if start_idx == 0
             || spec.forward_convention == ForwardTrancheConvention::SpotAttachmentForwardWindow
         {
             let tr_loss: Vec<T> = cum_losses
@@ -280,15 +308,12 @@ pub fn price_markov_cdo_tranche<T: Real>(
             let mut p = spatial.init_state_vector(n_pool);
             let mut scratch = SweepScratch::new(p.len());
             let mut prev_tl = expect_state_vec(&p, &tr_loss, 0, n_pool, m);
-            let mut tl_start = if spec.start_time <= 1e-14 {
-                prev_tl
-            } else {
-                T::zero()
-            };
+            let mut tl_start = if start_idx == 0 { prev_tl } else { T::zero() };
             let (mut up, mut us, mut ua, mut cpn_ptr) = (T::zero(), T::zero(), T::zero(), 0usize);
 
-            for w in grid.windows(2) {
+            for (step_idx, w) in grid.windows(2).enumerate() {
                 let (t_l, t_r) = (w[0], w[1]);
+                let grid_idx = step_idx + 1;
                 let sl_idx = model.slice_index_for_step(t_r);
                 forward_macro_step(
                     &spatial,
@@ -302,21 +327,20 @@ pub fn price_markov_cdo_tranche<T: Real>(
                     &mut scratch,
                 )?;
                 let cur_tl = expect_state_vec(&p, &tr_loss, 0, n_pool, m);
-                if (t_r - spec.start_time).abs() <= 1e-11 {
+                if grid_idx == start_idx {
                     tl_start = cur_tl;
                 }
-                if t_r > spec.start_time + 1e-12 {
+                if grid_idx > start_idx {
                     let t_pay = step_payment_time(t_l, t_r, cfg.protection_timing);
                     let df_pay = discount.discount_factor_inner(t_pay);
                     let d_tl = cur_tl - prev_tl;
                     up += df_pay * d_tl;
-                    if spec.settles_accrual
-                        && let Some((ps, pe, alpha)) = find_period_for_step(&periods, t_r)
-                    {
+                    if spec.settles_accrual && cpn_ptr < periods.len() {
+                        let (ps, pe, alpha) = periods[cpn_ptr];
                         ua += df_pay * d_tl * (alpha * (t_pay - ps) / (pe - ps));
                     }
                 }
-                while cpn_ptr < periods.len() && (periods[cpn_ptr].1 - t_r).abs() <= 1e-11 {
+                while cpn_ptr < periods.len() && cpn_indices[cpn_ptr] == grid_idx {
                     let (_, pe, alpha) = periods[cpn_ptr];
                     us += discount.discount_factor_inner(pe)
                         * expect_state_vec(&p, &tr_out, 0, n_pool, m)
@@ -331,25 +355,21 @@ pub fn price_markov_cdo_tranche<T: Real>(
             // and propagate conditional rows n_0..=N for each starting default count n_0.
             let mut p_ts = spatial.init_state_vector(n_pool);
             let mut scratch = SweepScratch::new(p_ts.len());
-            let mut ts_idx = 0usize;
-            for (idx, w) in grid.windows(2).enumerate() {
-                if w[1] <= spec.start_time + 1e-11 {
-                    let sl_idx = model.slice_index_for_step(w[1]);
-                    forward_macro_step(
-                        &spatial,
-                        &model.slices[sl_idx].rates_by_default_count,
-                        n_pool,
-                        0,
-                        n_pool,
-                        w[1] - w[0],
-                        cfg.integrator,
-                        &mut p_ts,
-                        &mut scratch,
-                    )?;
-                    ts_idx = idx + 1;
-                } else {
-                    break;
-                }
+            let ts_idx = start_idx;
+            for k in 0..ts_idx {
+                let (t_l, t_r) = (grid[k], grid[k + 1]);
+                let sl_idx = model.slice_index_for_step(t_r);
+                forward_macro_step(
+                    &spatial,
+                    &model.slices[sl_idx].rates_by_default_count,
+                    n_pool,
+                    0,
+                    n_pool,
+                    t_r - t_l,
+                    cfg.integrator,
+                    &mut p_ts,
+                    &mut scratch,
+                )?;
             }
             let mut fwd_ops = Vec::with_capacity(grid.len() - 1 - ts_idx);
             for k in ts_idx..(grid.len() - 1) {
@@ -408,7 +428,8 @@ pub fn price_markov_cdo_tranche<T: Real>(
                 p_cond[n0 * m..(n0 + 1) * m].copy_from_slice(row_slice);
 
                 let (mut prev_tl, mut cpn_ptr) = (T::zero(), 0usize);
-                for op in &fwd_ops {
+                for (op_idx, op) in fwd_ops.iter().enumerate() {
+                    let grid_idx = ts_idx + op_idx + 1;
                     op.apply_forward(
                         &spatial,
                         &model.slices[op.slice_idx].rates_by_default_count,
@@ -423,12 +444,11 @@ pub fn price_markov_cdo_tranche<T: Real>(
                     let df_pay = discount.discount_factor_inner(t_pay);
                     let d_tl = cur_tl - prev_tl;
                     up += df_pay * d_tl;
-                    if spec.settles_accrual
-                        && let Some((ps, pe, alpha)) = find_period_for_step(&periods, op.t_r)
-                    {
+                    if spec.settles_accrual && cpn_ptr < periods.len() {
+                        let (ps, pe, alpha) = periods[cpn_ptr];
                         ua += df_pay * d_tl * (alpha * (t_pay - ps) / (pe - ps));
                     }
-                    while cpn_ptr < periods.len() && (periods[cpn_ptr].1 - op.t_r).abs() <= 1e-11 {
+                    while cpn_ptr < periods.len() && cpn_indices[cpn_ptr] == grid_idx {
                         let (_, pe, alpha) = periods[cpn_ptr];
                         us += discount.discount_factor_inner(pe)
                             * expect_state_vec(&p_cond, &tr_out, n0, n_pool, m)
@@ -499,7 +519,7 @@ pub fn price_markov_cdo_tranche<T: Real>(
 }
 
 // ============================================================================
-// 6. Companion Gillespie / CTMC & Continuous Jump-Diffusion Monte Carlo Verifier
+// 2. Companion Gillespie / CTMC & Continuous Jump-Diffusion Monte Carlo Verifier
 // ============================================================================
 
 /// Simulation mode for [`simulate_markov_loss_mc`].
@@ -693,6 +713,12 @@ pub fn simulate_markov_loss_mc(
             cfg.num_paths, MAX_MARKOV_MC_PATHS
         )));
     }
+    if cfg.max_events_per_path > MAX_MARKOV_MC_EVENTS_PER_PATH {
+        return Err(MarkovLossSmileError::GridCapExceeded(format!(
+            "max_events_per_path {} exceeds MAX_MARKOV_MC_EVENTS_PER_PATH {}",
+            cfg.max_events_per_path, MAX_MARKOV_MC_EVENTS_PER_PATH
+        )));
+    }
     if !cfg.horizon.is_finite()
         || cfg.horizon < 0.0
         || cfg.max_events_per_path == 0
@@ -734,6 +760,10 @@ pub fn simulate_markov_loss_mc(
             }
             segs.sort_by(f64::total_cmp);
             segs.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+            let ts_idx = cfg
+                .forward_start_time
+                .map(|ts| find_nearest_grid_knot(&segs, ts, "MC forward_start_time knot missing"))
+                .transpose()?;
 
             let (j0, w0, j1, _) = spatial.init_weights;
             for path in 0..cfg.num_paths as u64 {
@@ -742,7 +772,7 @@ pub fn simulate_markov_loss_mc(
                 let mut j = if rng.next_u01() < w0 { j0 } else { j1 };
                 let (mut events, mut n_ts) = (0usize, 0usize);
 
-                for w in segs.windows(2) {
+                for (step_idx, w) in segs.windows(2).enumerate() {
                     let (mut t, t_end) = (w[0], w[1]);
                     let rates =
                         &model.slices[model.slice_index_for_step(t_end)].rates_by_default_count;
@@ -779,9 +809,7 @@ pub fn simulate_markov_loss_mc(
                             j = if rng.next_u01() < kw0 { k0 } else { k1 };
                         }
                     }
-                    if let Some(ts) = cfg.forward_start_time
-                        && (t_end - ts).abs() <= 1e-11
-                    {
+                    if ts_idx == Some(step_idx + 1) {
                         n_ts = n;
                     }
                 }
@@ -813,12 +841,17 @@ pub fn simulate_markov_loss_mc(
                 knots.push(ts);
             }
             let grid = build_time_grid(0.0, cfg.horizon, &knots, time_steps_per_year, None, &[])?;
+            let ts_idx = cfg
+                .forward_start_time
+                .map(|ts| find_nearest_grid_knot(&grid, ts, "MC forward_start_time knot missing"))
+                .transpose()?;
             let sf = &model.spread_factor;
 
             for path in 0..cfg.num_paths as u64 {
                 let mut rng = SplitMix64::for_path(cfg.seed, path);
-                let (mut n, mut x, mut n_ts) = (0usize, sf.initial_factor, 0usize);
-                for w in grid.windows(2) {
+                let (mut n, mut x, mut events, mut n_ts) =
+                    (0usize, sf.initial_factor, 0usize, 0usize);
+                for (step_idx, w) in grid.windows(2).enumerate() {
                     let dt = w[1] - w[0];
                     let rates =
                         &model.slices[model.slice_index_for_step(w[1])].rates_by_default_count;
@@ -846,14 +879,18 @@ pub fn simulate_markov_loss_mc(
                             break;
                         }
                         rem -= wait;
+                        events += 1;
+                        if events > cfg.max_events_per_path {
+                            return Err(MarkovLossSmileError::PathEventCapExceeded(
+                                cfg.max_events_per_path,
+                            ));
+                        }
                         n += 1;
                         jump_dx += sf.default_jump * (-sf.mean_reversion * rem).exp();
                         x_eff += sf.default_jump;
                     }
                     x = x_next_ou + jump_dx;
-                    if let Some(ts) = cfg.forward_start_time
-                        && (w[1] - ts).abs() <= 1e-11
-                    {
+                    if ts_idx == Some(step_idx + 1) {
                         n_ts = n;
                     }
                 }
@@ -903,7 +940,7 @@ pub fn simulate_markov_loss_mc(
 }
 
 // ============================================================================
-// 1. 1D-IFT Black & Bachelier Implied Spread Volatilities
+// 3. 1D-IFT Black & Bachelier Implied Spread Volatilities
 // ============================================================================
 
 /// Option side for credit index options and CDO tranche swaptions.

@@ -2320,7 +2320,7 @@ fn test6_adversarial_regressions_bermudan_kkt_rank_extra_times_mta_zero_zciis_fx
         .with_euler_allocation(true);
     let exposure_times = vec![0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 
-    // 1. [HIGH-1] BermudanSwaption has non-zero t=0 DV01 in try_build_cg_xva_compression_spec.
+    // 1. BermudanSwaption has non-zero t=0 DV01 in try_build_cg_xva_compression_spec.
     let berm = CgXvaTradeSpec::BermudanSwaption(
         CamBermudanSwaption::new(
             0,
@@ -2358,7 +2358,7 @@ fn test6_adversarial_regressions_bermudan_kkt_rank_extra_times_mta_zero_zciis_fx
         .expect("Bermudan KKT compression must converge");
     assert!(berm_kkt.max_equality_residual < 1e-12);
 
-    // 2. [HIGH-2] Colinear 3-trade USD/EUR book and 2-trade multi-ccy book produce orthonormal
+    // 2. Colinear 3-trade USD/EUR book and 2-trade multi-ccy book produce orthonormal
     // full-row-rank neutrality matrices and solve cleanly; bad lengths/weights rejected upfront.
     let colinear_book = vec![
         usd_payer_swap(6_000_000.0, 0.036),
@@ -2451,7 +2451,7 @@ fn test6_adversarial_regressions_bermudan_kkt_rank_extra_times_mta_zero_zciis_fx
         .is_err()
     );
 
-    // 3. [HIGH-3] Cache try_build_with_extra_sim_times preserves extra_times > max(exposure_times)
+    // 3. Cache try_build_with_extra_sim_times preserves extra_times > max(exposure_times)
     // so a pre-deal BermudanSwaption with post-horizon exercise dates evaluates & matches full scratch.
     let short_exp = vec![0.5, 1.0, 1.5, 2.0];
     let base_only = vec![usd_payer_swap(5_000_000.0, 0.037)];
@@ -2502,7 +2502,7 @@ fn test6_adversarial_regressions_bermudan_kkt_rank_extra_times_mta_zero_zciis_fx
         "post-horizon Bermudan cached vs full SIMD AAD",
     );
 
-    // 4. [MEDIUM-4] Continuous mta -> 0+ limit with mta_smooth_eps > 0 AND exact Dual<1>/SIMD/FD
+    // 4. Continuous mta -> 0+ limit with mta_smooth_eps > 0 AND exact Dual<1>/SIMD/FD
     // parity wrt mta_call & mta_post under eps_eff(m) = m*eps / sqrt(m^2 + eps^2).
     let eval_at_mta = |mc: f64, mp: f64| -> f64 {
         let o = CgXvaEnhancedOptions::default().with_csa(
@@ -2562,7 +2562,7 @@ fn test6_adversarial_regressions_bermudan_kkt_rank_extra_times_mta_zero_zciis_fx
         "d_mta_post under continuous eps_eff(m)",
     );
 
-    // 5. [MEDIUM-5] Foreign-ccy Zciis SA-CCR KVA add-on converts notional by FX spot & populates
+    // 5. Foreign-ccy Zciis SA-CCR KVA add-on converts notional by FX spot & populates
     // d_fx_spots; legacy csa_threshold triggers margined MF; CRE52.48 10/252 floor on tau.
     let ext_zciis =
         CgXvaMarketExtensions::default().with_inflation_factors(vec![CgXvaInflationFactorSpec {
@@ -2663,7 +2663,7 @@ fn test6_adversarial_regressions_bermudan_kkt_rank_extra_times_mta_zero_zciis_fx
         "legacy market.csa_threshold must reduce KVA via margined SA-CCR MF"
     );
 
-    // 6. [MEDIUM-6] im_covariance in try_build_cg_xva_compression_spec is grid-refinement consistent
+    // 6. im_covariance in try_build_cg_xva_compression_spec is grid-refinement consistent
     // (does not halve when exposure grid is refined 2x).
     let coarse_t = vec![0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
     let fine_t = vec![
@@ -2701,7 +2701,7 @@ fn test6_adversarial_regressions_bermudan_kkt_rank_extra_times_mta_zero_zciis_fx
         "im_covariance should remain O(1) across 2x grid refinement, got ratio={ratio:.4}"
     );
 
-    // 7. [LOW-9] Duplicate WWR credit factor index rejected cleanly with zero tape leak.
+    // 7. Duplicate WWR credit factor index rejected cleanly with zero tape leak.
     let bad_wwr = CgXvaEnhancedOptions::default().with_wwr(CgXvaWwrSpec::bilateral(0, 0));
     let guard = SimdTapeScope::guard();
     let len0 = SimdTapeScope::with_active(|t| t.len());
@@ -2723,7 +2723,7 @@ fn test6_adversarial_regressions_bermudan_kkt_rank_extra_times_mta_zero_zciis_fx
 
 #[test]
 fn cash_settled_bermudan_mpor0_closely_spaced_exposure_times_simd_aad_vs_fd() {
-    // [LOW-5] CashSettled BermudanSwaption under mpor_steps == 0 cashflow-gap CSA with
+    // CashSettled BermudanSwaption under mpor_steps == 0 cashflow-gap CSA with
     // closely spaced exposure_times (t_m - prev_t_cf < 16 * tol and t_m - 16 * tol < t_ex <= prev_t_cf):
     // `fold_bermudan_cotangents_f64` must share clamped `date_window_lo(t_m, prev_t_cf)` so
     // Pass-2 SIMD AAD matches central FD without double-counting `cf_date_*`.

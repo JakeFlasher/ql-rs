@@ -1,4 +1,4 @@
-//! Out-of-sample Stage-2 engines for coupled nonlinear & doubly-reflected FBSDEs:
+//! Out-of-sample primal-dual certification and SIMD AAD sensitivity engines for coupled nonlinear & doubly-reflected FBSDEs:
 //! - Non-nested convex/concave Fenchel--Legendre primal-dual certification
 //!   ([`try_certify_fbsde_primal_dual`], Bender--Schweizer--Zhuo 2017; Rogers 2002) with
 //!   certified 2nd-order Itô--Taylor Brownian-Hessian martingale variance reduction.
@@ -12,7 +12,8 @@ use super::{
     DbdpSolution, FbsdeDriverCurvature, FbsdeDriverSpec, FbsdeObstacleSpec, ForwardSdeSpec,
     NonlinearFbsdeError, NonlinearFbsdeProblem, SimdDriverVars, SliceBasis, SliceBasisKind,
     dot_f64, eval_1d_basis, fbsde_antithetic_pair, fbsde_dim_err, fbsde_invalid,
-    fill_philox_normals, is_valid_smoothing_eps, smooth_pos_and_d1_simd8, step_forward_state_f64,
+    fill_philox_normals, is_valid_smoothing_eps, ou_diffusion_scale, smooth_pos_and_d1_simd8,
+    step_forward_state_f64,
 };
 use crate::chebyshev_tensor_train::ChebyshevTensorTrain;
 use ql_ad::{F64x8, SimdTapeScope, TapeVar8};
@@ -819,23 +820,228 @@ pub struct FbsdeSimd8SensitivityReport {
     pub malliavin_ito_z0_l2_diff: f64,
 }
 
-/// Primal-only Stage-2 `FrozenPolicyDanskin` evaluation matching [`try_compute_fbsde_simd8_sensitivities`].
+struct FrozenPolicySetup {
+    d: usize,
+    sigma0: Vec<Vec<f64>>,
+    inv_w: Vec<f64>,
+    n_steps: usize,
+    dt: f64,
+    sqrt_dt: f64,
+    itm_only: bool,
+    g0: Vec<f64>,
+}
+
+impl FrozenPolicySetup {
+    fn prepare(
+        problem: &NonlinearFbsdeProblem,
+        policy: &DbdpSolution,
+        config: &FbsdeSimd8Config,
+    ) -> Result<Self, NonlinearFbsdeError> {
+        problem.validate()?;
+        config.validate()?;
+        policy.validate_for_problem(problem)?;
+        let d = problem.forward_sde.dim();
+        let (_, sigma0, inv_w) = problem.forward_sde.validate_and_factor()?;
+        let n_steps = problem.n_steps;
+        let dt = problem.maturity / (n_steps as f64);
+        let g0 = solve_lower_triangular_transpose_f64(&policy.sigma0, &policy.z0)?;
+        Ok(Self {
+            d,
+            sigma0,
+            inv_w,
+            n_steps,
+            dt,
+            sqrt_dt: dt.sqrt(),
+            itm_only: problem.use_itm_only_exercise(config.payoff_smoothing_eps),
+            g0,
+        })
+    }
+}
+
+#[inline]
+fn implicit_euler_step_f64(
+    driver: &FbsdeDriverSpec<f64>,
+    rhs: f64,
+    z_k: &[f64],
+    inv_w: &[f64],
+    dt: f64,
+    iters: usize,
+    df_dz: &mut [f64],
+) -> Result<f64, NonlinearFbsdeError> {
+    let mut u = rhs;
+    for _ in 0..iters {
+        let (fv, df_dy) = driver.eval_val_and_grad_f64(u, z_k, inv_w, df_dz);
+        let denom = 1.0 - df_dy * dt;
+        if !fv.is_finite() || !denom.is_finite() || denom.abs() <= 1e-12 {
+            return Err(NonlinearFbsdeError::ConvergenceFailure(
+                "frozen-policy implicit Euler pole or non-finite iterate".into(),
+            ));
+        }
+        u -= (u - fv * dt - rhs) / denom;
+        if !u.is_finite() {
+            return Err(NonlinearFbsdeError::NonFinite(
+                "frozen-policy implicit Euler iterate",
+            ));
+        }
+    }
+    Ok(u)
+}
+
+#[inline]
+fn implicit_euler_step_simd8(
+    driver_v: &SimdDriverVars,
+    rhs: TapeVar8,
+    z_k: &[TapeVar8],
+    inv_w_v: &[TapeVar8],
+    dt: f64,
+    iters: usize,
+) -> Result<TapeVar8, NonlinearFbsdeError> {
+    let mut u = rhs;
+    for _ in 0..iters {
+        let (fv, df_dy) = driver_v.eval_val_and_dy_simd8(u, z_k, inv_w_v);
+        let denom = TapeVar8::one() - df_dy * dt;
+        if !fv.all_lanes_finite()
+            || !denom.all_lanes_finite()
+            || denom.to_array().iter().any(|&v| v.abs() <= 1e-12)
+        {
+            return Err(NonlinearFbsdeError::ConvergenceFailure(
+                "SIMD8 implicit Euler pole or non-finite iterate".into(),
+            ));
+        }
+        u = u - (u - fv * dt - rhs) / denom;
+        if !u.all_lanes_finite() {
+            return Err(NonlinearFbsdeError::NonFinite(
+                "SIMD8 implicit Euler iterate",
+            ));
+        }
+    }
+    Ok(u)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_policy_slice_simd8(
+    k: usize,
+    policy: &DbdpSolution,
+    z0_v: &[TapeVar8],
+    co_k: &[TapeVar8],
+    sigma0_v: &[Vec<TapeVar8>],
+    gu_buf: &mut [TapeVar8],
+    z_out: &mut [TapeVar8],
+) -> Result<TapeVar8, NonlinearFbsdeError> {
+    if k == 0 {
+        z_out.copy_from_slice(z0_v);
+        return Ok(TapeVar8::from_f64(policy.continuation_y0));
+    }
+    let sl = &policy.slices[k - 1];
+    let u_k = if let Some(tt) = &sl.tensor_train {
+        eval_tt_val_and_grad_simd8(tt, co_k, gu_buf)?
+    } else {
+        eval_u_and_grad_u_simd8(&sl.basis, co_k, &sl.theta, gu_buf)
+    };
+    let d = sigma0_v.len();
+    for j in 0..d {
+        let mut acc = TapeVar8::zero();
+        for i in j..d {
+            acc += sigma0_v[i][j] * gu_buf[i];
+        }
+        z_out[j] = acc;
+    }
+    Ok(u_k)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_crisp_obstacle_masks_simd8(
+    obstacle: &FbsdeObstacleSpec,
+    k: usize,
+    st_k: &[TapeVar8],
+    u_k: TapeVar8,
+    active_lanes: usize,
+    use_itm: bool,
+    payoff_smoothing_eps: f64,
+    obstacle_smoothing_eps: f64,
+    ex_mask: &mut [f64; 8],
+    can_mask: &mut [f64; 8],
+) -> Result<(), NonlinearFbsdeError> {
+    *ex_mask = [-1.0; 8];
+    *can_mask = [-1.0; 8];
+    if !obstacle.can_exercise(k) && !obstacle.can_cancel(k) {
+        return Ok(());
+    }
+    let d = st_k.len();
+    let ua = u_k.to_array();
+    let mut sl_state = vec![0.0_f64; d];
+    for lane in 0..active_lanes {
+        for i in 0..d {
+            sl_state[i] = st_k[i].to_array()[lane];
+        }
+        let (lo, hi) = obstacle.eval_bounds_f64(k, &sl_state, payoff_smoothing_eps)?;
+        if obstacle_smoothing_eps == 0.0 {
+            ex_mask[lane] = match lo {
+                Some(l) if (!use_itm || l > 0.0) && l >= ua[lane] => 1.0,
+                _ => -1.0,
+            };
+            can_mask[lane] = if hi.is_some_and(|h| ua[lane] >= h) {
+                1.0
+            } else {
+                -1.0
+            };
+        }
+    }
+    if obstacle_smoothing_eps == 0.0 {
+        let last = active_lanes - 1;
+        for lane in active_lanes..8 {
+            ex_mask[lane] = ex_mask[last];
+            can_mask[lane] = can_mask[last];
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blend_obstacle_simd8(
+    obstacle: &FbsdeObstacleSpec,
+    k: usize,
+    u: TapeVar8,
+    u_h: TapeVar8,
+    st_k: &[TapeVar8],
+    payoff_eps: f64,
+    obstacle_eps: f64,
+    ex_mask: [f64; 8],
+    can_mask: [f64; 8],
+) -> TapeVar8 {
+    let lo_v = obstacle
+        .active_lower(k)
+        .map(|p| p.eval_simd8(st_k, payoff_eps));
+    let hi_v = obstacle
+        .active_upper(k)
+        .map(|p| p.eval_simd8(st_k, payoff_eps));
+    if obstacle_eps > 0.0 && (lo_v.is_some() || hi_v.is_some()) {
+        let w_lo = lo_v.map_or(TapeVar8::zero(), |l| {
+            smooth_pos_and_d1_simd8(l - u_h, obstacle_eps).1
+        });
+        let w_hi = hi_v.map_or(TapeVar8::zero(), |h| {
+            smooth_pos_and_d1_simd8(u_h - h, obstacle_eps).1 * (TapeVar8::one() - w_lo)
+        });
+        u * (TapeVar8::one() - w_lo - w_hi)
+            + lo_v.map_or(TapeVar8::zero(), |l| l * w_lo)
+            + hi_v.map_or(TapeVar8::zero(), |h| h * w_hi)
+    } else {
+        let y1 = hi_v.map_or(u, |h| TapeVar8::from_array(can_mask).select_ge_zero(h, u));
+        lo_v.map_or(y1, |l| TapeVar8::from_array(ex_mask).select_ge_zero(l, y1))
+    }
+}
+
+/// Primal-only `FrozenPolicyDanskin` evaluation matching [`try_compute_fbsde_simd8_sensitivities`].
 pub fn try_eval_fbsde_frozen_policy_primal(
     problem: &NonlinearFbsdeProblem,
     policy: &DbdpSolution,
     config: &FbsdeSimd8Config,
 ) -> Result<(f64, f64), NonlinearFbsdeError> {
-    problem.validate()?;
-    config.validate()?;
-    policy.validate_for_problem(problem)?;
-    let d = problem.forward_sde.dim();
-    let (_, sigma0, inv_w) = problem.forward_sde.validate_and_factor()?;
-    let (n_steps, dt) = (problem.n_steps, problem.maturity / (problem.n_steps as f64));
-    let itm_only = problem.use_itm_only_exercise(config.payoff_smoothing_eps);
-    let sqrt_dt = dt.sqrt();
-    let g0 = solve_lower_triangular_transpose_f64(&policy.sigma0, &policy.z0)?;
+    let setup = FrozenPolicySetup::prepare(problem, policy, config)?;
+    let (d, n_steps, dt, sqrt_dt) = (setup.d, setup.n_steps, setup.dt, setup.sqrt_dt);
     let z0_cur: Vec<f64> = (0..d)
-        .map(|j| (j..d).map(|i| sigma0[i][j] * g0[i]).sum())
+        .map(|j| (j..d).map(|i| setup.sigma0[i][j] * setup.g0[i]).sum())
         .collect();
     let (rng, mut zb, mut df_dz) = (PhiloxRng::new(config.seed), vec![0.0; d], vec![0.0; d]);
     let mut states = vec![vec![0.0; d]; n_steps + 1];
@@ -862,7 +1068,7 @@ pub fn try_eval_fbsde_frozen_policy_primal(
             }
             step_forward_state_f64(
                 &problem.forward_sde,
-                &sigma0,
+                &setup.sigma0,
                 dt,
                 &states[k],
                 &coords[k],
@@ -877,7 +1083,7 @@ pub fn try_eval_fbsde_frozen_policy_primal(
                 u_h[0] = policy.continuation_y0;
                 z_h[0].copy_from_slice(&z0_cur);
             } else {
-                let (uk, zk) = policy.slices[k - 1].eval_u_and_z(&coords[k], &sigma0)?;
+                let (uk, zk) = policy.slices[k - 1].eval_u_and_z(&coords[k], &setup.sigma0)?;
                 u_h[k] = uk;
                 z_h[k] = zk;
             }
@@ -892,24 +1098,15 @@ pub fn try_eval_fbsde_frozen_policy_primal(
         }
         for k in (0..n_steps).rev() {
             let rhs = y_k - dot_f64(&z_h[k], &dwp[k]);
-            let mut u = rhs;
-            for _ in 0..config.implicit_euler_iters {
-                let (fv, df_dy) = problem
-                    .driver
-                    .eval_val_and_grad_f64(u, &z_h[k], &inv_w, &mut df_dz);
-                let denom = 1.0 - df_dy * dt;
-                if !fv.is_finite() || !denom.is_finite() || denom.abs() <= 1e-12 {
-                    return Err(NonlinearFbsdeError::ConvergenceFailure(
-                        "frozen-policy implicit Euler pole or non-finite iterate".into(),
-                    ));
-                }
-                u -= (u - fv * dt - rhs) / denom;
-                if !u.is_finite() {
-                    return Err(NonlinearFbsdeError::NonFinite(
-                        "frozen-policy implicit Euler iterate",
-                    ));
-                }
-            }
+            let u = implicit_euler_step_f64(
+                &problem.driver,
+                rhs,
+                &z_h[k],
+                &setup.inv_w,
+                dt,
+                config.implicit_euler_iters,
+                &mut df_dz,
+            )?;
             let (lo, hi) =
                 problem
                     .obstacle
@@ -920,7 +1117,7 @@ pub fn try_eval_fbsde_frozen_policy_primal(
                 lo,
                 hi,
                 config.obstacle_smoothing_eps,
-                itm_only && k > 0,
+                setup.itm_only && k > 0,
             );
             if !y_k.is_finite() {
                 return Err(NonlinearFbsdeError::NonFinite("frozen-policy backward Y_k"));
@@ -1030,15 +1227,15 @@ pub fn try_compute_fbsde_simd8_sensitivities(
     policy: &DbdpSolution,
     config: &FbsdeSimd8Config,
 ) -> Result<FbsdeSimd8SensitivityReport, NonlinearFbsdeError> {
-    problem.validate()?;
-    config.validate()?;
-    policy.validate_for_problem(problem)?;
-    let d = problem.forward_sde.dim();
-    let (_, sigma0_p, _) = problem.forward_sde.validate_and_factor()?;
-    let g0 = solve_lower_triangular_transpose_f64(&policy.sigma0, &policy.z0)?;
-    let (n_steps, dt) = (problem.n_steps, problem.maturity / (problem.n_steps as f64));
-    let itm_only = problem.use_itm_only_exercise(config.payoff_smoothing_eps);
-    let (sqrt_dt, anc) = (dt.sqrt(), &policy.anchor);
+    let setup = FrozenPolicySetup::prepare(problem, policy, config)?;
+    let (d, n_steps, dt, sqrt_dt, itm_only) = (
+        setup.d,
+        setup.n_steps,
+        setup.dt,
+        setup.sqrt_dt,
+        setup.itm_only,
+    );
+    let (sigma0_p, g0, anc) = (&setup.sigma0, &setup.g0, &policy.anchor);
 
     let _guard = SimdTapeScope::guard_with_capacity(256 + n_steps * (64 * d + 128));
     SimdTapeScope::rollback_on_err(|| {
@@ -1155,12 +1352,7 @@ pub fn try_compute_fbsde_simd8_sensitivities(
                             long_run_mean: lm,
                             ..
                         } => {
-                            let t = 2.0 * mr[i] * dt;
-                            let ds = if t <= 1e-12 {
-                                1.0
-                            } else {
-                                (-(-t).exp_m1() / t).sqrt()
-                            };
+                            let ds = ou_diffusion_scale(mr[i], dt);
                             st_v[k + 1][i] = TapeVar8::from_f64(lm[i])
                                 + (st_v[k][i] - lm[i]) * (-mr[i] * dt).exp()
                                 + diff * ds;
@@ -1168,104 +1360,56 @@ pub fn try_compute_fbsde_simd8_sensitivities(
                         }
                     }
                 }
-                if k == 0 {
-                    uh_v[0] = TapeVar8::from_f64(policy.continuation_y0);
-                    zh_v[0].copy_from_slice(&z0_v);
-                } else {
-                    let sl = &policy.slices[k - 1];
-                    uh_v[k] = if let Some(tt) = &sl.tensor_train {
-                        eval_tt_val_and_grad_simd8(tt, &co_v[k], &mut gu_b)?
-                    } else {
-                        eval_u_and_grad_u_simd8(&sl.basis, &co_v[k], &sl.theta, &mut gu_b)
-                    };
-                    for j in 0..d {
-                        let mut acc = TapeVar8::zero();
-                        for i in j..d {
-                            acc += sigma0_v[i][j] * gu_b[i];
-                        }
-                        zh_v[k][j] = acc;
-                    }
-                }
-                (ex_m[k], can_m[k]) = ([-1.0; 8], [-1.0; 8]);
-                if problem.obstacle.can_exercise(k) || problem.obstacle.can_cancel(k) {
-                    let ua = uh_v[k].to_array();
-                    let active_lanes = (n_eval - base).min(8);
-                    let use_itm = itm_only && k > 0;
-                    for lane in 0..active_lanes {
-                        let sl_state: Vec<f64> =
-                            (0..d).map(|i| st_v[k][i].to_array()[lane]).collect();
-                        let (lo, hi) = problem.obstacle.eval_bounds_f64(
-                            k,
-                            &sl_state,
-                            config.payoff_smoothing_eps,
-                        )?;
-                        if config.obstacle_smoothing_eps == 0.0 {
-                            ex_m[k][lane] = match lo {
-                                Some(l) if (!use_itm || l > 0.0) && l >= ua[lane] => 1.0,
-                                _ => -1.0,
-                            };
-                            can_m[k][lane] = if hi.is_some_and(|h| ua[lane] >= h) {
-                                1.0
-                            } else {
-                                -1.0
-                            };
-                        }
-                    }
-                    if config.obstacle_smoothing_eps == 0.0 {
-                        let last = active_lanes - 1;
-                        for lane in active_lanes..8 {
-                            ex_m[k][lane] = ex_m[k][last];
-                            can_m[k][lane] = can_m[k][last];
-                        }
-                    }
-                }
+                uh_v[k] = eval_policy_slice_simd8(
+                    k,
+                    policy,
+                    &z0_v,
+                    &co_v[k],
+                    &sigma0_v,
+                    &mut gu_b,
+                    &mut zh_v[k],
+                )?;
+                fill_crisp_obstacle_masks_simd8(
+                    &problem.obstacle,
+                    k,
+                    &st_v[k],
+                    uh_v[k],
+                    (n_eval - base).min(8),
+                    itm_only && k > 0,
+                    config.payoff_smoothing_eps,
+                    config.obstacle_smoothing_eps,
+                    &mut ex_m[k],
+                    &mut can_m[k],
+                )?;
             }
 
             let pe = config.payoff_smoothing_eps;
             let oe = config.obstacle_smoothing_eps;
-            let ob = &problem.obstacle;
             let mut y_k = problem.terminal_payoff.eval_simd8(&st_v[n_steps], pe);
             if !y_k.all_lanes_finite() {
                 return Err(NonlinearFbsdeError::NonFinite("SIMD8 terminal payoff"));
             }
             for k in (0..n_steps).rev() {
                 let rhs = y_k - (0..d).fold(TapeVar8::zero(), |a, j| a + zh_v[k][j] * dw_c[k][j]);
-                let mut u = rhs;
-                for _ in 0..config.implicit_euler_iters {
-                    let (fv, df_dy) = driver_v.eval_val_and_dy_simd8(u, &zh_v[k], &inv_w_v);
-                    let denom = TapeVar8::one() - df_dy * dt;
-                    if !fv.all_lanes_finite()
-                        || !denom.all_lanes_finite()
-                        || denom.to_array().iter().any(|&v| v.abs() <= 1e-12)
-                    {
-                        return Err(NonlinearFbsdeError::ConvergenceFailure(
-                            "SIMD8 implicit Euler pole or non-finite iterate".into(),
-                        ));
-                    }
-                    u = u - (u - fv * dt - rhs) / denom;
-                    if !u.all_lanes_finite() {
-                        return Err(NonlinearFbsdeError::NonFinite(
-                            "SIMD8 implicit Euler iterate",
-                        ));
-                    }
-                }
-                let lo_v = ob.active_lower(k).map(|p| p.eval_simd8(&st_v[k], pe));
-                let hi_v = ob.active_upper(k).map(|p| p.eval_simd8(&st_v[k], pe));
-                y_k = if oe > 0.0 && (lo_v.is_some() || hi_v.is_some()) {
-                    let w_lo = lo_v.map_or(TapeVar8::zero(), |l| {
-                        smooth_pos_and_d1_simd8(l - uh_v[k], oe).1
-                    });
-                    let w_hi = hi_v.map_or(TapeVar8::zero(), |h| {
-                        smooth_pos_and_d1_simd8(uh_v[k] - h, oe).1 * (TapeVar8::one() - w_lo)
-                    });
-                    u * (TapeVar8::one() - w_lo - w_hi)
-                        + lo_v.map_or(TapeVar8::zero(), |l| l * w_lo)
-                        + hi_v.map_or(TapeVar8::zero(), |h| h * w_hi)
-                } else {
-                    let y1 =
-                        hi_v.map_or(u, |h| TapeVar8::from_array(can_m[k]).select_ge_zero(h, u));
-                    lo_v.map_or(y1, |l| TapeVar8::from_array(ex_m[k]).select_ge_zero(l, y1))
-                };
+                let u = implicit_euler_step_simd8(
+                    &driver_v,
+                    rhs,
+                    &zh_v[k],
+                    &inv_w_v,
+                    dt,
+                    config.implicit_euler_iters,
+                )?;
+                y_k = blend_obstacle_simd8(
+                    &problem.obstacle,
+                    k,
+                    u,
+                    uh_v[k],
+                    &st_v[k],
+                    pe,
+                    oe,
+                    ex_m[k],
+                    can_m[k],
+                );
             }
             if !y_k.all_lanes_finite() {
                 return Err(NonlinearFbsdeError::NonFinite("SIMD8 backward Y_0"));

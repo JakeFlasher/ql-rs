@@ -994,7 +994,7 @@ pub fn try_calibrate_fx_triangle_local_corr<
                             col_out: &mut col_out,
                             c_sc: &mut c_sc,
                         };
-                        adi.step_in_place(&mut q_sub, h_sub, 1.0, true, &mut ops);
+                        adi.step_in_place_with_theta(&mut q_sub, h_sub, 1.0, true, &mut ops);
                     }
                     q_next.copy_from_slice(&q_sub);
                     project_gyongy_local_corr(
@@ -1043,7 +1043,14 @@ pub fn try_calibrate_fx_triangle_local_corr<
                         col_out: &mut col_out,
                         c_sc: &mut c_sc,
                     };
-                    adi.step_into(&q, &mut q_next, h, FX_TRIANGLE_HV_THETA, false, &mut ops);
+                    adi.step_into_with_theta(
+                        &q,
+                        &mut q_next,
+                        h,
+                        FX_TRIANGLE_HV_THETA,
+                        false,
+                        &mut ops,
+                    );
                     project_gyongy_local_corr(
                         &q_next,
                         nx,

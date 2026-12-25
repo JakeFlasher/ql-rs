@@ -5,20 +5,20 @@
 
 use super::{
     DiscountOps, DownturnLgdSpec, ForwardTrancheConvention, Jet1, LgdOps, LocalIntensitySlice,
-    MAX_MARKOV_MATURITY_SLICES, MAX_MARKOV_POOL_SIZE, MResult, MarkovDiscountCurve,
-    MarkovLossSmileError, MarkovLossSmileModel, MarkovLossSolverConfig, MarkovOptionSide,
-    MarkovProtectionTiming, MarkovScalar, ModelOps, SpatialDiscretization, SpreadFactorOps,
-    SpreadFactorParams, StepOperator, SweepScratch, build_model_time_grid,
-    build_spatial_discretization, build_time_grid, compute_q_max_by_slice, dot_slice,
-    find_period_for_step, forward_macro_step, invert_bachelier_spread_implied_vol,
-    invert_black_spread_implied_vol, resolve_coupon_periods, step_payment_time, tranche_layer_loss,
+    MAX_MARKOV_MATURITY_SLICES, MResult, MarkovDiscountCurve, MarkovLossSmileError,
+    MarkovLossSmileModel, MarkovLossSolverConfig, MarkovOptionSide, MarkovProtectionTiming,
+    MarkovScalar, ModelOps, SpatialDiscretization, SpreadFactorOps, SpreadFactorParams,
+    StepOperator, SweepScratch, build_model_time_grid, build_spatial_discretization,
+    build_time_grid, compute_q_max_by_slice, dot_slice, find_nearest_grid_knot, forward_macro_step,
+    forward_slice_sweep, invert_bachelier_spread_implied_vol, invert_black_spread_implied_vol,
+    resolve_coupon_periods, step_payment_time, tranche_layer_loss, validate_base_model_params,
 };
 use crate::ArbitrageFreeEtlSurface;
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope};
 
 // ============================================================================
-// 2. Endogenous Multi-Strike CDX / iTraxx Index Option Smile
+// 1. Endogenous Multi-Strike CDX / iTraxx Index Option Smile
 // ============================================================================
 
 /// Multi-strike European CDX / iTraxx credit index option smile specification.
@@ -75,27 +75,31 @@ struct CdxExpiryState<S: MarkovScalar> {
     unit_fep: S,
 }
 
-fn find_nearest_grid_knot(grid: &[f64], target: f64, err_msg: &str) -> MResult<usize> {
-    grid.iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| (*a - target).abs().total_cmp(&(*b - target).abs()))
-        .filter(|&(_, &t)| (t - target).abs() <= 1e-11)
-        .map(|(i, _)| i)
-        .ok_or_else(|| MarkovLossSmileError::ConvergenceFailure(err_msg.into()))
+fn resolve_period_grid_indices(
+    grid: &[f64],
+    periods: &[(f64, f64, f64)],
+    err_msg: &str,
+) -> MResult<Vec<usize>> {
+    let mut indices = Vec::with_capacity(periods.len());
+    for &(_, pe, _) in periods {
+        indices.push(find_nearest_grid_knot(grid, pe, err_msg)?);
+    }
+    Ok(indices)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn add_scheduled_coupons<S: MarkovScalar>(
     periods: &[(f64, f64, f64)],
+    cpn_indices: &[usize],
     cpn_rev: &mut usize,
-    t_r: f64,
+    grid_idx: usize,
     n_min: usize,
     n_pool: usize,
     m: usize,
     notional_by_n: &[S],
     v_ann: &mut [S],
 ) {
-    while *cpn_rev > 0 && (periods[*cpn_rev - 1].1 - t_r).abs() <= 1e-11 {
+    while *cpn_rev > 0 && cpn_indices[*cpn_rev - 1] == grid_idx {
         let alpha = periods[*cpn_rev - 1].2;
         for (n, &not_n) in notional_by_n
             .iter()
@@ -118,7 +122,7 @@ fn step_backward_legs<S: MarkovScalar>(
     model: &MarkovLossSmileModel<S>,
     spatial: &SpatialDiscretization<S>,
     n_min: usize,
-    periods: &[(f64, f64, f64)],
+    active_period: Option<(f64, f64, f64)>,
     ps_floor: f64,
     settles_accrual: bool,
     protection_timing: MarkovProtectionTiming,
@@ -135,7 +139,7 @@ fn step_backward_legs<S: MarkovScalar>(
         phi_p[n] = prot_marg[n] * op.pay_ratio;
     }
     op.apply_backward(model, spatial, n_min, Some(phi_p), v_prot, scratch);
-    if settles_accrual && let Some((ps, pe, alpha)) = find_period_for_step(periods, op.t_r) {
+    if settles_accrual && let Some((ps, pe, alpha)) = active_period {
         let ps_eff = ps.max(ps_floor);
         let t_pay = step_payment_time(op.t_l, op.t_r, protection_timing);
         let sc = op.pay_ratio * (alpha * ((t_pay - ps_eff) / (pe - ps_eff).max(1e-15)));
@@ -146,6 +150,61 @@ fn step_backward_legs<S: MarkovScalar>(
     } else {
         op.apply_backward(model, spatial, n_min, None, v_ann, scratch);
     }
+}
+
+fn cdx_option_expected_payoff<S: MarkovScalar>(
+    st: &CdxExpiryState<S>,
+    n_pool: usize,
+    include_fep: bool,
+    strike: S,
+    mut surfaces: Option<(&mut [S], &mut [S])>,
+) -> (S, S) {
+    let m = st.spatial.x_grid.len();
+    let (mut tower_pay, mut tower_rec) = (S::zero(), S::zero());
+    for n in 0..=n_pool {
+        let fep_n = if include_fep {
+            st.cum_losses[n]
+        } else {
+            S::zero()
+        };
+        for j in 0..m {
+            let idx = n * m + j;
+            let swap_nj = st.v_prot_te[idx] + fep_n - strike * st.v_ann_te[idx];
+            let p_nj = swap_nj.max_val(S::zero());
+            let r_nj = (-swap_nj).max_val(S::zero());
+            if let Some((ref mut v_pay, ref mut v_rec)) = surfaces {
+                v_pay[idx] = p_nj;
+                v_rec[idx] = r_nj;
+            }
+            tower_pay += st.p_te[idx] * p_nj;
+            tower_rec += st.p_te[idx] * r_nj;
+        }
+    }
+    (tower_pay, tower_rec)
+}
+
+fn refine_cfl_fixed_point<State, G, GridFn, ResolveFn>(
+    mut state: State,
+    mut current_grid: G,
+    mut build_grid: GridFn,
+    mut resolve: ResolveFn,
+) -> MResult<(State, G, bool)>
+where
+    G: PartialEq,
+    GridFn: FnMut(&State) -> MResult<G>,
+    ResolveFn: FnMut(State, &G) -> MResult<State>,
+{
+    let mut refined_any = false;
+    for _ in 0..3 {
+        let next_grid = build_grid(&state)?;
+        if next_grid == current_grid {
+            break;
+        }
+        current_grid = next_grid;
+        state = resolve(state, &current_grid)?;
+        refined_any = true;
+    }
+    Ok((state, current_grid, refined_any))
 }
 
 fn centered_ift_newton_step<S: MarkovScalar>(
@@ -223,6 +282,7 @@ fn compute_cdx_expiry_state<S: MarkovScalar>(
         &owned_grid
     };
     let te_idx = find_nearest_grid_knot(grid, expiry, "expiry knot missing")?;
+    let cpn_indices = resolve_period_grid_indices(grid, &periods, "CDX payment knot missing")?;
 
     let surv_not: Vec<S> = (0..=n_pool)
         .map(|n| S::from_f64((n_pool - n) as f64 * inv_n))
@@ -239,8 +299,9 @@ fn compute_cdx_expiry_state<S: MarkovScalar>(
         let (t_l, t_r) = (grid[k], grid[k + 1]);
         add_scheduled_coupons(
             &periods,
+            &cpn_indices,
             &mut cpn_rev,
-            t_r,
+            k + 1,
             0,
             n_pool,
             m,
@@ -248,12 +309,13 @@ fn compute_cdx_expiry_state<S: MarkovScalar>(
             &mut v_ann,
         );
         let op = StepOperator::build_backward(model, &spatial, discount, t_l, t_r, cfg)?;
+        let active_period = (cpn_rev < periods.len()).then(|| periods[cpn_rev]);
         step_backward_legs(
             &op,
             model,
             &spatial,
             0,
-            &periods,
+            active_period,
             0.0,
             settles_accrual,
             cfg.protection_timing,
@@ -378,23 +440,13 @@ pub fn price_markov_cdx_option_smile<T: Real>(
         let mut points = Vec::with_capacity(spec.strikes.len());
 
         for &strike in &spec.strikes {
-            let (mut tower_pay, mut tower_rec) = (T::zero(), T::zero());
-            for n in 0..=n_pool {
-                let fep_n = if spec.include_fep {
-                    st.cum_losses[n]
-                } else {
-                    T::zero()
-                };
-                for j in 0..m {
-                    let idx = n * m + j;
-                    let swap_nj = st.v_prot_te[idx] + fep_n - strike * st.v_ann_te[idx];
-                    let (p_nj, r_nj) = (swap_nj.max_val(T::zero()), (-swap_nj).max_val(T::zero()));
-                    v_pay[idx] = p_nj;
-                    v_rec[idx] = r_nj;
-                    tower_pay += st.p_te[idx] * p_nj;
-                    tower_rec += st.p_te[idx] * r_nj;
-                }
-            }
+            let (tower_pay, tower_rec) = cdx_option_expected_payoff(
+                &st,
+                n_pool,
+                spec.include_fep,
+                strike,
+                Some((&mut v_pay, &mut v_rec)),
+            );
             let payer_price = spec.notional * st.df_te * tower_pay;
             let receiver_price = spec.notional * st.df_te * tower_rec;
             for op in ops_0_te.iter().rev() {
@@ -476,7 +528,7 @@ pub fn price_markov_cdx_option_smile<T: Real>(
 }
 
 // ============================================================================
-// 3. European & Bermudan CDO Tranche Swaptions
+// 2. European & Bermudan CDO Tranche Swaptions
 // ============================================================================
 
 /// Specification for a European (`exercise_times.len() == 1`) or Bermudan
@@ -484,6 +536,7 @@ pub fn price_markov_cdx_option_smile<T: Real>(
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarkovTrancheSwaptionSpec<T = f64> {
     pub side: MarkovOptionSide,
+    /// Reference pool notional (tranche face is `notional * (detachment - attachment)`).
     pub notional: T,
     pub attachment: T,
     pub detachment: T,
@@ -599,6 +652,9 @@ pub fn price_markov_tranche_swaption<T: Real>(
         let mut extra = spec.exercise_times.clone();
         extra.extend_from_slice(&spec.payment_times);
         let grid = build_model_time_grid(model, &spatial, maturity, &extra, cfg, false)?;
+        let origin_idx = find_nearest_grid_knot(&grid, origin, "swaption origin knot missing")?;
+        let cpn_indices =
+            resolve_period_grid_indices(&grid, &periods, "swaption payment knot missing")?;
         let mut ex_indices = Vec::with_capacity(spec.exercise_times.len());
         for &te in &spec.exercise_times {
             ex_indices.push(find_nearest_grid_knot(&grid, te, "exercise knot missing")?);
@@ -634,11 +690,12 @@ pub fn price_markov_tranche_swaption<T: Real>(
                     (periods.len(), ex_indices.len(), false);
 
                 for k in (0..ops.len()).rev() {
-                    let t_r = grid[k + 1];
+                    let grid_idx = k + 1;
                     add_scheduled_coupons(
                         &periods,
+                        &cpn_indices,
                         &mut cpn_rev,
-                        t_r,
+                        grid_idx,
                         0,
                         n_pool,
                         m,
@@ -647,12 +704,14 @@ pub fn price_markov_tranche_swaption<T: Real>(
                     );
                     let op = &ops[k];
                     if ex_ptr > 0 {
+                        let active_period = (grid_idx > origin_idx && cpn_rev < periods.len())
+                            .then(|| periods[cpn_rev]);
                         step_backward_legs(
                             op,
                             model,
                             &spatial,
                             0,
-                            &periods,
+                            active_period,
                             0.0,
                             spec.settles_accrual,
                             cfg.protection_timing,
@@ -722,23 +781,26 @@ pub fn price_markov_tranche_swaption<T: Real>(
                         v_ann[n0 * m..].fill(T::zero());
                         let mut cpn_rev = periods.len();
                         for k in (ex_idx..ops.len()).rev() {
-                            let t_r = grid[k + 1];
+                            let grid_idx = k + 1;
                             add_scheduled_coupons(
                                 &periods,
+                                &cpn_indices,
                                 &mut cpn_rev,
-                                t_r,
+                                grid_idx,
                                 n0,
                                 n_pool,
                                 m,
                                 &tr_out,
                                 &mut v_ann,
                             );
+                            let active_period = (grid_idx > origin_idx && cpn_rev < periods.len())
+                                .then(|| periods[cpn_rev]);
                             step_backward_legs(
                                 &ops[k],
                                 model,
                                 &spatial,
                                 n0,
-                                &periods,
+                                active_period,
                                 te,
                                 spec.settles_accrual,
                                 cfg.protection_timing,
@@ -843,7 +905,7 @@ pub fn price_markov_tranche_swaption<T: Real>(
 }
 
 // ============================================================================
-// 4. Multi-Maturity Local Contagion Slice Calibration (Piecewise-Linear Knots + IFT)
+// 3. Multi-Maturity Local Contagion Slice Calibration (Piecewise-Linear Knots + IFT)
 // ============================================================================
 
 /// Base model specification (pool size, spread-factor dynamics, downturn LGD) whose
@@ -863,19 +925,7 @@ trait BaseSpecOps<S: MarkovScalar> {
 
 impl<S: MarkovScalar> BaseSpecOps<S> for MarkovLossBaseSpec<S> {
     fn validate_inner(&self) -> MResult<()> {
-        if self.pool_size == 0 {
-            return Err(MarkovLossSmileError::InvalidInput(
-                "pool_size must be >= 1".into(),
-            ));
-        }
-        if self.pool_size > MAX_MARKOV_POOL_SIZE {
-            return Err(MarkovLossSmileError::GridCapExceeded(format!(
-                "pool_size {} exceeds MAX_MARKOV_POOL_SIZE {}",
-                self.pool_size, MAX_MARKOV_POOL_SIZE
-            )));
-        }
-        self.spread_factor.validate_inner()?;
-        self.downturn_lgd.validate_inner()
+        validate_base_model_params(self.pool_size, &self.spread_factor, &self.downturn_lgd)
     }
 
     fn map_scalar<U, F: Fn(S) -> U>(&self, f: F) -> MarkovLossBaseSpec<U> {
@@ -1225,19 +1275,17 @@ fn evaluate_all_slice_targets<S: MarkovScalar>(
         let p_k = sl.num_targets();
         let rates = expand_pwlin_rates(&theta_flat[offset..offset + p_k], &slice_knots[k], n_pool);
         offset += p_k;
-        for w in slice_grids[k].windows(2) {
-            forward_macro_step(
-                &spatial,
-                &rates,
-                n_pool,
-                0,
-                n_pool,
-                w[1] - w[0],
-                cfg.integrator,
-                &mut p,
-                &mut scratch,
-            )?;
-        }
+        forward_slice_sweep(
+            &spatial,
+            &rates,
+            n_pool,
+            0,
+            n_pool,
+            &slice_grids[k],
+            cfg.integrator,
+            &mut p,
+            &mut scratch,
+        )?;
         let (mv_k, r_k) = evaluate_slice_targets_from_p(&p, &cum_losses, sl, n_pool, m);
         mvs.extend(mv_k);
         res.extend(r_k);
@@ -1245,11 +1293,23 @@ fn evaluate_all_slice_targets<S: MarkovScalar>(
     Ok((mvs, res))
 }
 
+struct SliceCalibrationCore<S: MarkovScalar> {
+    calibrated_model: MarkovLossSmileModel<S>,
+    knot_log_intensities: Vec<Vec<S>>,
+    slice_default_knots: Vec<Vec<usize>>,
+    model_targets: Vec<S>,
+    residuals: Vec<S>,
+    max_abs_error: S,
+    rmse: S,
+    diagnostics: Option<(f64, IftSystemSensitivity)>,
+}
+
 fn calibrate_slices_inner<S: MarkovScalar>(
     base: &MarkovLossBaseSpec<S>,
     slices: &[MarkovEtlSliceTarget<S>],
     cfg: &MarkovSliceCalibrationConfig,
-) -> MResult<MarkovSliceCalibrationReport<S>> {
+    need_diagnostics: bool,
+) -> MResult<SliceCalibrationCore<S>> {
     base.validate_inner()?;
     cfg.solver.validate_for_model(&base.spread_factor)?;
     if slices.is_empty()
@@ -1332,22 +1392,14 @@ fn calibrate_slices_inner<S: MarkovScalar>(
     let max_t = slices.last().unwrap().maturity.max(1.0);
     let spatial_f64 =
         build_spatial_discretization(&base_f64.spread_factor, n_pool, max_t, &cfg.solver)?;
-    let spatial_d1 = build_spatial_discretization(
-        &base
-            .spread_factor
-            .map_scalar(|x| Dual::<1>::from_value(x.val())),
-        n_pool,
-        max_t,
-        &cfg.solver,
-    )?;
-    let (_, cum_losses_d1) = base
-        .downturn_lgd
-        .map_scalar(|x| Dual::<1>::from_value(x.val()))
-        .loss_schedule_inner(n_pool);
+    let base_d8 = base.map_scalar(|x| Dual::<8>::from_value(x.val()));
+    let spatial_d8 =
+        build_spatial_discretization(&base_d8.spread_factor, n_pool, max_t, &cfg.solver)?;
+    let (_, cum_losses_d8) = base_d8.downturn_lgd.loss_schedule_inner(n_pool);
     let slices_f64: Vec<_> = slices.iter().map(|s| s.map_scalar(|x| x.val())).collect();
-    let slices_d1: Vec<_> = slices
+    let slices_d8: Vec<_> = slices
         .iter()
-        .map(|s| s.map_scalar(|x| Dual::<1>::from_value(x.val())))
+        .map(|s| s.map_scalar(|x| Dual::<8>::from_value(x.val())))
         .collect();
     let m = spatial_f64.x_grid.len();
 
@@ -1366,15 +1418,23 @@ fn calibrate_slices_inner<S: MarkovScalar>(
     }
 
     // Slice-by-slice damped Levenberg–Marquardt + exact Newton solve on each square P_k x P_k slice.
-    let solve_primal_slices = |grids: &[Vec<f64>]| -> MResult<Vec<f64>> {
+    type PrimalSliceSolve = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<Vec<f64>>);
+    let solve_primal_slices = |grids: &[Vec<f64>],
+                               warm_start: Option<&[f64]>|
+     -> MResult<PrimalSliceSolve> {
         let mut p_cur = spatial_f64.init_state_vector(n_pool);
         let mut scratch_f = SweepScratch::new(p_cur.len());
-        let mut scratch_d = SweepScratch::new(p_cur.len());
+        let mut scratch_d8 = SweepScratch::new(p_cur.len());
         let mut theta_all = Vec::with_capacity(p_tot);
+        let mut mvs_all = Vec::with_capacity(p_tot);
+        let mut res_all = Vec::with_capacity(p_tot);
+        let mut p_starts = Vec::with_capacity(slices.len());
         let (lo_b, hi_b) = cfg.log_rate_bounds;
         let mut prev_theta_last: Option<Vec<f64>> = None;
+        let mut warm_offset = 0usize;
 
         for (k, sl_f) in slices_f64.iter().enumerate() {
+            p_starts.push(p_cur.clone());
             let p_k = sl_f.num_targets();
             let knots = &slice_knots[k];
             // Check calendar no-arbitrage against start-of-slice ETLs.
@@ -1403,7 +1463,12 @@ fn calibrate_slices_inner<S: MarkovScalar>(
                 / (dt_slice * (1.0 - base_f64.downturn_lgd.r_max).max(0.1)))
             .clamp(1e-5, 0.25);
             let pad = 0.5_f64.min(0.25 * (hi_b - lo_b));
-            let mut theta_k: Vec<f64> = if let Some(prev) = &prev_theta_last
+            let mut theta_k: Vec<f64> = if let Some(ws) = warm_start {
+                ws[warm_offset..warm_offset + p_k]
+                    .iter()
+                    .map(|&v| v.clamp(lo_b, hi_b))
+                    .collect()
+            } else if let Some(prev) = &prev_theta_last
                 && prev.len() == p_k
             {
                 prev.iter().map(|&v| v.clamp(lo_b, hi_b)).collect()
@@ -1412,33 +1477,33 @@ fn calibrate_slices_inner<S: MarkovScalar>(
                     .map(|b| (init_avg_hazard.ln() + 0.6 * b as f64).clamp(lo_b + pad, hi_b - pad))
                     .collect()
             };
+            warm_offset += p_k;
 
-            let p_cur_d1: Vec<Dual<1>> = p_cur.iter().copied().map(Dual::from_value).collect();
+            let p_cur_d8: Vec<Dual<8>> = p_cur.iter().copied().map(Dual::from_value).collect();
             let eval_r_f = |th: &[f64],
                             scr: &mut SweepScratch<f64>|
-             -> MResult<(Vec<f64>, Vec<f64>)> {
+             -> MResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
                 let rates = expand_pwlin_rates(th, knots, n_pool);
                 let mut p_tr = p_cur.clone();
-                for w in grids[k].windows(2) {
-                    forward_macro_step(
-                        &spatial_f64,
-                        &rates,
-                        n_pool,
-                        0,
-                        n_pool,
-                        w[1] - w[0],
-                        cfg.solver.integrator,
-                        &mut p_tr,
-                        scr,
-                    )?;
-                }
-                let (_, r) = evaluate_slice_targets_from_p(&p_tr, &cum_losses_f64, sl_f, n_pool, m);
-                Ok((p_tr, r))
+                forward_slice_sweep(
+                    &spatial_f64,
+                    &rates,
+                    n_pool,
+                    0,
+                    n_pool,
+                    &grids[k],
+                    cfg.solver.integrator,
+                    &mut p_tr,
+                    scr,
+                )?;
+                let (mv, r) =
+                    evaluate_slice_targets_from_p(&p_tr, &cum_losses_f64, sl_f, n_pool, m);
+                Ok((p_tr, mv, r))
             };
 
-            let (_, mut r_cur) = eval_r_f(&theta_k, &mut scratch_f)?;
+            let (_, _, mut r_cur) = eval_r_f(&theta_k, &mut scratch_f)?;
             let mut cost = 0.5 * r_cur.iter().map(|x| x * x).sum::<f64>();
-            let mut damp = 1e-4_f64;
+            let mut damp = if warm_start.is_some() { 1e-8 } else { 1e-4 };
 
             for _ in 0..cfg.max_iterations {
                 let r_inf = r_cur.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
@@ -1446,42 +1511,43 @@ fn calibrate_slices_inner<S: MarkovScalar>(
                     break;
                 }
                 let mut j_mat = DMatrix::zeros(p_k, p_k);
-                for col in 0..p_k {
-                    let th_d1: Vec<Dual<1>> = theta_k
+                for chunk_start in (0..p_k).step_by(8) {
+                    let chunk_len = (p_k - chunk_start).min(8);
+                    let th_d8: Vec<Dual<8>> = theta_k
                         .iter()
                         .enumerate()
                         .map(|(j, &v)| {
-                            if j == col {
-                                Dual::variable(v, 0)
+                            if j >= chunk_start && j < chunk_start + chunk_len {
+                                Dual::variable(v, j - chunk_start)
                             } else {
                                 Dual::from_value(v)
                             }
                         })
                         .collect();
-                    let rates_d1 = expand_pwlin_rates(&th_d1, knots, n_pool);
-                    let mut p_d = p_cur_d1.clone();
-                    for w in grids[k].windows(2) {
-                        forward_macro_step(
-                            &spatial_d1,
-                            &rates_d1,
-                            n_pool,
-                            0,
-                            n_pool,
-                            w[1] - w[0],
-                            cfg.solver.integrator,
-                            &mut p_d,
-                            &mut scratch_d,
-                        )?;
-                    }
-                    let (_, r_col) = evaluate_slice_targets_from_p(
+                    let rates_d8 = expand_pwlin_rates(&th_d8, knots, n_pool);
+                    let mut p_d = p_cur_d8.clone();
+                    forward_slice_sweep(
+                        &spatial_d8,
+                        &rates_d8,
+                        n_pool,
+                        0,
+                        n_pool,
+                        &grids[k],
+                        cfg.solver.integrator,
+                        &mut p_d,
+                        &mut scratch_d8,
+                    )?;
+                    let (_, r_chunk) = evaluate_slice_targets_from_p(
                         &p_d,
-                        &cum_losses_d1,
-                        &slices_d1[k],
+                        &cum_losses_d8,
+                        &slices_d8[k],
                         n_pool,
                         m,
                     );
-                    for row in 0..p_k {
-                        j_mat[(row, col)] = r_col[row].d[0];
+                    for (row, rv) in r_chunk.iter().enumerate() {
+                        for (lane, &deriv) in rv.d.iter().take(chunk_len).enumerate() {
+                            j_mat[(row, chunk_start + lane)] = deriv;
+                        }
                     }
                 }
                 let r_vec = DVector::from_column_slice(&r_cur);
@@ -1510,7 +1576,7 @@ fn calibrate_slices_inner<S: MarkovScalar>(
                         .enumerate()
                         .map(|(i, &v)| (v + scale * step[i]).clamp(lo_b, hi_b))
                         .collect();
-                    if let Ok((_, r_try)) = eval_r_f(&th_try, &mut scratch_f) {
+                    if let Ok((_, _, r_try)) = eval_r_f(&th_try, &mut scratch_f) {
                         let c_try = 0.5 * r_try.iter().map(|x| x * x).sum::<f64>();
                         if c_try < cost {
                             theta_k = th_try;
@@ -1528,7 +1594,7 @@ fn calibrate_slices_inner<S: MarkovScalar>(
                 }
             }
 
-            let (p_next, r_fin) = eval_r_f(&theta_k, &mut scratch_f)?;
+            let (p_next, mv_fin, r_fin) = eval_r_f(&theta_k, &mut scratch_f)?;
             let max_rk = r_fin.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
             if !max_rk.is_finite() || max_rk > cfg.residual_tol {
                 return Err(MarkovLossSmileError::ConvergenceFailure(format!(
@@ -1539,131 +1605,204 @@ fn calibrate_slices_inner<S: MarkovScalar>(
             p_cur = p_next;
             prev_theta_last = Some(theta_k.clone());
             theta_all.extend_from_slice(&theta_k);
+            mvs_all.extend_from_slice(&mv_fin);
+            res_all.extend_from_slice(&r_fin);
         }
-        Ok(theta_all)
+        Ok((theta_all, mvs_all, res_all, p_starts))
     };
 
-    let mut theta_star = solve_primal_slices(&slice_grids)?;
+    let (mut theta_star, mut mvs_f64, mut res_f64, mut p_starts) =
+        solve_primal_slices(&slice_grids, None)?;
 
-    // Freeze CFL-refined grids at converged solution if positivity_cfl_cap triggers finer steps.
+    // Freeze CFL-refined grids at converged solution via shared 0..3 fixed-point loop.
     if let Some(cfl_cap) = cfg.solver.positivity_cfl_cap {
-        let mut offset = 0usize;
-        let cal_slices_f64: Vec<LocalIntensitySlice<f64>> = slices
-            .iter()
-            .enumerate()
-            .map(|(k, sl)| {
-                let p_k = sl.num_targets();
-                let rates =
-                    expand_pwlin_rates(&theta_star[offset..offset + p_k], &slice_knots[k], n_pool);
-                offset += p_k;
-                LocalIntensitySlice {
-                    maturity: sl.maturity,
-                    rates_by_default_count: rates,
+        let ((th_ref, mv_ref, rs_ref, ps_ref), grids_ref, _) = refine_cfl_fixed_point(
+            (theta_star, mvs_f64, res_f64, p_starts),
+            slice_grids,
+            |(th_cur, _, _, _)| {
+                let mut offset = 0usize;
+                let cal_slices_f64: Vec<LocalIntensitySlice<f64>> = slices
+                    .iter()
+                    .enumerate()
+                    .map(|(k, sl)| {
+                        let p_k = sl.num_targets();
+                        let rates = expand_pwlin_rates(
+                            &th_cur[offset..offset + p_k],
+                            &slice_knots[k],
+                            n_pool,
+                        );
+                        offset += p_k;
+                        LocalIntensitySlice {
+                            maturity: sl.maturity,
+                            rates_by_default_count: rates,
+                        }
+                    })
+                    .collect();
+                let cal_model_f64 = MarkovLossSmileModel {
+                    pool_size: n_pool,
+                    spread_factor: base_f64.spread_factor,
+                    downturn_lgd: base_f64.downturn_lgd,
+                    slices: cal_slices_f64,
+                };
+                let q_max = compute_q_max_by_slice(&cal_model_f64, &spatial_f64);
+                let mut refined = Vec::with_capacity(slices.len());
+                let mut tl = 0.0_f64;
+                for sl in slices {
+                    refined.push(build_time_grid(
+                        tl,
+                        sl.maturity,
+                        &cfg.solver.extra_time_knots,
+                        cfg.solver.time_steps_per_year,
+                        Some(cfl_cap),
+                        &q_max,
+                    )?);
+                    tl = sl.maturity;
                 }
-            })
-            .collect();
-        let cal_model_f64 = MarkovLossSmileModel {
-            pool_size: n_pool,
-            spread_factor: base_f64.spread_factor,
-            downturn_lgd: base_f64.downturn_lgd,
-            slices: cal_slices_f64,
-        };
-        let q_max = compute_q_max_by_slice(&cal_model_f64, &spatial_f64);
-        let (mut refined, mut changed, mut tl) = (Vec::with_capacity(slices.len()), false, 0.0_f64);
-        for (k, sl) in slices.iter().enumerate() {
-            let g = build_time_grid(
-                tl,
-                sl.maturity,
-                &cfg.solver.extra_time_knots,
-                cfg.solver.time_steps_per_year,
-                Some(cfl_cap),
-                &q_max,
-            )?;
-            if g.len() != slice_grids[k].len() {
-                changed = true;
-            }
-            refined.push(g);
-            tl = sl.maturity;
-        }
-        if changed {
-            slice_grids = refined;
-            theta_star = solve_primal_slices(&slice_grids)?;
-        }
-    }
-
-    // Exact global multi-maturity Jacobian J_theta via Dual<1>.
-    let base_d1 = base.map_scalar(|x| Dual::<1>::from_value(x.val()));
-    let mut j_theta = DMatrix::zeros(p_tot, p_tot);
-    for col in 0..p_tot {
-        let th_col: Vec<Dual<1>> = theta_star
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                if i == col {
-                    Dual::variable(v, 0)
-                } else {
-                    Dual::from_value(v)
-                }
-            })
-            .collect();
-        let (_, r_col) = evaluate_all_slice_targets(
-            &base_d1,
-            &slices_d1,
-            &slice_knots,
-            &slice_grids,
-            &th_col,
-            &cfg.solver,
+                Ok(refined)
+            },
+            |(prev_th, _, _, _), grids| solve_primal_slices(grids, Some(&prev_th)),
         )?;
-        for row in 0..p_tot {
-            j_theta[(row, col)] = r_col[row].d[0];
-        }
+        theta_star = th_ref;
+        mvs_f64 = mv_ref;
+        res_f64 = rs_ref;
+        p_starts = ps_ref;
+        slice_grids = grids_ref;
     }
-    let (h_inv, cond_num) = svd_invert_guarded(&j_theta, cfg.svd_rcond)?;
-    let ift_sensitivity = IftSystemSensitivity::new(j_theta, -DMatrix::identity(p_tot, p_tot));
 
-    // 1-/2-/3-pass SVD-guarded centered Newton-IFT lift into <S: MarkovScalar>.
-    let th0: Vec<S> = theta_star.iter().copied().map(S::from_f64).collect();
     let any_active = base.spread_factor.has_active_lanes()
         || base.downturn_lgd.has_active_lanes()
         || slices.iter().any(|sl| sl.has_active_lanes());
-    let th_lifted = if any_active {
-        let (_, r0) = evaluate_all_slice_targets(
-            base,
-            slices,
-            &slice_knots,
-            &slice_grids,
-            &th0,
-            &cfg.solver,
-        )?;
-        let th1 = centered_ift_newton_step(&th0, &r0, &h_inv);
-        let th2 = if S::needs_second_order() {
-            let (_, r1) = evaluate_all_slice_targets(
-                base,
-                slices,
-                &slice_knots,
-                &slice_grids,
-                &th1,
-                &cfg.solver,
-            )?;
-            centered_ift_newton_step(&th1, &r1, &h_inv)
-        } else {
-            th1
-        };
-        if S::needs_third_order() {
-            let (_, r2) = evaluate_all_slice_targets(
-                base,
-                slices,
-                &slice_knots,
-                &slice_grids,
-                &th2,
-                &cfg.solver,
-            )?;
-            centered_ift_newton_step(&th2, &r2, &h_inv)
-        } else {
-            th2
+    let th0: Vec<S> = theta_star.iter().copied().map(S::from_f64).collect();
+
+    let (th_lifted, diagnostics) = if any_active || need_diagnostics {
+        // Exact block-lower-triangular global Jacobian J_theta batched 8 columns at a time via Dual<8>.
+        // Parameters in slice `src_k` affect only slices `dst_k >= src_k`, so each chunk starts
+        // from the already-converged primal distribution `p_starts[src_k]`.
+        let mut slice_offsets = Vec::with_capacity(slices.len() + 1);
+        slice_offsets.push(0usize);
+        for sl in slices {
+            slice_offsets.push(slice_offsets.last().unwrap() + sl.num_targets());
         }
+        let const_rates_d8: Vec<Vec<Dual<8>>> = slices
+            .iter()
+            .enumerate()
+            .map(|(k, _)| {
+                let th_k: Vec<Dual<8>> = theta_star[slice_offsets[k]..slice_offsets[k + 1]]
+                    .iter()
+                    .copied()
+                    .map(Dual::from_value)
+                    .collect();
+                expand_pwlin_rates(&th_k, &slice_knots[k], n_pool)
+            })
+            .collect();
+        let mut j_theta = DMatrix::zeros(p_tot, p_tot);
+        let mut scratch_d8 = SweepScratch::new((n_pool + 1) * m);
+        for src_k in 0..slices.len() {
+            let col_base = slice_offsets[src_k];
+            let p_k = slices[src_k].num_targets();
+            let p_start_d8: Vec<Dual<8>> = p_starts[src_k]
+                .iter()
+                .copied()
+                .map(Dual::from_value)
+                .collect();
+            for chunk_start in (0..p_k).step_by(8) {
+                let chunk_len = (p_k - chunk_start).min(8);
+                let th_src: Vec<Dual<8>> = (0..p_k)
+                    .map(|j| {
+                        let v = theta_star[col_base + j];
+                        if j >= chunk_start && j < chunk_start + chunk_len {
+                            Dual::variable(v, j - chunk_start)
+                        } else {
+                            Dual::from_value(v)
+                        }
+                    })
+                    .collect();
+                let src_rates = expand_pwlin_rates(&th_src, &slice_knots[src_k], n_pool);
+                let mut p_d = p_start_d8.clone();
+                for dst_k in src_k..slices.len() {
+                    let rates_ref = if dst_k == src_k {
+                        &src_rates
+                    } else {
+                        &const_rates_d8[dst_k]
+                    };
+                    forward_slice_sweep(
+                        &spatial_d8,
+                        rates_ref,
+                        n_pool,
+                        0,
+                        n_pool,
+                        &slice_grids[dst_k],
+                        cfg.solver.integrator,
+                        &mut p_d,
+                        &mut scratch_d8,
+                    )?;
+                    let (_, r_dst) = evaluate_slice_targets_from_p(
+                        &p_d,
+                        &cum_losses_d8,
+                        &slices_d8[dst_k],
+                        n_pool,
+                        m,
+                    );
+                    let row_base = slice_offsets[dst_k];
+                    for (row, rv) in r_dst.iter().enumerate() {
+                        for (lane, &deriv) in rv.d.iter().take(chunk_len).enumerate() {
+                            j_theta[(row_base + row, col_base + chunk_start + lane)] = deriv;
+                        }
+                    }
+                }
+            }
+        }
+        let (h_inv, cond_num) = svd_invert_guarded(&j_theta, cfg.svd_rcond)?;
+        let diag = need_diagnostics.then(|| {
+            (
+                cond_num,
+                IftSystemSensitivity::new(j_theta, -DMatrix::identity(p_tot, p_tot)),
+            )
+        });
+
+        // 1-/2-/3-pass SVD-guarded centered Newton-IFT lift into <S: MarkovScalar>.
+        let lifted = if any_active {
+            let (_, r0) = evaluate_all_slice_targets(
+                base,
+                slices,
+                &slice_knots,
+                &slice_grids,
+                &th0,
+                &cfg.solver,
+            )?;
+            let th1 = centered_ift_newton_step(&th0, &r0, &h_inv);
+            let th2 = if S::needs_second_order() {
+                let (_, r1) = evaluate_all_slice_targets(
+                    base,
+                    slices,
+                    &slice_knots,
+                    &slice_grids,
+                    &th1,
+                    &cfg.solver,
+                )?;
+                centered_ift_newton_step(&th1, &r1, &h_inv)
+            } else {
+                th1
+            };
+            if S::needs_third_order() {
+                let (_, r2) = evaluate_all_slice_targets(
+                    base,
+                    slices,
+                    &slice_knots,
+                    &slice_grids,
+                    &th2,
+                    &cfg.solver,
+                )?;
+                centered_ift_newton_step(&th2, &r2, &h_inv)
+            } else {
+                th2
+            }
+        } else {
+            th0
+        };
+        (lifted, diag)
     } else {
-        th0
+        (th0, None)
     };
     if th_lifted.iter().any(|x| !x.all_lanes_finite()) {
         return Err(MarkovLossSmileError::NonFiniteResult(
@@ -1671,14 +1810,21 @@ fn calibrate_slices_inner<S: MarkovScalar>(
         ));
     }
 
-    let (model_targets, residuals) = evaluate_all_slice_targets(
-        base,
-        slices,
-        &slice_knots,
-        &slice_grids,
-        &th_lifted,
-        &cfg.solver,
-    )?;
+    let (model_targets, residuals) = if any_active {
+        evaluate_all_slice_targets(
+            base,
+            slices,
+            &slice_knots,
+            &slice_grids,
+            &th_lifted,
+            &cfg.solver,
+        )?
+    } else {
+        (
+            mvs_f64.into_iter().map(S::from_f64).collect(),
+            res_f64.into_iter().map(S::from_f64).collect(),
+        )
+    };
     let (mut knot_log_intensities, mut cal_slices, mut offset) = (
         Vec::with_capacity(slices.len()),
         Vec::with_capacity(slices.len()),
@@ -1696,7 +1842,7 @@ fn calibrate_slices_inner<S: MarkovScalar>(
     }
     let (max_abs_error, rmse) = residual_max_and_rmse(&residuals);
 
-    Ok(MarkovSliceCalibrationReport {
+    Ok(SliceCalibrationCore {
         calibrated_model: MarkovLossSmileModel {
             pool_size: base.pool_size,
             spread_factor: base.spread_factor,
@@ -1709,8 +1855,7 @@ fn calibrate_slices_inner<S: MarkovScalar>(
         residuals,
         max_abs_error,
         rmse,
-        jacobian_condition_number: cond_num,
-        ift_sensitivity,
+        diagnostics,
     })
 }
 
@@ -1723,11 +1868,27 @@ pub fn calibrate_markov_local_contagion_slices<T: Real>(
     slices: &[MarkovEtlSliceTarget<T>],
     cfg: &MarkovSliceCalibrationConfig,
 ) -> MResult<MarkovSliceCalibrationReport<T>> {
-    TapeScope::rollback_on_err(|| calibrate_slices_inner(base, slices, cfg))
+    TapeScope::rollback_on_err(|| {
+        let core = calibrate_slices_inner(base, slices, cfg, true)?;
+        let (jacobian_condition_number, ift_sensitivity) = core.diagnostics.ok_or_else(|| {
+            MarkovLossSmileError::NonFiniteResult("missing IFT calibration diagnostics".into())
+        })?;
+        Ok(MarkovSliceCalibrationReport {
+            calibrated_model: core.calibrated_model,
+            knot_log_intensities: core.knot_log_intensities,
+            slice_default_knots: core.slice_default_knots,
+            model_targets: core.model_targets,
+            residuals: core.residuals,
+            max_abs_error: core.max_abs_error,
+            rmse: core.rmse,
+            jacobian_condition_number,
+            ift_sensitivity,
+        })
+    })
 }
 
 // ============================================================================
-// 5. CDX Option Smile Calibration of (sigma_X, gamma_J) + Joint ETL Recalibration
+// 4. CDX Option Smile Calibration of (sigma_X, gamma_J) + Joint ETL Recalibration
 // ============================================================================
 
 /// Market CDX option quote used in [`calibrate_markov_cdx_option_smile`].
@@ -1805,81 +1966,79 @@ pub struct MarkovSmileCalibrationReport<T = f64> {
 
 type SmileEvalResult<S> = (MarkovLossSmileModel<S>, Vec<S>, Vec<S>, Option<S>);
 
-#[allow(clippy::too_many_arguments)]
-fn eval_smile_residuals<S: MarkovScalar>(
-    template: &MarkovLossSmileModel<S>,
-    phi: &[S],
+struct SmileProblemCtx<'a, S: MarkovScalar> {
+    template: &'a MarkovLossSmileModel<S>,
     expiry: f64,
-    payment_times: &[f64],
-    accrual_fractions: &[f64],
+    payment_times: &'a [f64],
+    accrual_fractions: &'a [f64],
     notional: S,
     include_fep: bool,
     settles_accrual: bool,
-    quotes: &[MarkovCdxOptionQuote<S>],
-    discount: &MarkovDiscountCurve<S>,
-    etl_slices: Option<&[MarkovEtlSliceTarget<S>]>,
-    cfg: &MarkovSmileCalibrationConfig,
-    frozen_grid: Option<&[f64]>,
-) -> MResult<SmileEvalResult<S>> {
-    let mut model = template.clone();
-    model.spread_factor.volatility = phi[0];
-    if cfg.calibrate_jump {
-        model.spread_factor.default_jump = phi[1];
-    }
-    let slice_err = if let Some(slices) = etl_slices {
-        let base = MarkovLossBaseSpec {
-            pool_size: model.pool_size,
-            spread_factor: model.spread_factor,
-            downturn_lgd: model.downturn_lgd,
-        };
-        let rep = calibrate_slices_inner(&base, slices, &cfg.slice_cfg)?;
-        model = rep.calibrated_model;
-        Some(rep.max_abs_error)
-    } else {
-        None
-    };
+    quotes: &'a [MarkovCdxOptionQuote<S>],
+    discount: &'a MarkovDiscountCurve<S>,
+    etl_slices: Option<&'a [MarkovEtlSliceTarget<S>]>,
+    cfg: &'a MarkovSmileCalibrationConfig,
+}
 
-    let st = compute_cdx_expiry_state(
-        &model,
-        expiry,
-        payment_times,
-        accrual_fractions,
-        include_fep,
-        settles_accrual,
-        discount,
-        &cfg.slice_cfg.solver,
-        true,
-        frozen_grid,
-    )?;
-    let (n_pool, m) = (model.pool_size, st.spatial.x_grid.len());
-    let (mut prices, mut residuals) = (
-        Vec::with_capacity(quotes.len()),
-        Vec::with_capacity(quotes.len()),
-    );
-    for q in quotes {
-        let sgn = if q.side == MarkovOptionSide::Payer {
-            S::one()
-        } else {
-            -S::one()
-        };
-        let mut exp_pay = S::zero();
-        for n in 0..=n_pool {
-            let fep_n = if include_fep {
-                st.cum_losses[n]
-            } else {
-                S::zero()
-            };
-            for j in 0..m {
-                let idx = n * m + j;
-                let swap_nj = st.v_prot_te[idx] + fep_n - q.strike_spread * st.v_ann_te[idx];
-                exp_pay += st.p_te[idx] * (sgn * swap_nj).max_val(S::zero());
-            }
+impl<'a, S: MarkovScalar> SmileProblemCtx<'a, S> {
+    fn eval_residuals(
+        &self,
+        phi: &[S],
+        frozen_grid: Option<&[f64]>,
+    ) -> MResult<SmileEvalResult<S>> {
+        let mut model = self.template.clone();
+        model.spread_factor.volatility = phi[0];
+        if self.cfg.calibrate_jump {
+            model.spread_factor.default_jump = phi[1];
         }
-        let price = notional * st.df_te * exp_pay;
-        prices.push(price);
-        residuals.push((price - q.target_price) * q.weight);
+        let slice_err = if let Some(slices) = self.etl_slices {
+            let base = MarkovLossBaseSpec {
+                pool_size: model.pool_size,
+                spread_factor: model.spread_factor,
+                downturn_lgd: model.downturn_lgd,
+            };
+            let core = calibrate_slices_inner(&base, slices, &self.cfg.slice_cfg, false)?;
+            model = core.calibrated_model;
+            Some(core.max_abs_error)
+        } else {
+            None
+        };
+
+        let st = compute_cdx_expiry_state(
+            &model,
+            self.expiry,
+            self.payment_times,
+            self.accrual_fractions,
+            self.include_fep,
+            self.settles_accrual,
+            self.discount,
+            &self.cfg.slice_cfg.solver,
+            true,
+            frozen_grid,
+        )?;
+        let (mut prices, mut residuals) = (
+            Vec::with_capacity(self.quotes.len()),
+            Vec::with_capacity(self.quotes.len()),
+        );
+        for q in self.quotes {
+            let (pay_exp, rec_exp) = cdx_option_expected_payoff(
+                &st,
+                model.pool_size,
+                self.include_fep,
+                q.strike_spread,
+                None,
+            );
+            let exp_pay = if q.side == MarkovOptionSide::Payer {
+                pay_exp
+            } else {
+                rec_exp
+            };
+            let price = self.notional * st.df_te * exp_pay;
+            prices.push(price);
+            residuals.push((price - q.target_price) * q.weight);
+        }
+        Ok((model, prices, residuals, slice_err))
     }
-    Ok((model, prices, residuals, slice_err))
 }
 
 fn is_smile_phi_feasible(phi: &[f64], cfg: &MarkovSmileCalibrationConfig) -> bool {
@@ -1887,6 +2046,359 @@ fn is_smile_phi_feasible(phi: &[f64], cfg: &MarkovSmileCalibrationConfig) -> boo
         && phi[0] >= cfg.sigma_bounds.0
         && phi[0] <= cfg.sigma_bounds.1
         && (!cfg.calibrate_jump || (phi[1] >= cfg.jump_bounds.0 && phi[1] <= cfg.jump_bounds.1))
+}
+
+fn validate_smile_calibration_inputs<T: Real>(
+    ctx: &SmileProblemCtx<'_, T>,
+    p_dim: usize,
+) -> MResult<()> {
+    ctx.template.validate_inner()?;
+    ctx.discount.validate_inner()?;
+    if !ctx.expiry.is_finite() || ctx.expiry <= 0.0 {
+        return Err(MarkovLossSmileError::InvalidInput(
+            "CDX option expiry must be > 0".into(),
+        ));
+    }
+    resolve_coupon_periods(ctx.expiry, ctx.payment_times, ctx.accrual_fractions)?;
+    let cfg = ctx.cfg;
+    if ctx.quotes.len() < p_dim
+        || cfg.max_iterations == 0
+        || !cfg.residual_tol.is_finite()
+        || cfg.residual_tol <= 0.0
+        || !cfg.grad_tol.is_finite()
+        || cfg.grad_tol <= 0.0
+        || !cfg.step_tol.is_finite()
+        || cfg.step_tol < 0.0
+        || !cfg.initial_lm_damping.is_finite()
+        || cfg.initial_lm_damping <= 0.0
+        || !cfg.svd_rcond.is_finite()
+        || cfg.svd_rcond <= 0.0
+        || !cfg.sigma_bounds.0.is_finite()
+        || !cfg.sigma_bounds.1.is_finite()
+        || cfg.sigma_bounds.0 <= 0.0
+        || cfg.sigma_bounds.1 <= cfg.sigma_bounds.0
+        || !cfg.jump_bounds.0.is_finite()
+        || !cfg.jump_bounds.1.is_finite()
+        || cfg.jump_bounds.0 < 0.0
+        || cfg.jump_bounds.1 < cfg.jump_bounds.0
+        || (cfg.calibrate_jump && cfg.jump_bounds.1 <= cfg.jump_bounds.0)
+        || !ctx.notional.all_lanes_finite()
+        || ctx.notional.val() <= 0.0
+        || ctx.quotes.iter().any(|q| {
+            !q.strike_spread.all_lanes_finite()
+                || q.strike_spread.val() <= 0.0
+                || !q.target_price.all_lanes_finite()
+                || q.target_price.val() < 0.0
+                || !q.weight.all_lanes_finite()
+                || q.weight.val() <= 0.0
+        })
+    {
+        return Err(MarkovLossSmileError::InvalidInput(
+            "invalid CDX smile calibration inputs".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct SmilePrimalSolution {
+    phi: Vec<f64>,
+    model: MarkovLossSmileModel<f64>,
+    h_opt: DMatrix<f64>,
+    j_q: DMatrix<f64>,
+    f_inf: f64,
+    converged: bool,
+    iterations: usize,
+}
+
+type SmileOptimalitySystem = (
+    MarkovLossSmileModel<f64>,
+    DVector<f64>,
+    DMatrix<f64>,
+    DMatrix<f64>,
+);
+
+fn vec_inf_norm(v: &DVector<f64>) -> f64 {
+    if v.iter().any(|x| !x.is_finite()) {
+        f64::NAN
+    } else {
+        v.iter().map(|x| x.abs()).fold(0.0, f64::max)
+    }
+}
+
+fn eval_smile_optimality_system(
+    ctx_d2: &SmileProblemCtx<'_, Dual2<2>>,
+    quotes_f64: &[MarkovCdxOptionQuote<f64>],
+    phi_v: &[f64],
+    frozen_grid: Option<&[f64]>,
+) -> MResult<SmileOptimalitySystem> {
+    let p_dim = phi_v.len();
+    let m = quotes_f64.len();
+    let is_square = m == p_dim;
+    let phi_d2: Vec<Dual2<2>> = phi_v
+        .iter()
+        .enumerate()
+        .map(|(k, &v)| Dual2::variable(v, k))
+        .collect();
+    let (cal_m_d2, _, r_d2, _) = ctx_d2.eval_residuals(&phi_d2, frozen_grid)?;
+    let (mut f_vec, mut h_mat, mut j_q) = (
+        DVector::zeros(p_dim),
+        DMatrix::zeros(p_dim, p_dim),
+        DMatrix::zeros(p_dim, m),
+    );
+    if is_square {
+        for i in 0..p_dim {
+            f_vec[i] = Real::val(r_d2[i]);
+            j_q[(i, i)] = -quotes_f64[i].weight;
+            for k in 0..p_dim {
+                h_mat[(i, k)] = r_d2[i].d1[k];
+            }
+        }
+    } else {
+        for k in 0..p_dim {
+            f_vec[k] = (0..m).map(|i| r_d2[i].d1[k] * Real::val(r_d2[i])).sum();
+            for i in 0..m {
+                j_q[(k, i)] = -r_d2[i].d1[k] * quotes_f64[i].weight;
+            }
+            for l in 0..p_dim {
+                h_mat[(k, l)] = (0..m)
+                    .map(|i| r_d2[i].d1[k] * r_d2[i].d1[l] + Real::val(r_d2[i]) * r_d2[i].d2[k][l])
+                    .sum();
+            }
+        }
+    }
+    Ok((cal_m_d2.map_scalar(Real::val), f_vec, h_mat, j_q))
+}
+
+fn solve_smile_primal_lm_and_newton(
+    ctx_f: &SmileProblemCtx<'_, f64>,
+    ctx_d1: &SmileProblemCtx<'_, Dual<2>>,
+    ctx_d2: &SmileProblemCtx<'_, Dual2<2>>,
+    mut phi: Vec<f64>,
+    tol_check: f64,
+    frozen_grid: Option<&[f64]>,
+) -> MResult<SmilePrimalSolution> {
+    let cfg = ctx_f.cfg;
+    let p_dim = phi.len();
+    let m = ctx_f.quotes.len();
+    let (_, _, mut r_cur, _) = ctx_f.eval_residuals(&phi, frozen_grid)?;
+    let mut cost = 0.5 * r_cur.iter().map(|x| x * x).sum::<f64>();
+    let (mut damp, mut converged, mut iterations) =
+        (cfg.initial_lm_damping.max(1e-8), false, 0usize);
+
+    for iter in 0..cfg.max_iterations {
+        iterations = iter + 1;
+        let phi_d1: Vec<Dual<2>> = phi
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| Dual::variable(v, k))
+            .collect();
+        let (_, _, r_d1, _) = ctx_d1.eval_residuals(&phi_d1, frozen_grid)?;
+        let mut j_mat = DMatrix::zeros(m, p_dim);
+        let mut r_vec = DVector::zeros(m);
+        for i in 0..m {
+            r_vec[i] = Real::val(r_d1[i]);
+            for k in 0..p_dim {
+                j_mat[(i, k)] = r_d1[i].d[k];
+            }
+        }
+        let grad = j_mat.transpose() * &r_vec;
+        let r_inf = r_vec.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+        let g_inf = grad.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+        if r_inf <= cfg.residual_tol || g_inf <= cfg.grad_tol {
+            converged = true;
+            break;
+        }
+        let jtj = j_mat.transpose() * &j_mat;
+        let (mut accepted, mut step_norm) = (false, 0.0_f64);
+        for _ in 0..16 {
+            let mut lhs = jtj.clone();
+            for k in 0..p_dim {
+                lhs[(k, k)] += damp * lhs[(k, k)].abs().max(1e-8);
+            }
+            let Ok(step) = lhs.svd(true, true).solve(&(-&grad), 1e-14) else {
+                damp *= 10.0;
+                continue;
+            };
+            let phi_try: Vec<f64> = phi.iter().enumerate().map(|(k, &v)| v + step[k]).collect();
+            step_norm = step.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+            if !is_smile_phi_feasible(&phi_try, cfg) {
+                damp *= 5.0;
+                continue;
+            }
+            if let Ok((_, _, r_try, _)) = ctx_f.eval_residuals(&phi_try, frozen_grid) {
+                let c_try = 0.5 * r_try.iter().map(|x| x * x).sum::<f64>();
+                if c_try < cost {
+                    phi = phi_try;
+                    r_cur = r_try;
+                    cost = c_try;
+                    damp = (damp * 0.3).max(1e-12);
+                    accepted = true;
+                    break;
+                }
+            }
+            damp = (damp * 5.0).min(1e12);
+        }
+        if !accepted {
+            if g_inf <= cfg.grad_tol.max(1e-8) || r_inf <= cfg.residual_tol.max(1e-7) {
+                converged = true;
+            }
+            break;
+        }
+        if step_norm <= cfg.step_tol
+            && (r_cur.iter().map(|x| x.abs()).fold(0.0_f64, f64::max) <= cfg.residual_tol.max(1e-6)
+                || g_inf <= cfg.grad_tol.max(1e-8))
+        {
+            converged = true;
+            break;
+        }
+    }
+
+    let (mut cal_m_f, mut f_vec, mut h_opt, mut j_q) =
+        eval_smile_optimality_system(ctx_d2, ctx_f.quotes, &phi, frozen_grid)?;
+    let mut f_inf = vec_inf_norm(&f_vec);
+    if f_inf.is_finite() && f_inf <= tol_check {
+        converged = true;
+    }
+    for _ in 0..6 {
+        if f_inf.is_finite() && f_inf <= 1e-13 {
+            converged = true;
+            break;
+        }
+        let Ok((h_inv, _)) = svd_invert_guarded(&h_opt, cfg.svd_rcond) else {
+            break;
+        };
+        let delta = -h_inv * &f_vec;
+        let mut improved = false;
+        for &a in &[1.0_f64, 0.5, 0.25, 0.125] {
+            let phi_try: Vec<f64> = phi
+                .iter()
+                .enumerate()
+                .map(|(k, &v)| v + a * delta[k])
+                .collect();
+            if !is_smile_phi_feasible(&phi_try, cfg) {
+                continue;
+            }
+            if let Ok((mt, ft, ht, jqt)) =
+                eval_smile_optimality_system(ctx_d2, ctx_f.quotes, &phi_try, frozen_grid)
+            {
+                let ft_inf = vec_inf_norm(&ft);
+                if ft_inf.is_finite() && ft_inf < f_inf {
+                    (phi, cal_m_f, f_vec, h_opt, j_q, f_inf) = (phi_try, mt, ft, ht, jqt, ft_inf);
+                    if f_inf <= tol_check {
+                        converged = true;
+                    }
+                    improved = true;
+                    break;
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    Ok(SmilePrimalSolution {
+        phi,
+        model: cal_m_f,
+        h_opt,
+        j_q,
+        f_inf,
+        converged,
+        iterations,
+    })
+}
+
+fn lift_smile_params_ift<T: Real>(
+    ctx: &SmileProblemCtx<'_, T>,
+    phi: &[f64],
+    h_inv: &DMatrix<f64>,
+    frozen_grid: Option<&[f64]>,
+) -> MResult<Vec<T>> {
+    let p_dim = phi.len();
+    let is_square = ctx.quotes.len() == p_dim;
+    let phi0: Vec<T> = phi.iter().copied().map(T::from_f64).collect();
+    let any_active = ctx.template.spread_factor.has_active_lanes()
+        || ctx.template.downturn_lgd.has_active_lanes()
+        || (ctx.etl_slices.is_none()
+            && ctx.template.slices.iter().any(|sl| {
+                sl.rates_by_default_count
+                    .iter()
+                    .any(|x| x.has_nonzero_derivative_lanes())
+            }))
+        || ctx.notional.has_nonzero_derivative_lanes()
+        || ctx.quotes.iter().any(|q| {
+            q.strike_spread.has_nonzero_derivative_lanes()
+                || q.target_price.has_nonzero_derivative_lanes()
+                || q.weight.has_nonzero_derivative_lanes()
+        })
+        || ctx.discount.has_active_lanes()
+        || ctx
+            .etl_slices
+            .is_some_and(|sls| sls.iter().any(|sl| sl.has_active_lanes()));
+
+    if !any_active {
+        return Ok(phi0);
+    }
+
+    let tpl_j1 = ctx.template.map_scalar(Jet1::constant);
+    let q_j1: Vec<_> = ctx
+        .quotes
+        .iter()
+        .map(|q| q.map_scalar(Jet1::constant))
+        .collect();
+    let d_j1 = ctx.discount.map_scalar(Jet1::constant);
+    let sl_j1: Option<Vec<_>> = ctx
+        .etl_slices
+        .map(|v| v.iter().map(|s| s.map_scalar(Jet1::constant)).collect());
+    let ctx_j1 = SmileProblemCtx {
+        template: &tpl_j1,
+        expiry: ctx.expiry,
+        payment_times: ctx.payment_times,
+        accrual_fractions: ctx.accrual_fractions,
+        notional: Jet1::constant(ctx.notional),
+        include_fep: ctx.include_fep,
+        settles_accrual: ctx.settles_accrual,
+        quotes: &q_j1,
+        discount: &d_j1,
+        etl_slices: sl_j1.as_deref(),
+        cfg: ctx.cfg,
+    };
+
+    let eval_opt_f = |phi_t: &[T]| -> MResult<Vec<T>> {
+        if is_square {
+            Ok(ctx.eval_residuals(phi_t, frozen_grid)?.2)
+        } else {
+            let mut out = Vec::with_capacity(p_dim);
+            for k in 0..p_dim {
+                let phi_j1: Vec<Jet1<T>> = phi_t
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| {
+                        if j == k {
+                            Jet1::variable(v)
+                        } else {
+                            Jet1::constant(v)
+                        }
+                    })
+                    .collect();
+                let (_, _, rj, _) = ctx_j1.eval_residuals(&phi_j1, frozen_grid)?;
+                out.push(rj.iter().fold(T::zero(), |acc, r| acc + r.dv * r.v));
+            }
+            Ok(out)
+        }
+    };
+    let phi1 = centered_ift_newton_step(&phi0, &eval_opt_f(&phi0)?, h_inv);
+    let lifted = if T::needs_second_order() {
+        centered_ift_newton_step(&phi1, &eval_opt_f(&phi1)?, h_inv)
+    } else {
+        phi1
+    };
+    if lifted.iter().any(|x| !x.all_lanes_finite()) {
+        return Err(MarkovLossSmileError::NonFiniteResult(
+            "non-finite lifted smile params".into(),
+        ));
+    }
+    Ok(lifted)
 }
 
 /// Calibrate spread-factor volatility $\sigma_X$ and self-exciting default jump $\gamma_J$
@@ -1909,50 +2421,20 @@ pub fn calibrate_markov_cdx_option_smile<T: Real>(
 ) -> MResult<MarkovSmileCalibrationReport<T>> {
     TapeScope::rollback_on_err(|| {
         let p_dim = if cfg.calibrate_jump { 2 } else { 1 };
-        initial_model.validate_inner()?;
-        discount.validate_inner()?;
-        if !expiry.is_finite() || expiry <= 0.0 {
-            return Err(MarkovLossSmileError::InvalidInput(
-                "CDX option expiry must be > 0".into(),
-            ));
-        }
-        resolve_coupon_periods(expiry, payment_times, accrual_fractions)?;
-        if quotes.len() < p_dim
-            || cfg.max_iterations == 0
-            || !cfg.residual_tol.is_finite()
-            || cfg.residual_tol <= 0.0
-            || !cfg.grad_tol.is_finite()
-            || cfg.grad_tol <= 0.0
-            || !cfg.step_tol.is_finite()
-            || cfg.step_tol < 0.0
-            || !cfg.initial_lm_damping.is_finite()
-            || cfg.initial_lm_damping <= 0.0
-            || !cfg.svd_rcond.is_finite()
-            || cfg.svd_rcond <= 0.0
-            || !cfg.sigma_bounds.0.is_finite()
-            || !cfg.sigma_bounds.1.is_finite()
-            || cfg.sigma_bounds.0 <= 0.0
-            || cfg.sigma_bounds.1 <= cfg.sigma_bounds.0
-            || !cfg.jump_bounds.0.is_finite()
-            || !cfg.jump_bounds.1.is_finite()
-            || cfg.jump_bounds.0 < 0.0
-            || cfg.jump_bounds.1 < cfg.jump_bounds.0
-            || (cfg.calibrate_jump && cfg.jump_bounds.1 <= cfg.jump_bounds.0)
-            || !notional.all_lanes_finite()
-            || notional.val() <= 0.0
-            || quotes.iter().any(|q| {
-                !q.strike_spread.all_lanes_finite()
-                    || q.strike_spread.val() <= 0.0
-                    || !q.target_price.all_lanes_finite()
-                    || q.target_price.val() < 0.0
-                    || !q.weight.all_lanes_finite()
-                    || q.weight.val() <= 0.0
-            })
-        {
-            return Err(MarkovLossSmileError::InvalidInput(
-                "invalid CDX smile calibration inputs".into(),
-            ));
-        }
+        let ctx = SmileProblemCtx {
+            template: initial_model,
+            expiry,
+            payment_times,
+            accrual_fractions,
+            notional,
+            include_fep,
+            settles_accrual,
+            quotes,
+            discount,
+            etl_slices,
+            cfg,
+        };
+        validate_smile_calibration_inputs(&ctx, p_dim)?;
 
         let tpl_f = initial_model.map_scalar(|x| x.val());
         let q_f: Vec<_> = quotes.iter().map(|q| q.map_scalar(|x| x.val())).collect();
@@ -1985,6 +2467,46 @@ pub fn calibrate_markov_cdx_option_smile<T: Real>(
                 .collect()
         });
 
+        let ctx_f = SmileProblemCtx {
+            template: &tpl_f,
+            expiry,
+            payment_times,
+            accrual_fractions,
+            notional: not_f,
+            include_fep,
+            settles_accrual,
+            quotes: &q_f,
+            discount: &d_f,
+            etl_slices: sl_f.as_deref(),
+            cfg,
+        };
+        let ctx_d1 = SmileProblemCtx {
+            template: &tpl_d1,
+            expiry,
+            payment_times,
+            accrual_fractions,
+            notional: Dual::from_value(not_f),
+            include_fep,
+            settles_accrual,
+            quotes: &q_d1,
+            discount: &d_d1,
+            etl_slices: sl_d1.as_deref(),
+            cfg,
+        };
+        let ctx_d2 = SmileProblemCtx {
+            template: &tpl_d2,
+            expiry,
+            payment_times,
+            accrual_fractions,
+            notional: Dual2::from_value(not_f),
+            include_fep,
+            settles_accrual,
+            quotes: &q_d2,
+            discount: &d_d2,
+            etl_slices: sl_d2.as_deref(),
+            cfg,
+        };
+
         let phi_init = if cfg.calibrate_jump {
             vec![
                 tpl_f.spread_factor.volatility,
@@ -1999,247 +2521,16 @@ pub fn calibrate_markov_cdx_option_smile<T: Real>(
             ));
         }
 
-        let m = quotes.len();
-        let is_square = m == p_dim;
-        let tol_check = if is_square {
+        let tol_check = if quotes.len() == p_dim {
             cfg.residual_tol.max(1e-12)
         } else {
             cfg.grad_tol.max(1e-12)
         };
-        let inf_norm = |v: &DVector<f64>| {
-            if v.iter().any(|x| !x.is_finite()) {
-                f64::NAN
-            } else {
-                v.iter().map(|x| x.abs()).fold(0.0, f64::max)
-            }
-        };
 
-        type SmileOptimalitySystem = (
-            MarkovLossSmileModel<f64>,
-            DVector<f64>,
-            DMatrix<f64>,
-            DMatrix<f64>,
-        );
-        let eval_f_h_jq =
-            |phi_v: &[f64], frozen_grid: Option<&[f64]>| -> MResult<SmileOptimalitySystem> {
-                let phi_d2: Vec<Dual2<2>> = phi_v
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &v)| Dual2::variable(v, k))
-                    .collect();
-                let (cal_m_d2, _, r_d2, _) = eval_smile_residuals(
-                    &tpl_d2,
-                    &phi_d2,
-                    expiry,
-                    payment_times,
-                    accrual_fractions,
-                    Dual2::from_value(not_f),
-                    include_fep,
-                    settles_accrual,
-                    &q_d2,
-                    &d_d2,
-                    sl_d2.as_deref(),
-                    cfg,
-                    frozen_grid,
-                )?;
-                let (mut f_vec, mut h_mat, mut j_q) = (
-                    DVector::zeros(p_dim),
-                    DMatrix::zeros(p_dim, p_dim),
-                    DMatrix::zeros(p_dim, m),
-                );
-                if is_square {
-                    for i in 0..p_dim {
-                        f_vec[i] = Real::val(r_d2[i]);
-                        j_q[(i, i)] = -q_f[i].weight;
-                        for k in 0..p_dim {
-                            h_mat[(i, k)] = r_d2[i].d1[k];
-                        }
-                    }
-                } else {
-                    for k in 0..p_dim {
-                        f_vec[k] = (0..m).map(|i| r_d2[i].d1[k] * Real::val(r_d2[i])).sum();
-                        for i in 0..m {
-                            j_q[(k, i)] = -r_d2[i].d1[k] * q_f[i].weight;
-                        }
-                        for l in 0..p_dim {
-                            h_mat[(k, l)] = (0..m)
-                                .map(|i| {
-                                    r_d2[i].d1[k] * r_d2[i].d1[l]
-                                        + Real::val(r_d2[i]) * r_d2[i].d2[k][l]
-                                })
-                                .sum();
-                        }
-                    }
-                }
-                Ok((cal_m_d2.map_scalar(Real::val), f_vec, h_mat, j_q))
-            };
+        let mut sol =
+            solve_smile_primal_lm_and_newton(&ctx_f, &ctx_d1, &ctx_d2, phi_init, tol_check, None)?;
 
-        let run_primal_solve = |mut phi: Vec<f64>, frozen_grid: Option<&[f64]>| {
-            let (_, _, mut r_cur, _) = eval_smile_residuals(
-                &tpl_f,
-                &phi,
-                expiry,
-                payment_times,
-                accrual_fractions,
-                not_f,
-                include_fep,
-                settles_accrual,
-                &q_f,
-                &d_f,
-                sl_f.as_deref(),
-                cfg,
-                frozen_grid,
-            )?;
-            let mut cost = 0.5 * r_cur.iter().map(|x| x * x).sum::<f64>();
-            let (mut damp, mut converged, mut iterations) =
-                (cfg.initial_lm_damping.max(1e-8), false, 0usize);
-
-            for iter in 0..cfg.max_iterations {
-                iterations = iter + 1;
-                let phi_d1: Vec<Dual<2>> = phi
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &v)| Dual::variable(v, k))
-                    .collect();
-                let (_, _, r_d1, _) = eval_smile_residuals(
-                    &tpl_d1,
-                    &phi_d1,
-                    expiry,
-                    payment_times,
-                    accrual_fractions,
-                    Dual::from_value(not_f),
-                    include_fep,
-                    settles_accrual,
-                    &q_d1,
-                    &d_d1,
-                    sl_d1.as_deref(),
-                    cfg,
-                    frozen_grid,
-                )?;
-                let mut j_mat = DMatrix::zeros(m, p_dim);
-                let mut r_vec = DVector::zeros(m);
-                for i in 0..m {
-                    r_vec[i] = Real::val(r_d1[i]);
-                    for k in 0..p_dim {
-                        j_mat[(i, k)] = r_d1[i].d[k];
-                    }
-                }
-                let grad = j_mat.transpose() * &r_vec;
-                let r_inf = r_vec.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-                let g_inf = grad.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-                if r_inf <= cfg.residual_tol || g_inf <= cfg.grad_tol {
-                    converged = true;
-                    break;
-                }
-                let jtj = j_mat.transpose() * &j_mat;
-                let (mut accepted, mut step_norm) = (false, 0.0_f64);
-                for _ in 0..16 {
-                    let mut lhs = jtj.clone();
-                    for k in 0..p_dim {
-                        lhs[(k, k)] += damp * lhs[(k, k)].abs().max(1e-8);
-                    }
-                    let Ok(step) = lhs.svd(true, true).solve(&(-&grad), 1e-14) else {
-                        damp *= 10.0;
-                        continue;
-                    };
-                    let phi_try: Vec<f64> =
-                        phi.iter().enumerate().map(|(k, &v)| v + step[k]).collect();
-                    step_norm = step.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-                    if !is_smile_phi_feasible(&phi_try, cfg) {
-                        damp *= 5.0;
-                        continue;
-                    }
-                    if let Ok((_, _, r_try, _)) = eval_smile_residuals(
-                        &tpl_f,
-                        &phi_try,
-                        expiry,
-                        payment_times,
-                        accrual_fractions,
-                        not_f,
-                        include_fep,
-                        settles_accrual,
-                        &q_f,
-                        &d_f,
-                        sl_f.as_deref(),
-                        cfg,
-                        frozen_grid,
-                    ) {
-                        let c_try = 0.5 * r_try.iter().map(|x| x * x).sum::<f64>();
-                        if c_try < cost {
-                            phi = phi_try;
-                            r_cur = r_try;
-                            cost = c_try;
-                            damp = (damp * 0.3).max(1e-12);
-                            accepted = true;
-                            break;
-                        }
-                    }
-                    damp = (damp * 5.0).min(1e12);
-                }
-                if !accepted {
-                    if g_inf <= cfg.grad_tol.max(1e-8) || r_inf <= cfg.residual_tol.max(1e-7) {
-                        converged = true;
-                    }
-                    break;
-                }
-                if step_norm <= cfg.step_tol
-                    && (r_cur.iter().map(|x| x.abs()).fold(0.0_f64, f64::max)
-                        <= cfg.residual_tol.max(1e-6)
-                        || g_inf <= cfg.grad_tol.max(1e-8))
-                {
-                    converged = true;
-                    break;
-                }
-            }
-
-            let (mut cal_m_f, mut f_vec, mut h_opt, mut j_q) = eval_f_h_jq(&phi, frozen_grid)?;
-            let mut f_inf = inf_norm(&f_vec);
-            if f_inf.is_finite() && f_inf <= tol_check {
-                converged = true;
-            }
-            for _ in 0..6 {
-                if f_inf.is_finite() && f_inf <= 1e-13 {
-                    converged = true;
-                    break;
-                }
-                let Ok((h_inv, _)) = svd_invert_guarded(&h_opt, cfg.svd_rcond) else {
-                    break;
-                };
-                let delta = -h_inv * &f_vec;
-                let mut improved = false;
-                for &a in &[1.0_f64, 0.5, 0.25, 0.125] {
-                    let phi_try: Vec<f64> = phi
-                        .iter()
-                        .enumerate()
-                        .map(|(k, &v)| v + a * delta[k])
-                        .collect();
-                    if !is_smile_phi_feasible(&phi_try, cfg) {
-                        continue;
-                    }
-                    if let Ok((mt, ft, ht, jqt)) = eval_f_h_jq(&phi_try, frozen_grid) {
-                        let ft_inf = inf_norm(&ft);
-                        if ft_inf.is_finite() && ft_inf < f_inf {
-                            (phi, cal_m_f, f_vec, h_opt, j_q, f_inf) =
-                                (phi_try, mt, ft, ht, jqt, ft_inf);
-                            if f_inf <= tol_check {
-                                converged = true;
-                            }
-                            improved = true;
-                            break;
-                        }
-                    }
-                }
-                if !improved {
-                    break;
-                }
-            }
-            Ok((phi, cal_m_f, h_opt, j_q, f_inf, converged, iterations))
-        };
-
-        let (mut phi, mut cal_m_f, mut h_opt, mut j_q, mut f_inf, mut converged, mut iterations) =
-            run_primal_solve(phi_init, None)?;
-
-        // Freeze the CFL-refined time grid at convergence and re-polish `phi` on that frozen grid
+        // Freeze the CFL-refined time grid at convergence via the shared 0..3 fixed-point loop
         // so primal calibration, IFT lifting, and `price_markov_cdx_option_smile` share the exact
         // positivity-preserving grid.
         let mut frozen_grid: Option<Vec<f64>> = None;
@@ -2247,171 +2538,60 @@ pub fn calibrate_markov_cdx_option_smile<T: Real>(
             let maturity = *payment_times.last().unwrap();
             let mut extra = vec![expiry];
             extra.extend_from_slice(payment_times);
-            for _ in 0..3 {
-                let spatial_f = build_spatial_discretization(
-                    &cal_m_f.spread_factor,
-                    cal_m_f.pool_size,
-                    cal_m_f.reference_horizon(maturity),
-                    &cfg.slice_cfg.solver,
-                )?;
-                let grid_cfl = build_model_time_grid(
-                    &cal_m_f,
-                    &spatial_f,
-                    maturity,
-                    &extra,
-                    &cfg.slice_cfg.solver,
-                    false,
-                )?;
-                let changed = if let Some(prev) = &frozen_grid {
-                    grid_cfl != *prev
-                } else {
-                    let grid_unrefined = build_model_time_grid(
-                        &cal_m_f,
+            let build_for_model =
+                |m: &MarkovLossSmileModel<f64>, disable_cfl: bool| -> MResult<Vec<f64>> {
+                    let spatial_f = build_spatial_discretization(
+                        &m.spread_factor,
+                        m.pool_size,
+                        m.reference_horizon(maturity),
+                        &cfg.slice_cfg.solver,
+                    )?;
+                    build_model_time_grid(
+                        m,
                         &spatial_f,
                         maturity,
                         &extra,
                         &cfg.slice_cfg.solver,
-                        true,
-                    )?;
-                    grid_cfl != grid_unrefined
+                        disable_cfl,
+                    )
                 };
-                if !changed {
-                    break;
-                }
-                frozen_grid = Some(grid_cfl);
-                let (p_new, m_new, h_new, jq_new, fi_new, conv_new, it_new) =
-                    run_primal_solve(phi, frozen_grid.as_deref())?;
-                phi = p_new;
-                cal_m_f = m_new;
-                h_opt = h_new;
-                j_q = jq_new;
-                f_inf = fi_new;
-                converged = conv_new;
-                iterations += it_new;
+            let init_grid = build_for_model(&sol.model, true)?;
+            let (sol_ref, grid_ref, refined_any) = refine_cfl_fixed_point(
+                sol,
+                init_grid,
+                |s| build_for_model(&s.model, false),
+                |prev, grid| {
+                    let mut next = solve_smile_primal_lm_and_newton(
+                        &ctx_f,
+                        &ctx_d1,
+                        &ctx_d2,
+                        prev.phi,
+                        tol_check,
+                        Some(grid),
+                    )?;
+                    next.iterations += prev.iterations;
+                    Ok(next)
+                },
+            )?;
+            sol = sol_ref;
+            if refined_any {
+                frozen_grid = Some(grid_ref);
             }
         }
 
-        if !converged || !f_inf.is_finite() || f_inf > tol_check {
+        if !sol.converged || !sol.f_inf.is_finite() || sol.f_inf > tol_check {
             return Err(MarkovLossSmileError::ConvergenceFailure(format!(
-                "CDX smile calibration failed to converge (||F||_inf={f_inf:.3e})"
+                "CDX smile calibration failed to converge (||F||_inf={:.3e})",
+                sol.f_inf
             )));
         }
 
-        let (h_inv, cond_num) = svd_invert_guarded(&h_opt, cfg.svd_rcond)?;
-        let ift_sensitivity = IftSystemSensitivity::new(h_opt, j_q);
-
-        let phi0: Vec<T> = phi.iter().copied().map(T::from_f64).collect();
-        let any_active = initial_model.spread_factor.has_active_lanes()
-            || initial_model.downturn_lgd.has_active_lanes()
-            || (etl_slices.is_none()
-                && initial_model.slices.iter().any(|sl| {
-                    sl.rates_by_default_count
-                        .iter()
-                        .any(|x| x.has_nonzero_derivative_lanes())
-                }))
-            || notional.has_nonzero_derivative_lanes()
-            || quotes.iter().any(|q| {
-                q.strike_spread.has_nonzero_derivative_lanes()
-                    || q.target_price.has_nonzero_derivative_lanes()
-                    || q.weight.has_nonzero_derivative_lanes()
-            })
-            || discount.has_active_lanes()
-            || etl_slices.is_some_and(|sls| sls.iter().any(|sl| sl.has_active_lanes()));
-
-        let phi_lifted = if any_active {
-            let tpl_j1 = initial_model.map_scalar(Jet1::constant);
-            let q_j1: Vec<_> = quotes
-                .iter()
-                .map(|q| q.map_scalar(Jet1::constant))
-                .collect();
-            let d_j1 = discount.map_scalar(Jet1::constant);
-            let sl_j1: Option<Vec<_>> =
-                etl_slices.map(|v| v.iter().map(|s| s.map_scalar(Jet1::constant)).collect());
-            let not_j1 = Jet1::constant(notional);
-
-            let eval_opt_f = |phi_t: &[T]| -> MResult<Vec<T>> {
-                if is_square {
-                    Ok(eval_smile_residuals(
-                        initial_model,
-                        phi_t,
-                        expiry,
-                        payment_times,
-                        accrual_fractions,
-                        notional,
-                        include_fep,
-                        settles_accrual,
-                        quotes,
-                        discount,
-                        etl_slices,
-                        cfg,
-                        frozen_grid.as_deref(),
-                    )?
-                    .2)
-                } else {
-                    let mut out = Vec::with_capacity(p_dim);
-                    for k in 0..p_dim {
-                        let phi_j1: Vec<Jet1<T>> = phi_t
-                            .iter()
-                            .enumerate()
-                            .map(|(j, &v)| {
-                                if j == k {
-                                    Jet1::variable(v)
-                                } else {
-                                    Jet1::constant(v)
-                                }
-                            })
-                            .collect();
-                        let (_, _, rj, _) = eval_smile_residuals(
-                            &tpl_j1,
-                            &phi_j1,
-                            expiry,
-                            payment_times,
-                            accrual_fractions,
-                            not_j1,
-                            include_fep,
-                            settles_accrual,
-                            &q_j1,
-                            &d_j1,
-                            sl_j1.as_deref(),
-                            cfg,
-                            frozen_grid.as_deref(),
-                        )?;
-                        out.push(rj.iter().fold(T::zero(), |acc, r| acc + r.dv * r.v));
-                    }
-                    Ok(out)
-                }
-            };
-            let phi1 = centered_ift_newton_step(&phi0, &eval_opt_f(&phi0)?, &h_inv);
-            if T::needs_second_order() {
-                centered_ift_newton_step(&phi1, &eval_opt_f(&phi1)?, &h_inv)
-            } else {
-                phi1
-            }
-        } else {
-            phi0
-        };
-        if phi_lifted.iter().any(|x| !x.all_lanes_finite()) {
-            return Err(MarkovLossSmileError::NonFiniteResult(
-                "non-finite lifted smile params".into(),
-            ));
-        }
+        let (h_inv, cond_num) = svd_invert_guarded(&sol.h_opt, cfg.svd_rcond)?;
+        let ift_sensitivity = IftSystemSensitivity::new(sol.h_opt, sol.j_q);
+        let phi_lifted = lift_smile_params_ift(&ctx, &sol.phi, &h_inv, frozen_grid.as_deref())?;
 
         let (cal_model, model_option_prices, option_residuals, slice_max_abs_error) =
-            eval_smile_residuals(
-                initial_model,
-                &phi_lifted,
-                expiry,
-                payment_times,
-                accrual_fractions,
-                notional,
-                include_fep,
-                settles_accrual,
-                quotes,
-                discount,
-                etl_slices,
-                cfg,
-                frozen_grid.as_deref(),
-            )?;
+            ctx.eval_residuals(&phi_lifted, frozen_grid.as_deref())?;
         let (option_max_abs_error, option_rmse) = residual_max_and_rmse(&option_residuals);
 
         Ok(MarkovSmileCalibrationReport {
@@ -2427,7 +2607,7 @@ pub fn calibrate_markov_cdx_option_smile<T: Real>(
             slice_max_abs_error,
             option_rmse,
             option_max_abs_error,
-            iterations,
+            iterations: sol.iterations,
             jacobian_condition_number: cond_num,
             ift_sensitivity,
         })

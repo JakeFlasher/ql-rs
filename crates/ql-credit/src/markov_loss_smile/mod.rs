@@ -781,21 +781,29 @@ trait ModelOps<S: MarkovScalar> {
     fn reference_horizon(&self, query_horizon: f64) -> f64;
 }
 
+fn validate_base_model_params<S: MarkovScalar>(
+    pool_size: usize,
+    spread_factor: &SpreadFactorParams<S>,
+    downturn_lgd: &DownturnLgdSpec<S>,
+) -> MResult<()> {
+    if pool_size == 0 {
+        return Err(MarkovLossSmileError::InvalidInput(
+            "pool_size must be >= 1".into(),
+        ));
+    }
+    if pool_size > MAX_MARKOV_POOL_SIZE {
+        return Err(MarkovLossSmileError::GridCapExceeded(format!(
+            "pool_size {} exceeds MAX_MARKOV_POOL_SIZE {}",
+            pool_size, MAX_MARKOV_POOL_SIZE
+        )));
+    }
+    spread_factor.validate_inner()?;
+    downturn_lgd.validate_inner()
+}
+
 impl<S: MarkovScalar> ModelOps<S> for MarkovLossSmileModel<S> {
     fn validate_inner(&self) -> MResult<()> {
-        if self.pool_size == 0 {
-            return Err(MarkovLossSmileError::InvalidInput(
-                "pool_size must be >= 1".into(),
-            ));
-        }
-        if self.pool_size > MAX_MARKOV_POOL_SIZE {
-            return Err(MarkovLossSmileError::GridCapExceeded(format!(
-                "pool_size {} exceeds MAX_MARKOV_POOL_SIZE {}",
-                self.pool_size, MAX_MARKOV_POOL_SIZE
-            )));
-        }
-        self.spread_factor.validate_inner()?;
-        self.downturn_lgd.validate_inner()?;
+        validate_base_model_params(self.pool_size, &self.spread_factor, &self.downturn_lgd)?;
         if self.slices.is_empty() {
             return Err(MarkovLossSmileError::InvalidInput(
                 "at least one local intensity maturity slice is required".into(),
@@ -1834,6 +1842,53 @@ fn forward_macro_step<S: MarkovScalar>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn forward_slice_sweep<S: MarkovScalar>(
+    spatial: &SpatialDiscretization<S>,
+    slice_rates: &[S],
+    pool_size: usize,
+    n_min: usize,
+    n_max: usize,
+    grid: &[f64],
+    integrator: MarkovTimeIntegrator,
+    p: &mut [S],
+    scratch: &mut SweepScratch<S>,
+) -> MResult<()> {
+    let mut cached: Option<(f64, StepOperator<S>)> = None;
+    for w in grid.windows(2) {
+        let dt = w[1] - w[0];
+        let reuse = cached
+            .as_ref()
+            .is_some_and(|(cdt, _)| (dt - *cdt).abs() <= 1e-13 * dt.abs().max(1.0));
+        if !reuse {
+            let op = StepOperator::build(
+                spatial,
+                slice_rates,
+                0,
+                pool_size,
+                n_max,
+                0.0,
+                dt,
+                integrator,
+                false,
+                S::one(),
+                S::one(),
+            )?;
+            cached = Some((dt, op));
+        }
+        cached.as_ref().unwrap().1.apply_forward(
+            spatial,
+            slice_rates,
+            pool_size,
+            n_min,
+            n_max,
+            p,
+            scratch,
+        );
+    }
+    Ok(())
+}
+
 // ============================================================================
 // 6. Distribution Snapshots, Forward & Backward Entry Points
 // ============================================================================
@@ -1945,16 +2000,21 @@ fn solve_distributions_inner<S: MarkovScalar>(
     let (_, cum_losses) = model.downturn_lgd.loss_schedule_inner(model.pool_size);
     let grid = build_model_time_grid(model, &spatial, max_t, times, cfg, false)?;
 
-    let mut order: Vec<(usize, f64)> = times.iter().copied().enumerate().collect();
-    order.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut order: Vec<(usize, usize, f64)> = Vec::with_capacity(times.len());
+    for (orig_idx, &qt) in times.iter().enumerate() {
+        let target_idx =
+            find_nearest_grid_knot(&grid, qt, "requested snapshot time missing from PDE grid")?;
+        order.push((target_idx, orig_idx, qt));
+    }
+    order.sort_by_key(|&(target_idx, orig_idx, _)| (target_idx, orig_idx));
 
     let mut p = spatial.init_state_vector(model.pool_size);
     let mut scratch = SweepScratch::new(p.len());
     let mut results: Vec<Option<MarkovDistributionSnapshot<S>>> = vec![None; times.len()];
     let mut q_ptr = 0usize;
 
-    while q_ptr < order.len() && order[q_ptr].1 <= 1e-12 {
-        let (orig_idx, qt) = order[q_ptr];
+    while q_ptr < order.len() && order[q_ptr].0 == 0 {
+        let (_, orig_idx, qt) = order[q_ptr];
         results[orig_idx] = Some(snapshot_from_joint(
             qt,
             &spatial.x_grid,
@@ -1964,7 +2024,7 @@ fn solve_distributions_inner<S: MarkovScalar>(
         )?);
         q_ptr += 1;
     }
-    for w in grid.windows(2) {
+    for (step_idx, w) in grid.windows(2).enumerate() {
         if q_ptr == order.len() {
             break;
         }
@@ -1980,8 +2040,9 @@ fn solve_distributions_inner<S: MarkovScalar>(
             &mut p,
             &mut scratch,
         )?;
-        while q_ptr < order.len() && (order[q_ptr].1 - w[1]).abs() <= 1e-11 {
-            let (orig_idx, qt) = order[q_ptr];
+        let grid_idx = step_idx + 1;
+        while q_ptr < order.len() && order[q_ptr].0 == grid_idx {
+            let (_, orig_idx, qt) = order[q_ptr];
             results[orig_idx] = Some(snapshot_from_joint(
                 qt,
                 &spatial.x_grid,
@@ -2135,20 +2196,21 @@ fn resolve_coupon_periods(
     Ok(periods)
 }
 
+fn find_nearest_grid_knot(grid: &[f64], target: f64, err_msg: &str) -> MResult<usize> {
+    grid.iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - target).abs().total_cmp(&(*b - target).abs()))
+        .filter(|&(_, &t)| (t - target).abs() <= 1e-12)
+        .map(|(i, _)| i)
+        .ok_or_else(|| MarkovLossSmileError::ConvergenceFailure(err_msg.into()))
+}
+
 #[inline]
 fn step_payment_time(t_l: f64, t_r: f64, timing: MarkovProtectionTiming) -> f64 {
     match timing {
         MarkovProtectionTiming::StepMidpoint => 0.5 * (t_l + t_r),
         MarkovProtectionTiming::StepEnd => t_r,
     }
-}
-
-#[inline]
-fn find_period_for_step(periods: &[(f64, f64, f64)], t_r: f64) -> Option<(f64, f64, f64)> {
-    periods
-        .iter()
-        .copied()
-        .find(|&(ps, pe, _)| t_r > ps + 1e-12 && t_r <= pe + 1e-12)
 }
 
 #[inline]

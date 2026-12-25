@@ -3,9 +3,8 @@
 
 use super::{
     NonlinearFbsdeError, dot_f64, fbsde_invalid, is_valid_smoothing_eps, smooth_pos_and_d1_real,
-    smooth_pos_and_d1_simd8,
+    smooth_pos_and_d1_simd8, validate_and_factor_corr_f64,
 };
-use crate::cholesky_aad::cholesky_lower_typed;
 use nalgebra::DMatrix;
 use ql_ad::{F64x8, Real, TapeVar8};
 use ql_math::{inv_norm_cdf_f64, norm_cdf};
@@ -257,6 +256,70 @@ impl<T: Real> FbsdeDriverSpec<T> {
         self.real_fields()
             .into_iter()
             .any(|x| x.has_nonzero_derivative_lanes())
+    }
+
+    /// Returns `true` when the driver is globally $C^2$-smooth in $(y, z)$
+    /// (`ColeHopfQuadratic`, finite strictly positive `smoothing_eps`, or linear parameter
+    /// specializations), and `false` for non-finite or out-of-domain parameter configurations.
+    pub fn is_smooth_c2(&self) -> bool {
+        if !self.all_lanes_finite() || self.to_primal().validate().is_err() {
+            return false;
+        }
+        match *self {
+            Self::ColeHopfQuadratic { .. } => true,
+            Self::Bergman {
+                lending_rate,
+                borrowing_rate,
+                smoothing_eps,
+                ..
+            } => {
+                smoothing_eps.is_finite()
+                    && (smoothing_eps > 0.0
+                        || (smoothing_eps >= 0.0
+                            && (borrowing_rate.val() - lending_rate.val()).abs() <= 1e-15))
+            }
+            Self::KnightianAmbiguity {
+                kappa,
+                smoothing_eps,
+                ..
+            } => {
+                smoothing_eps.is_finite()
+                    && (smoothing_eps > 0.0 || (smoothing_eps >= 0.0 && kappa.val().abs() <= 1e-15))
+            }
+            Self::EndogenousImXva {
+                funding_spread_pos,
+                funding_spread_neg,
+                counterparty_hazard,
+                counterparty_recovery,
+                own_hazard,
+                own_recovery,
+                collateral_ratio,
+                im_confidence,
+                mpor,
+                im_funding_spread,
+                smoothing_eps,
+                ..
+            } => {
+                if !smoothing_eps.is_finite()
+                    || smoothing_eps < 0.0
+                    || !(im_confidence > 0.5 && im_confidence < 1.0)
+                {
+                    return false;
+                }
+                if smoothing_eps > 0.0 {
+                    return true;
+                }
+                let a_pos = funding_spread_pos.val()
+                    + counterparty_hazard.val() * (1.0 - counterparty_recovery.val());
+                let a_neg =
+                    funding_spread_neg.val() + own_hazard.val() * (1.0 - own_recovery.val());
+                let c_im = im_funding_spread.val()
+                    * inv_norm_cdf_f64(im_confidence)
+                    * mpor.val().max(0.0).sqrt();
+                ((a_pos - a_neg).abs() <= 1e-15 || (1.0 - collateral_ratio.val()).abs() <= 1e-15)
+                    && c_im.abs() <= 1e-15
+            }
+        }
     }
 
     /// Evaluate $(f, \partial_y f, \nabla_z f)$ generically over `<T: Real>`.
@@ -1065,8 +1128,7 @@ pub fn cole_hopf_affine_closed_form(
     {
         return Err(fbsde_invalid("invalid cole_hopf_affine_closed_form inputs"));
     }
-    let chol = cholesky_lower_typed(corr)
-        .map_err(|_| NonlinearFbsdeError::NotPositiveDefinite("cole_hopf_affine corr"))?;
+    let chol = validate_and_factor_corr_f64(corr, d, "cole_hopf_affine corr")?;
     let v: Vec<f64> = (0..d)
         .map(|j| (j..d).map(|i| vols[i] * chol[i][j] * weights[i]).sum())
         .collect();
@@ -1124,8 +1186,7 @@ pub fn cole_hopf_log_sum_exp_closed_form(
     {
         return Err(fbsde_invalid("invalid Cole--Hopf Log-Sum-Exp dimensions"));
     }
-    let chol = cholesky_lower_typed(corr)
-        .map_err(|_| NonlinearFbsdeError::NotPositiveDefinite("cole_hopf_lse corr"))?;
+    let chol = validate_and_factor_corr_f64(corr, d, "cole_hopf_lse corr")?;
     let b: Vec<f64> = (0..d)
         .map(|i| drifts[i] - dividends[i] - 0.5 * vols[i] * vols[i])
         .collect();
@@ -1197,8 +1258,7 @@ pub fn knightian_geometric_basket_closed_form(
             "invalid knightian_geometric_basket_closed_form inputs",
         ));
     }
-    let chol = cholesky_lower_typed(corr)
-        .map_err(|_| NonlinearFbsdeError::NotPositiveDefinite("knightian_geo corr"))?;
+    let chol = validate_and_factor_corr_f64(corr, d, "knightian_geo corr")?;
     let v_g: Vec<f64> = (0..d)
         .map(|j| (j..d).map(|i| vols[i] * chol[i][j] * weights[i]).sum())
         .collect();

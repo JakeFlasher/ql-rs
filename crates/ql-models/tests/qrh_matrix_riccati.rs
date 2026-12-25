@@ -1083,3 +1083,190 @@ fn qrh_matrix_riccati_adjoint_primal_lu_and_cumulants_all_ad_parity() {
         assert!((r_dual2.option_prices[s_idx].d1[1] - r11.option_prices[s_idx].d[5]).abs() < 1e-10);
     }
 }
+
+#[test]
+fn qrh_tapevar_adjoint_overflow_rejected_with_zero_tape_leak_and_dynamic_n5_parity() {
+    use ql_models::{ComplexUnitLogCharFunc, ModelsError};
+
+    // 1. Overflowing holomorphic adjoint gradient (bar_a = bar_two_q_a * 2q overflows f64::MAX
+    //    while primal two_q_a = -2.25 and val are O(1) finite) must be rejected BEFORE
+    //    T::lift_jet2_fn for TapeVar as well as Dual, with zero tape leak or NaN poisoning.
+    let spec_d = QrhMatrixRiccatiSpec {
+        a: Dual::<1>::variable(1e-308, 0),
+        b: Dual::from_value(0.0),
+        c: Dual::from_value(0.0),
+        lambda: Dual::from_value(1.2),
+        theta0: Dual::from_value(0.0),
+        eta: Dual::from_value(0.5),
+        rho: Dual::from_value(-0.7),
+        factor_weights: vec![Dual::from_value(1.0)],
+        factor_mean_reversions: vec![Dual::from_value(1.0)],
+        initial_factors: vec![Dual::from_value(0.0)],
+    };
+    let model_d = QrhMatrixRiccatiModel::try_new(&spec_d).unwrap();
+    let z_huge_d = Complex::from_f64(1.5e154, 0.0);
+    assert!(
+        model_d
+            .try_ln_char_func(z_huge_d, Dual::from_value(1.0))
+            .is_err()
+    );
+
+    let guard = TapeScope::guard_with_capacity(512);
+    let a_tiny_tv = TapeScope::with_active(|t| t.input(1e-308));
+    let spec_tv = QrhMatrixRiccatiSpec {
+        a: a_tiny_tv,
+        b: TapeVar::from_f64(0.0),
+        c: TapeVar::from_f64(0.0),
+        lambda: TapeVar::from_f64(1.2),
+        theta0: TapeVar::from_f64(0.0),
+        eta: TapeVar::from_f64(0.5),
+        rho: TapeVar::from_f64(-0.7),
+        factor_weights: vec![TapeVar::from_f64(1.0)],
+        factor_mean_reversions: vec![TapeVar::from_f64(1.0)],
+        initial_factors: vec![TapeVar::from_f64(0.0)],
+    };
+    let model_tv = QrhMatrixRiccatiModel::try_new(&spec_tv).unwrap();
+    let len_before = TapeScope::with_active(|t| t.len());
+    let err = model_tv.try_ln_char_func(Complex::from_f64(1.5e154, 0.0), TapeVar::from_f64(1.0));
+    assert!(
+        matches!(err, Err(ModelsError::InvalidInput(_))),
+        "TapeVar must reject overflowing adjoint gradient, got {err:?}"
+    );
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        len_before,
+        "TapeScope::rollback_on_err must leave tape length unchanged"
+    );
+
+    // Certified COS coefficient builder must also reject overflowing adjoint gradients cleanly.
+    let mut a_coeffs = Vec::new();
+    model_tv.fill_certified_cos_a_coeffs(TapeVar::from_f64(1.0), 1.5e154, -1.0, 2, &mut a_coeffs);
+    assert_eq!(a_coeffs.len(), 2);
+    assert!(a_coeffs[1].val().is_nan());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    // Subsequent valid evaluation on the same tape remains unpoisoned.
+    let a_ok_tv = TapeScope::with_active(|t| t.input(0.35));
+    let spec_ok_tv = QrhMatrixRiccatiSpec {
+        a: a_ok_tv,
+        b: TapeVar::from_f64(0.1),
+        c: TapeVar::from_f64(0.0025),
+        lambda: TapeVar::from_f64(1.2),
+        theta0: TapeVar::from_f64(0.02),
+        eta: TapeVar::from_f64(0.55),
+        rho: TapeVar::from_f64(-0.8),
+        factor_weights: vec![TapeVar::from_f64(0.6), TapeVar::from_f64(0.4)],
+        factor_mean_reversions: vec![TapeVar::from_f64(0.5), TapeVar::from_f64(4.0)],
+        initial_factors: vec![TapeVar::from_f64(0.05), TapeVar::from_f64(-0.02)],
+    };
+    let model_ok_tv = QrhMatrixRiccatiModel::try_new(&spec_ok_tv).unwrap();
+    let cf_ok = model_ok_tv
+        .try_ln_char_func(Complex::from_f64(1.5, -0.3), TapeVar::from_f64(0.5))
+        .unwrap();
+    let g_re = TapeScope::gradient_from(cf_ok.re);
+    let g_im = TapeScope::gradient_from(cf_ok.im);
+    assert!(g_re.gradient(a_ok_tv).is_finite() && g_im.gradient(a_ok_tv).is_finite());
+    drop(guard.stop());
+
+    // 2. Dynamic n = 5 unified SDA primal & adjoint parity (Dual, TapeVar, Dual2 vs central FD).
+    let base5 = QrhMatrixRiccatiSpec::with_rough_lift(
+        0.36, 0.08, 0.003, 1.15, 0.015, 0.52, -0.85, 0.14, 5, 2.4,
+    )
+    .unwrap();
+    let z5 = Complex::new(2.2, -0.4);
+    let t5 = 0.45;
+    let eval_f64 = |x: [f64; 11]| -> Complex<f64> {
+        let mut weights = base5.factor_weights.clone();
+        let mut gammas = base5.factor_mean_reversions.clone();
+        let mut y0 = vec![0.04, -0.02, 0.01, -0.015, 0.025];
+        weights[0] = x[8];
+        gammas[0] = x[9];
+        y0[0] = x[10];
+        let sp = QrhMatrixRiccatiSpec {
+            a: x[0],
+            b: x[1],
+            c: x[2],
+            lambda: x[3],
+            theta0: x[4],
+            eta: x[5],
+            rho: x[6],
+            factor_weights: weights,
+            factor_mean_reversions: gammas,
+            initial_factors: y0,
+        };
+        QrhMatrixRiccatiModel::try_new(&sp)
+            .unwrap()
+            .try_ln_char_func(z5, x[7])
+            .unwrap()
+    };
+    let x0 = [
+        base5.a,
+        base5.b,
+        base5.c,
+        base5.lambda,
+        base5.theta0,
+        base5.eta,
+        base5.rho,
+        t5,
+        base5.factor_weights[0],
+        base5.factor_mean_reversions[0],
+        0.04,
+    ];
+    let mut w_d = base5
+        .factor_weights
+        .iter()
+        .copied()
+        .map(Dual::<11>::from_value)
+        .collect::<Vec<_>>();
+    let mut g_d = base5
+        .factor_mean_reversions
+        .iter()
+        .copied()
+        .map(Dual::<11>::from_value)
+        .collect::<Vec<_>>();
+    let mut y0_d = [0.04, -0.02, 0.01, -0.015, 0.025]
+        .into_iter()
+        .map(Dual::<11>::from_value)
+        .collect::<Vec<_>>();
+    w_d[0] = Dual::variable(x0[8], 8);
+    g_d[0] = Dual::variable(x0[9], 9);
+    y0_d[0] = Dual::variable(x0[10], 10);
+    let sp5_d = QrhMatrixRiccatiSpec {
+        a: Dual::variable(x0[0], 0),
+        b: Dual::variable(x0[1], 1),
+        c: Dual::variable(x0[2], 2),
+        lambda: Dual::variable(x0[3], 3),
+        theta0: Dual::variable(x0[4], 4),
+        eta: Dual::variable(x0[5], 5),
+        rho: Dual::variable(x0[6], 6),
+        factor_weights: w_d,
+        factor_mean_reversions: g_d,
+        initial_factors: y0_d,
+    };
+    let cf5_d = QrhMatrixRiccatiModel::try_new(&sp5_d)
+        .unwrap()
+        .try_ln_char_func(Complex::from_f64(z5.re, z5.im), Dual::variable(x0[7], 7))
+        .unwrap();
+    let cf5_0 = eval_f64(x0);
+    assert!((cf5_d.re.val - cf5_0.re).abs() < 1e-13);
+    assert!((cf5_d.im.val - cf5_0.im).abs() < 1e-13);
+    let h = 1e-6;
+    for lane in 0..11 {
+        let (mut xp, mut xm) = (x0, x0);
+        xp[lane] += h;
+        xm[lane] -= h;
+        let fd = (eval_f64(xp) - eval_f64(xm)) / (2.0 * h);
+        assert!(
+            (cf5_d.re.d[lane] - fd.re).abs() < 1e-7 * (1.0 + fd.re.abs()),
+            "n=5 dynamic adjoint Re lane {lane}: ad={} fd={}",
+            cf5_d.re.d[lane],
+            fd.re
+        );
+        assert!(
+            (cf5_d.im.d[lane] - fd.im).abs() < 1e-7 * (1.0 + fd.im.abs()),
+            "n=5 dynamic adjoint Im lane {lane}: ad={} fd={}",
+            cf5_d.im.d[lane],
+            fd.im
+        );
+    }
+}

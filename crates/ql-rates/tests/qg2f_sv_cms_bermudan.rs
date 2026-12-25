@@ -2288,7 +2288,7 @@ fn failure_contracts_work_caps_and_zero_tape_leaks_on_err() {
 }
 
 // ===========================================================================
-// 5. Targeted Adversarial Audit Regression Tests
+// 5. Targeted Edge-Case & Numerical Stability Regressions
 // ===========================================================================
 
 #[test]
@@ -3199,4 +3199,261 @@ fn sub_1e12_schedule_ab_outer_one_and_empty_pillars_guards() {
         empty_pillars_model.validate(),
         Err(Qg2fSvError::InvalidParameter(_))
     ));
+}
+
+#[test]
+fn extreme_sigma_nan_masking_rejected_in_simd_aad_and_qe_mc() {
+    let curve = LinearZeroCurve::flat(0.03_f64);
+    // Extreme factor volatilities pass `Qg2fSvModel::validate()` yet overflow simulated bond
+    // exponentials (`exp(-int_x) -> Inf` and `swap_rate(&st) -> 0/0 = NaN`).
+    let extreme_model = Qg2fSvModel::new_constant(
+        0.03, 0.40, 1_500.0, 1_500.0, 0.0, 0.0, 0.0, 0.0, 0.85, 0.35, -0.40, -0.20, -0.10, 10.0,
+    );
+    extreme_model.validate().unwrap();
+    // Moderate-extreme volatility where `df_pay` stays finite while `swap_rate` yields `0/0 = NaN`
+    // (previously masked to `0.0` / `floor` by `.simd_max` / `.max_val`).
+    let nan_swap_model = Qg2fSvModel::new_constant(
+        0.03, 0.40, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.85, 0.35, -0.40, -0.20, -0.10, 10.0,
+    );
+    nan_swap_model.validate().unwrap();
+
+    let mc_cfg = Qg2fSvMcConfig {
+        n_train_paths: 16,
+        n_eval_paths: 16,
+        steps_per_year: 8,
+        min_steps: 8,
+        seed: 2026_1225,
+        ab_outer_paths: 0,
+        ab_inner_paths: 0,
+        max_work_steps: 10_000_000,
+    };
+
+    let cms_single = Qg2fSvCmsSpreadSpec::single_rate(
+        10_000.0,
+        1.0,
+        1.0,
+        1.0,
+        annual_schedule(1.0, 5),
+        0.03,
+        true,
+    );
+    let cms_spread = Qg2fSvCmsSpreadSpec::spread(
+        10_000.0,
+        1.0,
+        1.0,
+        1.0,
+        annual_schedule(1.0, 10),
+        annual_schedule(1.0, 2),
+        0.0,
+        true,
+    );
+    let berm = Qg2fSvBermudanSwaptionSpec::co_terminal(
+        10_000.0,
+        &[1.0, 2.0],
+        &annual_schedule(1.0, 4),
+        0.03,
+        true,
+    )
+    .unwrap();
+    let steep = Qg2fSvBermudanSteepenerSpec {
+        notional: 10_000.0,
+        coupons: vec![
+            Qg2fSvSteepenerCoupon {
+                fixing_time: 1.0,
+                payment_time: 2.0,
+                accrual_factor: 1.0,
+                swap_times_1: annual_schedule(1.0, 10),
+                swap_times_2: annual_schedule(1.0, 2),
+                gearing_1: 3.0,
+                gearing_2: 3.0,
+                margin: 0.005,
+                floor: 0.01,
+                cap: 0.12,
+                fixed_rate: 0.03,
+            },
+            Qg2fSvSteepenerCoupon {
+                fixing_time: 2.0,
+                payment_time: 3.0,
+                accrual_factor: 1.0,
+                swap_times_1: annual_schedule(2.0, 10),
+                swap_times_2: annual_schedule(2.0, 2),
+                gearing_1: 3.0,
+                gearing_2: 3.0,
+                margin: 0.005,
+                floor: 0.01,
+                cap: 0.12,
+                fixed_rate: 0.03,
+            },
+        ],
+        call_indices: vec![0, 1],
+        memory_weight: 0.0,
+        initial_coupon_rate: 0.03,
+        is_receiver_of_steepener: true,
+    };
+
+    // 1. QE-MC engines must reject non-finite states/rates instead of masking NaN -> 0 or floor.
+    assert!(matches!(
+        price_qg2f_sv_cms_spread_qe_mc(&nan_swap_model, &curve, &curve, &cms_single, &mc_cfg),
+        Err(Qg2fSvError::NumericalFailure(_))
+    ));
+    assert!(matches!(
+        price_qg2f_sv_cms_spread_qe_mc(&nan_swap_model, &curve, &curve, &cms_spread, &mc_cfg),
+        Err(Qg2fSvError::NumericalFailure(_))
+    ));
+    assert!(matches!(
+        price_qg2f_sv_bermudan_swaption_qe_mc(&extreme_model, &curve, &curve, &berm, &mc_cfg),
+        Err(Qg2fSvError::NumericalFailure(_))
+    ));
+    assert!(matches!(
+        price_qg2f_sv_bermudan_steepener_qe_mc(&nan_swap_model, &curve, &curve, &steep, &mc_cfg),
+        Err(Qg2fSvError::NumericalFailure(_))
+    ));
+
+    // 2. SIMD AAD engines must reject NaN/overflow with NumericalFailure AND roll back SimdTapeScope.
+    let _outer_guard = SimdTapeScope::guard();
+    let outer_x = SimdTapeScope::input_splat(2.5);
+    let ops_before = SimdTapeScope::with_active(|t| t.len());
+
+    assert!(matches!(
+        price_qg2f_sv_cms_spread_simd_aad(&nan_swap_model, &curve, &curve, &cms_spread, &mc_cfg),
+        Err(Qg2fSvError::NumericalFailure(_))
+    ));
+    assert!(matches!(
+        price_qg2f_sv_bermudan_swaption_simd_aad(&extreme_model, &curve, &curve, &berm, &mc_cfg),
+        Err(Qg2fSvError::NumericalFailure(_))
+    ));
+    assert!(matches!(
+        price_qg2f_sv_bermudan_steepener_simd_aad(&nan_swap_model, &curve, &curve, &steep, &mc_cfg),
+        Err(Qg2fSvError::NumericalFailure(_))
+    ));
+
+    // Enclosing SIMD tape must remain uncorrupted with zero leaked operations.
+    assert_eq!(SimdTapeScope::with_active(|t| t.len()), ops_before);
+    let y = outer_x * outer_x;
+    let g = SimdTapeScope::gradient_from(y);
+    assert_rel_close(
+        g.gradient_sum(outer_x),
+        8.0 * 5.0,
+        1e-14,
+        1e-14,
+        "enclosing SIMD tape rollback",
+    );
+}
+
+#[test]
+fn adi_hv_theta_bounds_and_outward_boundary_drift_stability() {
+    let curve = LinearZeroCurve::upward(0.025_f64, 0.0012);
+    let base_model = Qg2fSvModel::new_constant(
+        0.03, 0.40, 0.008, 0.009, 0.0, 0.0, 0.0, 0.0, 0.85, 0.35, -0.50, -0.20, -0.10, 10.0,
+    );
+    let cms_spec = Qg2fSvCmsSpreadSpec::single_rate(
+        10_000.0,
+        1.5,
+        1.5,
+        1.0,
+        annual_schedule(1.5, 5),
+        0.03,
+        true,
+    );
+
+    // 1. `hv_theta < 0.5`, `> 1.0`, or non-finite must be rejected; `[0.5, 1.0]` accepted.
+    for &bad_theta in &[f64::NAN, -0.1, 0.0, 0.25, 0.499_999, 1.000_001] {
+        let bad_cfg = Qg2fSvAdiConfig {
+            n_x1: 7,
+            n_x2: 7,
+            n_v: 5,
+            time_steps_per_year: 6,
+            min_time_steps: 6,
+            hv_theta: bad_theta,
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                price_qg2f_sv_cms_spread_adi(&base_model, &curve, &curve, &cms_spec, &bad_cfg),
+                Err(Qg2fSvError::InvalidParameter(_))
+            ),
+            "expected hv_theta={bad_theta} to be rejected"
+        );
+    }
+    for &good_theta in &[0.5, 1.0] {
+        let good_cfg = Qg2fSvAdiConfig {
+            n_x1: 9,
+            n_x2: 9,
+            n_v: 5,
+            time_steps_per_year: 6,
+            min_time_steps: 6,
+            hv_theta: good_theta,
+            ..Default::default()
+        };
+        let rep = price_qg2f_sv_cms_spread_adi(&base_model, &curve, &curve, &cms_spec, &good_cfg)
+            .unwrap();
+        assert!(rep.caplet_pv.is_finite() && rep.caplet_pv > 0.0);
+    }
+
+    // 2. Outward boundary drift stability: `sigma_2 >> sigma_1` with large `|rho_12|` produces
+    //    `y_11 + y_12 < -kappa_1 * x1_max` (`rho_12 < 0`) or `> +kappa_1 * x1_max` (`rho_12 > 0`).
+    //    Homogeneous Neumann outflow clamping keeps `(I - theta dt A)` diagonally dominant.
+    let stress_cfg = Qg2fSvAdiConfig {
+        n_x1: 21,
+        n_x2: 19,
+        n_v: 9,
+        time_steps_per_year: 4,
+        min_time_steps: 4,
+        rannacher_steps: 2,
+        x1_std_width: 3.0,
+        x2_std_width: 4.0,
+        hv_theta: 0.5,
+        ..Default::default()
+    };
+    let sw_5y = annual_schedule(2.0, 5);
+    let berm_spec =
+        Qg2fSvBermudanSwaptionSpec::co_terminal(10_000.0, &[2.0], &sw_5y, 0.032, true).unwrap();
+    for &rho_12 in &[-0.95, 0.95] {
+        let stress_model = Qg2fSvModel::new_constant(
+            0.015, 0.04, 0.0015, 0.045, 0.0, 0.0, 0.0, 0.0, 0.90, 0.45, rho_12, -0.15, -0.15, 10.0,
+        );
+        // Confirm outward boundary drift actually occurs on x1 under these parameters.
+        let y_bar = stress_model.lyapunov_y_bar(2.0);
+        let y_row_1 = y_bar[0] + y_bar[1];
+        let x1_est = 3.0 * y_bar[0].sqrt();
+        assert!(
+            y_row_1.abs() > 0.015 * x1_est,
+            "expected outward boundary drift on x1 for rho_12={rho_12}: |y11+y12|={:.3e} vs k1*x1={:.3e}",
+            y_row_1.abs(),
+            0.015 * x1_est
+        );
+        let adi_rep = price_qg2f_sv_bermudan_swaption_adi(
+            &stress_model,
+            &curve,
+            &curve,
+            &berm_spec,
+            &stress_cfg,
+        )
+        .unwrap();
+        let ref_rep = price_qg2f_sv_european_swaption(
+            &stress_model,
+            &curve,
+            &curve,
+            &Qg2fSvEuropeanSwaptionSpec {
+                notional: 10_000.0,
+                expiry: 2.0,
+                swap_times: sw_5y.clone(),
+                strike: 0.032,
+                is_payer: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            adi_rep.price.is_finite() && adi_rep.price > 0.0,
+            "outward-drift ADI non-finite for rho_12={rho_12}: {}",
+            adi_rep.price
+        );
+        assert_rel_close(
+            adi_rep.price,
+            ref_rep.price,
+            0.06,
+            1.0,
+            &format!("outward-drift ADI vs Riccati (rho_12={rho_12})"),
+        );
+    }
 }

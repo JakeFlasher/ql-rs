@@ -137,26 +137,10 @@ impl LevelState {
     }
 
     fn recompute_stats(&mut self) -> Result<(), MlqmcError> {
-        let r = self.replicates.len();
-        debug_assert!(r >= 2);
-        let rf = r as f64;
-        // Center on replicate 0 to preserve accuracy on large cash offsets.
-        let base = self.replicates[0].mean();
-        let mut mean_shift = 0.0;
-        let mut total_work = 0.0;
-        for rep in &self.replicates {
-            mean_shift += rep.mean() - base;
-            total_work += rep.work;
-        }
-        mean_shift /= rf;
-        let mean = base + mean_shift;
-
-        let mut sum_sq = 0.0;
-        for rep in &self.replicates {
-            let diff = (rep.mean() - base) - mean_shift;
-            sum_sq += diff * diff;
-        }
-        let rqmc_variance = sum_sq / (rf * (rf - 1.0));
+        debug_assert!(self.replicates.len() >= 2);
+        let rep_means: Vec<f64> = self.replicates.iter().map(ReplicateState::mean).collect();
+        let (mean, rqmc_variance) = super::rqmc_mean_and_variance(&rep_means);
+        let total_work: f64 = self.replicates.iter().map(|rep| rep.work).sum();
         if !mean.is_finite() || !rqmc_variance.is_finite() || !total_work.is_finite() {
             return Err(MlqmcError::Numerical("non-finite MLQMC level statistics"));
         }
@@ -191,33 +175,16 @@ fn estimate_weak_order_alpha(levels: &[LevelState], fixed_alpha: Option<f64>) ->
     if let Some(alpha) = fixed_alpha {
         return alpha;
     }
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
-    for l in levels.iter().skip(1) {
-        let abs_m = l.mean.abs();
-        let se = l.rqmc_variance.sqrt();
-        if abs_m > 0.0 && abs_m > 2.0 * se {
-            xs.push(l.level as f64);
-            ys.push(abs_m.log2());
-        }
-    }
-    if xs.len() < 2 {
-        return 1.0;
-    }
-    let n = xs.len() as f64;
-    let mx = xs.iter().sum::<f64>() / n;
-    let my = ys.iter().sum::<f64>() / n;
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for (&x, &y) in xs.iter().zip(&ys) {
-        let dx = x - mx;
-        num += dx * (y - my);
-        den += dx * dx;
-    }
-    if den <= 0.0 || !num.is_finite() {
-        return 1.0;
-    }
-    (-num / den).clamp(0.5, 2.0)
+    let pairs: Vec<(f64, f64)> = levels
+        .iter()
+        .skip(1)
+        .filter_map(|l| {
+            let abs_m = l.mean.abs();
+            let se = l.rqmc_variance.sqrt();
+            (abs_m > 0.0 && abs_m > 2.0 * se).then(|| (l.level as f64, abs_m.log2()))
+        })
+        .collect();
+    super::ols_slope(&pairs).map_or(1.0, |s| (-s).clamp(0.5, 2.0))
 }
 
 /// Weak-bias extrapolation following Giles (2008) & Giles–Waterhouse (2009):
@@ -443,20 +410,9 @@ pub fn estimate_rqmc_variance_rate<E: MlqmcLevelEvaluator>(
             "insufficient positive variance points to fit RQMC decay rate",
         ));
     }
-    let n = valid.len() as f64;
-    let mx = valid.iter().map(|&(x, _)| x).sum::<f64>() / n;
-    let my = valid.iter().map(|&(_, y)| y).sum::<f64>() / n;
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for &(x, y) in &valid {
-        let dx = x - mx;
-        num += dx * (y - my);
-        den += dx * dx;
-    }
-    let variance_decay_rate = -num / den;
-    if !variance_decay_rate.is_finite() {
-        return Err(MlqmcError::Numerical("non-finite RQMC variance decay rate"));
-    }
+    let slope = super::ols_slope(&valid)
+        .ok_or(MlqmcError::Numerical("non-finite RQMC variance decay rate"))?;
+    let variance_decay_rate = -slope;
     Ok(MlqmcVarianceRateReport {
         level,
         replicates,

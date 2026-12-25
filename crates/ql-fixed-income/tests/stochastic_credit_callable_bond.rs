@@ -1606,7 +1606,7 @@ fn adversarial_regressions_entitlement_days_caps_mmatrix_validation_rmv_d2_shift
     let model_z =
         SsrdRateCreditModel::new_constant(0.05, 0.012, 0.35, 0.02, 0.12, 0.02, 0.0).unwrap();
 
-    // 1. [CRITICAL-1] Date-gated maturity, coupon entitlement, and exercise expiry under Thirty360 / Act365NoLeap / OneDayCounter:
+    // 1. Date-gated maturity, coupon entitlement, and exercise expiry under Thirty360 / Act365NoLeap / OneDayCounter:
     {
         // 1a. Thirty360: 2025-03-30 -> 2025-03-31 has year_fraction == 0.0 despite d > as_of!
         let dc30 = DayCounter::Thirty360(Thirty360Convention::Us);
@@ -1776,7 +1776,7 @@ fn adversarial_regressions_entitlement_days_caps_mmatrix_validation_rmv_d2_shift
         );
     }
 
-    // 2. [HIGH-2] Monotone days[k] near coupon dates under Thirty360 with non-date rate/credit knots:
+    // 2. Monotone days[k] near coupon dates under Thirty360 with non-date rate/credit knots:
     {
         let dc30 = DayCounter::Thirty360(Thirty360Convention::Us);
         let as_of = d(2025, 1, 31);
@@ -1847,7 +1847,7 @@ fn adversarial_regressions_entitlement_days_caps_mmatrix_validation_rmv_d2_shift
         );
     }
 
-    // 3. [HIGH-3] PDE & MC work/memory caps reject adversarial sizes with Err (zero panics / OOM):
+    // 3. PDE & MC work/memory caps reject adversarial sizes with Err (zero panics / OOM):
     {
         let bad_pde = StochasticCreditPdeConfig {
             nx: 500_000_000,
@@ -1896,7 +1896,7 @@ fn adversarial_regressions_entitlement_days_caps_mmatrix_validation_rmv_d2_shift
         ));
     }
 
-    // 4. [HIGH-4] M-matrix sub-stepping survives long-maturity kappa_r = 0, sigma_r = 0.10, steps_per_year = 2:
+    // 4. M-matrix sub-stepping survives long-maturity kappa_r = 0, sigma_r = 0.10, steps_per_year = 2:
     {
         let as_of = d(2025, 1, 2);
         let mat30 = d(2055, 1, 2);
@@ -1931,7 +1931,7 @@ fn adversarial_regressions_entitlement_days_caps_mmatrix_validation_rmv_d2_shift
         );
     }
 
-    // 5. [HIGH-5] Public-field re-validation catches mutated NaN strikes and payment_date < accrual_end:
+    // 5. Public-field re-validation catches mutated NaN strikes and payment_date < accrual_end:
     {
         let as_of = d(2025, 1, 2);
         let bad_cpn = LgmCallableBondCoupon {
@@ -2025,7 +2025,7 @@ fn adversarial_regressions_entitlement_days_caps_mmatrix_validation_rmv_d2_shift
         );
     }
 
-    // 6. [MEDIUM-6] Dual2 second derivative d^2 P / dR^2 at recovery_rate == 1.0 (RMV) vs one-sided 2nd-order FD:
+    // 6. Dual2 second derivative d^2 P / dR^2 at recovery_rate == 1.0 (RMV) vs one-sided 2nd-order FD:
     {
         let as_of = d(2025, 1, 2);
         let mat = d(2030, 1, 2);
@@ -2089,7 +2089,7 @@ fn adversarial_regressions_entitlement_days_caps_mmatrix_validation_rmv_d2_shift
         assert_rel_close(v_r1.d2[0][0], fd_d2, 5e-3, 1e-4, "RMV d^2P/dR^2 at R=1");
     }
 
-    // 7. [MEDIUM-7] min_intensity_shift visibility and opt-in enforce_nonnegative_intensity guard:
+    // 7. min_intensity_shift visibility and opt-in enforce_nonnegative_intensity guard:
     {
         let as_of = d(2025, 1, 2);
         let mat = d(2028, 1, 2);
@@ -2149,7 +2149,7 @@ fn adversarial_regressions_entitlement_days_caps_mmatrix_validation_rmv_d2_shift
         ));
     }
 
-    // 8. [LOW-8] At-expiry European bond option (k_exp == 0) direct payoff, cr_dc != curve_dc clock,
+    // 8. At-expiry European bond option (k_exp == 0) direct payoff, cr_dc != curve_dc clock,
     //    and sharp-kink OAS Newton polish retaining minimum residual:
     {
         let as_of = d(2025, 1, 2);
@@ -2539,7 +2539,7 @@ fn immediate_cash_k0_exercise_kexp0_option_and_cross_dc_survival() {
         );
     }
 
-    // 4. Loop-2 regression: m==1 MakeWholeCall includes remaining RF cashflows (redemption + rf_after),
+    // 4. m==1 MakeWholeCall includes remaining RF cashflows (redemption + rf_after),
     //    collapsed future exercise dates (ex_d = pay_31 > as_of = 2025-03-30) shift by paid_before,
     //    and disjoint collapsed call/put dates solve cleanly in both m==1 and m>1.
     let bond_m1_mw = StochasticCreditCallableBondSpec::new(
@@ -2676,7 +2676,7 @@ fn immediate_cash_k0_exercise_kexp0_option_and_cross_dc_survival() {
         "m>1 collapsed future Dirty(100) call on pay_31 shifts by paid_before coupon (4.0 + 100.0)",
     );
 
-    // 5. Loop-3 regression: under r=0, sigma_r=0, zero-coupon notional==redemption==100,
+    // 5. Under r=0, sigma_r=0, zero-coupon notional==redemption==100,
     //    RecoveryOfTreasury MUST match RecoveryOfPar on collapsed future exercise ex_d = pay_31 > as_of
     //    for both m==1 and m>1 (default on (as_of, ex_d] recovers R * P_rf_rem, not R * K_dirty).
     let rf_zero = FlatForwardCurve::with_day_counter(as_of, 0.0, dc30.clone());

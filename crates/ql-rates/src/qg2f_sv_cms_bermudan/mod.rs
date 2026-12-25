@@ -69,54 +69,10 @@ pub enum Qg2fSvError {
 // Internal complex & smooth special-function helpers over generic `T: Real`
 // ---------------------------------------------------------------------------
 
-pub(super) use crate::sv_cheyette_swaption_cms::Cplx;
-
-#[inline]
-pub(crate) fn real_log1p_over_x<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.01 {
-        let mut p = T::from_f64(-1.0 / 16.0);
-        for k in (1..16).rev() {
-            let c = if k % 2 == 0 {
-                -1.0 / k as f64
-            } else {
-                1.0 / k as f64
-            };
-            p = x * p + c;
-        }
-        p
-    } else {
-        x.ln_1p() / x
-    }
-}
-
-/// Evaluates `(1 - exp(-x)) / x` via direct Horner arithmetic in `T: Real` so nested
-/// jets (`Jet1<Dual2>`) retain exact higher-order derivatives across `x = 0`.
-#[inline]
-pub(crate) fn real_decay_ratio<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.5 {
-        let mut p = T::one();
-        for n in (2..=25).rev() {
-            p = T::one() - x * p / n as f64;
-        }
-        p
-    } else {
-        -(-x).exp_m1() / x
-    }
-}
-
-/// Evaluates `(x - 1 + exp(-x)) / x^2` smoothly across `x = 0`.
-#[inline]
-pub(crate) fn real_decay_moment2<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.5 {
-        let mut p = T::one();
-        for n in (3..=26).rev() {
-            p = T::one() - x * p / n as f64;
-        }
-        p * 0.5
-    } else {
-        (T::one() + (-x).exp_m1() / x) / x
-    }
-}
+pub(crate) use crate::sv_cheyette_swaption_cms::{
+    Cplx, JetCurve, PrimalCurveRef, displaced_black_option, real_decay_moment2, real_decay_ratio,
+    real_log1p_over_x,
+};
 
 /// Evaluates `G(t, T) = (1 - exp(-kappa * tau)) / kappa` smoothly at `kappa * tau -> 0`.
 #[inline]
@@ -125,85 +81,6 @@ pub(crate) fn qg_g<T: Real>(kappa: T, tau: f64) -> T {
         return T::zero();
     }
     real_decay_ratio(kappa * tau) * tau
-}
-
-/// Smoothly evaluates the displaced-Black call (`E[(S - K)_+]`) or put (`E[(K - S)_+]`)
-/// for `dS = sigma * (1 + alpha * (S - S0)) dW` with total normal std `sig_tot` across all `alpha in R`.
-pub(super) fn displaced_black_option<T: Real>(
-    s0: T,
-    strike: T,
-    sig_tot: T,
-    alpha: T,
-    is_call: bool,
-) -> T {
-    let diff = s0 - strike;
-    if sig_tot.val() <= 1e-15 {
-        return if is_call {
-            diff.max_val(T::zero())
-        } else {
-            (-diff).max_val(T::zero())
-        };
-    }
-    let dk = strike - s0;
-    let kf = T::one() + alpha * dk;
-    if kf.val() <= 0.0 {
-        return if is_call {
-            if alpha.val() >= 0.0 {
-                diff.max_val(T::zero())
-            } else {
-                T::zero()
-            }
-        } else if alpha.val() >= 0.0 {
-            T::zero()
-        } else {
-            (-diff).max_val(T::zero())
-        };
-    }
-
-    let ell = dk * real_log1p_over_x(alpha * dk);
-    let d_mid = -ell / sig_tot;
-    let a_sig = alpha * sig_tot;
-    let d_plus = d_mid + a_sig * 0.5;
-    let d_minus = d_mid - a_sig * 0.5;
-
-    let ratio_term = if a_sig.val().abs() <= 0.05 {
-        const GL8_S: [f64; 8] = [
-            -0.480_144_928_248_768_1,
-            -0.398_333_238_706_813_4,
-            -0.262_766_204_958_164_5,
-            -0.091_717_321_247_825,
-            0.091_717_321_247_825,
-            0.262_766_204_958_164_5,
-            0.398_333_238_706_813_4,
-            0.480_144_928_248_768_1,
-        ];
-        const GL8_W: [f64; 8] = [
-            0.050_614_268_145_188_13,
-            0.111_190_517_226_687_23,
-            0.156_853_322_938_943_64,
-            0.181_341_891_689_181,
-            0.181_341_891_689_181,
-            0.156_853_322_938_943_64,
-            0.111_190_517_226_687_23,
-            0.050_614_268_145_188_13,
-        ];
-        let mut integral = T::zero();
-        for (&s_node, &wt) in GL8_S.iter().zip(GL8_W.iter()) {
-            let arg = d_mid + a_sig * s_node;
-            integral += arg.norm_pdf() * wt;
-        }
-        sig_tot * integral
-    } else if d_mid.val() <= 0.0 {
-        (d_plus.norm_cdf() - d_minus.norm_cdf()) / alpha
-    } else {
-        ((-d_minus).norm_cdf() - (-d_plus).norm_cdf()) / alpha
-    };
-
-    if is_call {
-        ratio_term + diff * d_minus.norm_cdf()
-    } else {
-        ratio_term + (-diff) * (-d_minus).norm_cdf()
-    }
 }
 
 /// 7-point probabilists' Gauss-Hermite nodes and weights for standard normal `Z ~ N(0, 1)`.
@@ -225,52 +102,6 @@ pub(super) const GH7_W: [f64; 7] = [
     3.075_712_396_758_589e-2,
     5.482_688_559_722_285e-4,
 ];
-
-/// Wrapper lifting a primal `f64` yield curve into any constant AD scalar `S: Real`.
-pub(super) struct PrimalCurveRef<'a, C: YieldTermStructure<T> + ?Sized, T: Real> {
-    pub(super) curve: &'a C,
-    pub(super) _marker: std::marker::PhantomData<T>,
-}
-
-impl<S: Real, T: Real, C: YieldTermStructure<T> + ?Sized> YieldTermStructure<S>
-    for PrimalCurveRef<'_, C, T>
-{
-    fn reference_date(&self) -> ql_time::Date {
-        self.curve.reference_date()
-    }
-    fn discount_factor(&self, t: f64) -> S {
-        S::from_f64(self.curve.discount_factor(t).val())
-    }
-    fn zero_rate(&self, t: f64) -> S {
-        S::from_f64(self.curve.zero_rate(t).val())
-    }
-    fn instantaneous_forward(&self, t: f64) -> S {
-        S::from_f64(self.curve.instantaneous_forward(t).val())
-    }
-}
-
-/// Curve adapter lifting a `<T: Real>` yield curve into constant `Jet1<T>` discount factors.
-pub(super) struct JetCurve<'a, T: Real, C: YieldTermStructure<T> + ?Sized> {
-    pub(super) inner: &'a C,
-    pub(super) _marker: std::marker::PhantomData<T>,
-}
-
-impl<T: Real, C: YieldTermStructure<T> + ?Sized> YieldTermStructure<Jet1<T>>
-    for JetCurve<'_, T, C>
-{
-    fn reference_date(&self) -> ql_time::Date {
-        self.inner.reference_date()
-    }
-    fn discount_factor(&self, t: f64) -> Jet1<T> {
-        Jet1::constant(self.inner.discount_factor(t))
-    }
-    fn zero_rate(&self, t: f64) -> Jet1<T> {
-        Jet1::constant(self.inner.zero_rate(t))
-    }
-    fn instantaneous_forward(&self, t: f64) -> Jet1<T> {
-        Jet1::constant(self.inner.instantaneous_forward(t))
-    }
-}
 
 #[inline]
 pub(crate) fn checked_df<T: Real, C: YieldTermStructure<T> + ?Sized>(

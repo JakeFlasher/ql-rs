@@ -1725,3 +1725,139 @@ fn test_8_stress_sweep_multiplier_validation_and_deterministic_rayon_errors() {
         );
     }
 }
+
+#[test]
+fn test_9_zero_surviving_ccp_tranche_smooth_debtrank_and_dual_fd_parity() {
+    let smooth_cfg = SystemicClearingConfig {
+        require_smooth_regime: true,
+        ..SystemicClearingConfig::default()
+    };
+
+    for placement in [
+        VmghPlacement::AfterDefaulterIm,
+        VmghPlacement::BeforeMutualization,
+        VmghPlacement::AfterAssessmentCalls,
+    ] {
+        let mut spec = base_eisenberg_noe_spec(
+            vec![10.0, 80.0, 90.0],
+            vec![
+                vec![0.0, 10.0, 0.0],
+                vec![0.0, 0.0, 10.0],
+                vec![0.0, 0.0, 0.0],
+            ],
+            vec![40.0, 20.0, 20.0],
+        );
+        // Bank 0 defaults; residual CCP loss = 35 - 10 - 5 - 5 = 15 > 0 reaches
+        // zero-sized surviving default_fund, vmgh, and assessment tranches.
+        spec.ccp_waterfall = Some(CcpWaterfallSpec {
+            member_default_loss: vec![35.0, 0.0, 0.0],
+            initial_margin: vec![10.0, 0.0, 0.0],
+            default_fund: vec![5.0, 0.0, 0.0],
+            vmgh_eligible_gains: vec![0.0, 10.0, 15.0],
+            vmgh_haircut_cap: 0.0,
+            skin_in_the_game: 5.0,
+            assessment_caps: vec![0.0, 0.0, 0.0],
+            vmgh_placement: placement,
+        });
+
+        // 1. Differential DebtRank (forces require_smooth_regime = true) must succeed.
+        let dr = try_compute_differential_debtrank(
+            &spec,
+            ClearingEquilibriumBranch::Greatest,
+            &smooth_cfg,
+        )
+        .expect("differential debtrank must succeed with zero surviving CCP tranches");
+        assert!(!dr.equilibrium.at_degenerate_regime_boundary);
+        let ccp0 = dr.equilibrium.ccp_outcome.as_ref().unwrap();
+        assert!((ccp0.uncovered_ccp_loss - 15.0).abs() < 1e-12);
+        assert!(ccp0.surviving_df_mutualized.abs() < 1e-12);
+
+        // 2. Dual<1> seeding surviving member 1's zero default_fund must succeed smoothly
+        //    and match one-sided forward FD on [0, +h].
+        let mut spec_d1: SystemicClearingSpec<Dual<1>> = convert_spec(&spec, Dual::from_f64);
+        spec_d1.ccp_waterfall.as_mut().unwrap().default_fund[1] = Dual::variable(0.0, 0);
+        let eq_d1 = try_solve_systemic_clearing_branch(
+            &spec_d1,
+            ClearingEquilibriumBranch::Greatest,
+            &smooth_cfg,
+        )
+        .expect("Dual<1> with active zero surviving default_fund must succeed");
+        let ccp_d1 = eq_d1.ccp_outcome.as_ref().unwrap();
+        assert!((ccp_d1.surviving_df_mutualized.d[0] - 1.0).abs() < 1e-12);
+        assert!((ccp_d1.uncovered_ccp_loss.d[0] + 1.0).abs() < 1e-12);
+        assert!((ccp_d1.member_ccp_charges[1].d[0] - 1.0).abs() < 1e-12);
+        assert!((eq_d1.equities[1].d[0] + 1.0).abs() < 1e-12);
+
+        // Forward FD check on df_1 = 0 -> +h and central FD check on sitg, im_0, e_0.
+        let h = 1e-6;
+        let mut spec_df1_p = spec.clone();
+        spec_df1_p.ccp_waterfall.as_mut().unwrap().default_fund[1] = h;
+        let eq_df1_p = try_solve_systemic_clearing_branch(
+            &spec_df1_p,
+            ClearingEquilibriumBranch::Greatest,
+            &smooth_cfg,
+        )
+        .unwrap();
+        let fd_loss_df1 = (eq_df1_p.total_systemic_loss - dr.equilibrium.total_systemic_loss) / h;
+        assert!(
+            (eq_d1.total_systemic_loss.d[0] - fd_loss_df1).abs() < 1e-8,
+            "{placement:?}: Dual d(loss)/d(df_1)={} vs FD={fd_loss_df1}",
+            eq_d1.total_systemic_loss.d[0]
+        );
+        let dr_d_df1 = dr.d_systemic_loss_d_df.as_ref().unwrap()[1];
+        assert!(
+            (dr_d_df1 - fd_loss_df1).abs() < 1e-8,
+            "{placement:?}: DebtRank d(loss)/d(df_1)={dr_d_df1} vs FD={fd_loss_df1}"
+        );
+
+        let mut spec_sitg_p = spec.clone();
+        let mut spec_sitg_m = spec.clone();
+        spec_sitg_p.ccp_waterfall.as_mut().unwrap().skin_in_the_game += h;
+        spec_sitg_m.ccp_waterfall.as_mut().unwrap().skin_in_the_game -= h;
+        let fd_sitg = (try_solve_systemic_clearing_branch(
+            &spec_sitg_p,
+            ClearingEquilibriumBranch::Greatest,
+            &smooth_cfg,
+        )
+        .unwrap()
+        .total_systemic_loss
+            - try_solve_systemic_clearing_branch(
+                &spec_sitg_m,
+                ClearingEquilibriumBranch::Greatest,
+                &smooth_cfg,
+            )
+            .unwrap()
+            .total_systemic_loss)
+            / (2.0 * h);
+        let dr_d_sitg = dr.d_systemic_loss_d_sitg.unwrap();
+        assert!(
+            (dr_d_sitg - fd_sitg).abs() < 1e-8,
+            "{placement:?}: DebtRank d(loss)/d(sitg)={dr_d_sitg} vs FD={fd_sitg}"
+        );
+
+        let mut spec_e0_p = spec.clone();
+        let mut spec_e0_m = spec.clone();
+        spec_e0_p.liquid_buffers[0] += h;
+        spec_e0_m.liquid_buffers[0] -= h;
+        let fd_e0 = (try_solve_systemic_clearing_branch(
+            &spec_e0_p,
+            ClearingEquilibriumBranch::Greatest,
+            &smooth_cfg,
+        )
+        .unwrap()
+        .total_systemic_loss
+            - try_solve_systemic_clearing_branch(
+                &spec_e0_m,
+                ClearingEquilibriumBranch::Greatest,
+                &smooth_cfg,
+            )
+            .unwrap()
+            .total_systemic_loss)
+            / (2.0 * h);
+        assert!(
+            (dr.d_systemic_loss_d_buffer[0] - fd_e0).abs() < 1e-8,
+            "{placement:?}: DebtRank d(loss)/d(e_0)={} vs FD={fd_e0}",
+            dr.d_systemic_loss_d_buffer[0]
+        );
+    }
+}

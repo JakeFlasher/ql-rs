@@ -11,16 +11,13 @@
 //! across `f64`, `Dual`, `Dual2`, `TapeVar`, and 8-lane `TapeVar8`.
 
 use super::allocator::{MlqmcLevelEvaluator, adaptive_mlqmc};
-use super::bridge::{
-    HierarchicalSobolStream, HierarchicalSobolTree, derive_mlqmc_scramble_seed,
-    shared_sobol_directions,
-};
+use super::bridge::{SobolLevelParams, SobolTreeCache, for_each_replicate_tree};
+use super::gbm_local_vol::bridge_survival_1d;
 use super::{
     MlqmcConfig, MlqmcError, MlqmcFixedAllocation, MlqmcReport, MlqmcScalar, RealScalar,
     any_active_lane_le,
 };
 use ql_ad::{Real, TapeScope};
-use std::sync::Arc;
 
 /// Center and half-width of the $C^2$ quintic QE blending interval $\psi \in [1.2, 1.8]$.
 const QE_PSI_MID: f64 = 1.5;
@@ -515,22 +512,7 @@ fn eval_heston_single_path<S: MlqmcScalar>(
                 log_s += carry_step + step.excess_log_return - iv_perp.mul_f64(0.5)
                     + iv_perp.max_val(S::zero()).sqrt() * z_p;
                 v = step.next_v;
-                let d_prev = if is_down {
-                    prev_log_s - log_b
-                } else {
-                    log_b - prev_log_s
-                };
-                let d_next = if is_down {
-                    log_s - log_b
-                } else {
-                    log_b - log_s
-                };
-                let alive =
-                    d_prev.select_ge_zero(d_next.select_ge_zero(S::one(), S::zero()), S::zero());
-                let dp = d_prev.max_val(S::zero());
-                let dn = d_next.max_val(S::zero());
-                let expo = -(dp * dn).mul_f64(2.0) / iv_total;
-                survival *= alive * (-expo.exp_m1());
+                survival *= bridge_survival_1d(prev_log_s, log_s, log_b, iv_total, is_down);
             }
             Ok(h.df * survival * (log_s.exp() - *strike).max_val(S::zero()))
         }
@@ -763,9 +745,7 @@ struct HestonMlqmcEvaluator {
     heston: PreparedHeston<RealScalar<f64>>,
     payoff: HestonMlqmcPayoff<RealScalar<f64>>,
     factors: usize,
-    cfg: MlqmcConfig,
-    directions: Vec<Option<Arc<Vec<[u32; 32]>>>>,
-    trees: Vec<Vec<Option<HierarchicalSobolTree>>>,
+    tree_cache: SobolTreeCache,
 }
 
 impl HestonMlqmcEvaluator {
@@ -797,63 +777,13 @@ impl HestonMlqmcEvaluator {
         } else {
             2
         };
+        let tree_cache = SobolTreeCache::new(heston.base_steps, factors, cfg);
         Ok(Self {
             heston,
             payoff: payoff_s,
             factors,
-            cfg: cfg.clone(),
-            directions: Vec::new(),
-            trees: Vec::new(),
+            tree_cache,
         })
-    }
-
-    fn ensure_tree(
-        &mut self,
-        level: usize,
-        replicate: usize,
-        scramble_seed: u32,
-    ) -> Result<&mut HierarchicalSobolTree, MlqmcError> {
-        let dim = MlqmcConfig::check_dimension(self.factors, self.heston.base_steps, level)?;
-        if self.directions.len() <= level {
-            self.directions.resize_with(level + 1, || None);
-            self.trees.resize_with(level + 1, Vec::new);
-        }
-        let dirs = if let Some(existing) = &self.directions[level] {
-            Some(Arc::clone(existing))
-        } else {
-            let built = shared_sobol_directions(
-                dim,
-                self.cfg.sobol_family,
-                self.cfg.direction_seed,
-                self.cfg.scramble_mode,
-            )?;
-            if let Some(arc) = &built {
-                self.directions[level] = Some(Arc::clone(arc));
-            }
-            built
-        };
-        if self.trees[level].len() <= replicate {
-            self.trees[level].resize_with(replicate + 1, || None);
-        }
-        if self.trees[level][replicate].is_none() {
-            let stream = HierarchicalSobolStream::from_shared_directions(
-                dim,
-                dirs,
-                self.cfg.sobol_family,
-                self.cfg.direction_seed,
-                scramble_seed,
-                self.cfg.scramble_mode,
-            )?;
-            let tree = HierarchicalSobolTree::from_stream(
-                self.heston.base_steps,
-                level,
-                self.factors,
-                1.0,
-                stream,
-            )?;
-            self.trees[level][replicate] = Some(tree);
-        }
-        Ok(self.trees[level][replicate].as_mut().unwrap())
     }
 }
 
@@ -871,8 +801,9 @@ impl MlqmcLevelEvaluator for HestonMlqmcEvaluator {
             level,
             self.heston.antithetic_fine_pair,
         );
-        let _ = self.ensure_tree(level, replicate, scramble_seed)?;
-        let tree = self.trees[level][replicate].as_mut().unwrap();
+        let tree = self
+            .tree_cache
+            .get_or_build(level, replicate, scramble_seed)?;
         let mut sum = 0.0;
         for i in 0..count {
             let inc = tree.sample_increments_at(start_ordinal + i)?;
@@ -941,33 +872,11 @@ pub fn try_price_heston_mlqmc_real<T: Real>(
         };
 
         let mut total = RealScalar(T::zero());
+        let level_params = SobolLevelParams::from_alloc(heston.base_steps, factors, alloc);
         for (level, &m_l) in alloc.log2_points_per_level.iter().enumerate() {
-            let dim = MlqmcConfig::check_dimension(factors, heston.base_steps, level)?;
-            let dirs = shared_sobol_directions(
-                dim,
-                alloc.sobol_family,
-                alloc.direction_seed,
-                alloc.scramble_mode,
-            )?;
             let n_points = 1_u32 << m_l;
             let mut level_sum = RealScalar(T::zero());
-            for r in 0..alloc.replicates {
-                let scramble_seed = derive_mlqmc_scramble_seed(alloc.seed, level, r);
-                let stream = HierarchicalSobolStream::from_shared_directions(
-                    dim,
-                    dirs.clone(),
-                    alloc.sobol_family,
-                    alloc.direction_seed,
-                    scramble_seed,
-                    alloc.scramble_mode,
-                )?;
-                let mut tree = HierarchicalSobolTree::from_stream(
-                    heston.base_steps,
-                    level,
-                    factors,
-                    1.0,
-                    stream,
-                )?;
+            for_each_replicate_tree(level, level_params, |tree| {
                 let mut rep_sum = RealScalar(T::zero());
                 for ordinal in 0..n_points {
                     let inc = tree.sample_increments_at(ordinal)?;
@@ -988,7 +897,8 @@ pub fn try_price_heston_mlqmc_real<T: Real>(
                     rep_sum += y;
                 }
                 level_sum += rep_sum.div_f64(n_points as f64);
-            }
+                Ok(())
+            })?;
             total += level_sum.div_f64(alloc.replicates as f64);
         }
 

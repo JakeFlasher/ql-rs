@@ -2420,4 +2420,134 @@ fn cos_phasor_heston_adjoint_and_bergomi_strip_hoisting_ad_parity() {
         }
     }
     drop(guard.stop());
+
+    // Invalid strikes (<= 0 or NaN), invalid forwards (<= 0 or NaN), and NaN params must
+    // preserve NaN instead of being masked into the 1e-8 volatility floor.
+    let p_valid = Bergomi2FParams {
+        xi0: 0.04,
+        omega: 0.45,
+        theta: 0.5,
+        k1: 1.0,
+        k2: 2.5,
+        rho12: 0.25,
+        rho_s1: -0.55,
+        rho_s2: -0.30,
+    };
+    for bad_strike in [0.0_f64, -10.0, f64::NAN] {
+        assert!(
+            bergomi_2f_implied_vol_bg(&p_valid, 100.0, bad_strike, 1.0).is_nan(),
+            "expected NaN for bad strike {bad_strike}"
+        );
+    }
+    let mixed_strip =
+        bergomi_2f_implied_vol_strip_bg(&p_valid, 100.0, &[0.0, -5.0, f64::NAN, 95.0, 105.0], 1.0);
+    assert!(mixed_strip[0].is_nan());
+    assert!(mixed_strip[1].is_nan());
+    assert!(mixed_strip[2].is_nan());
+    assert!(mixed_strip[3].is_finite() && mixed_strip[3] > 0.05);
+    assert!(mixed_strip[4].is_finite() && mixed_strip[4] > 0.05);
+
+    for bad_fwd in [0.0_f64, -100.0, f64::NAN] {
+        assert!(bergomi_2f_implied_vol_bg(&p_valid, bad_fwd, 100.0, 1.0).is_nan());
+        let strip_bad_fwd = bergomi_2f_implied_vol_strip_bg(&p_valid, bad_fwd, &[95.0, 105.0], 1.0);
+        assert!(strip_bad_fwd.iter().all(|v| v.is_nan()));
+    }
+
+    let p_nan_d = Bergomi2FParams {
+        xi0: Dual::<2>::variable(f64::NAN, 0),
+        omega: Dual::variable(0.45, 1),
+        theta: Dual::from_value(0.5),
+        k1: Dual::from_value(1.0),
+        k2: Dual::from_value(2.5),
+        rho12: Dual::from_value(0.25),
+        rho_s1: Dual::from_value(-0.55),
+        rho_s2: Dual::from_value(-0.30),
+    };
+    let iv_nan_d = bergomi_2f_implied_vol_bg(
+        &p_nan_d,
+        Dual::from_value(100.0),
+        Dual::from_value(100.0),
+        Dual::from_value(1.0),
+    );
+    assert!(iv_nan_d.val.is_nan());
+    let strip_nan_d = bergomi_2f_implied_vol_strip_bg(
+        &p_nan_d,
+        Dual::from_value(100.0),
+        &[Dual::from_value(95.0), Dual::from_value(105.0)],
+        Dual::from_value(1.0),
+    );
+    assert!(strip_nan_d.iter().all(|v| v.val.is_nan()));
+
+    // Active invalid strike (<= 0 or NaN) must propagate NaN to active lanes without poisoning
+    // sibling valid strikes in a strip.
+    let p_d1 = Bergomi2FParams {
+        xi0: Dual::<1>::from_value(0.04),
+        omega: Dual::from_value(0.45),
+        theta: Dual::from_value(0.5),
+        k1: Dual::from_value(1.0),
+        k2: Dual::from_value(2.5),
+        rho12: Dual::from_value(0.25),
+        rho_s1: Dual::from_value(-0.55),
+        rho_s2: Dual::from_value(-0.30),
+    };
+    for bad_k in [-10.0_f64, f64::NAN] {
+        let iv_bad = bergomi_2f_implied_vol_bg(
+            &p_d1,
+            Dual::from_value(100.0),
+            Dual::variable(bad_k, 0),
+            Dual::from_value(1.0),
+        );
+        assert!(iv_bad.val.is_nan() && iv_bad.d[0].is_nan());
+    }
+    let guard_nan = TapeScope::guard();
+    let (k_bad_tv, k_ok_tv) = TapeScope::with_active(|t| (t.input(-10.0), t.input(105.0)));
+    let p_tv_ok = Bergomi2FParams {
+        xi0: ql_ad::TapeVar::from_f64(0.04),
+        omega: ql_ad::TapeVar::from_f64(0.45),
+        theta: ql_ad::TapeVar::from_f64(0.5),
+        k1: ql_ad::TapeVar::from_f64(1.0),
+        k2: ql_ad::TapeVar::from_f64(2.5),
+        rho12: ql_ad::TapeVar::from_f64(0.25),
+        rho_s1: ql_ad::TapeVar::from_f64(-0.55),
+        rho_s2: ql_ad::TapeVar::from_f64(-0.30),
+    };
+    let strip_tv_mixed = bergomi_2f_implied_vol_strip_bg(
+        &p_tv_ok,
+        ql_ad::TapeVar::from_f64(100.0),
+        &[k_bad_tv, k_ok_tv],
+        ql_ad::TapeVar::from_f64(1.0),
+    );
+    assert!(strip_tv_mixed[0].val().is_nan());
+    assert!(
+        TapeScope::gradient_from(strip_tv_mixed[0])
+            .gradient(k_bad_tv)
+            .is_nan()
+    );
+    let g_ok = TapeScope::gradient_from(strip_tv_mixed[1]).gradient(k_ok_tv);
+    assert!(g_ok.is_finite() && g_ok != 0.0);
+    drop(guard_nan.stop());
+
+    // Floored negative quadratic wing with an overflowing sibling lane must still clamp to 1e-8
+    // and preserve zero derivative on clean lanes (matching f64 and TapeVar).
+    let p_wing_d2 = Bergomi2FParams {
+        xi0: Dual::<2>::variable(0.04, 0),
+        omega: Dual {
+            val: 2.5,
+            d: [0.0, f64::NAN],
+        },
+        theta: Dual::from_value(0.5),
+        k1: Dual::from_value(1.0),
+        k2: Dual::from_value(2.5),
+        rho12: Dual::from_value(0.25),
+        rho_s1: Dual::from_value(-0.95),
+        rho_s2: Dual::from_value(-0.95),
+    };
+    let iv_wing = bergomi_2f_implied_vol_bg(
+        &p_wing_d2,
+        Dual::from_value(100.0),
+        Dual::from_value(300.0),
+        Dual::from_value(1.0),
+    );
+    assert_eq!(iv_wing.val, 1e-8);
+    assert_eq!(iv_wing.d[0], 0.0);
 }

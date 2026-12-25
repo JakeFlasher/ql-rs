@@ -139,6 +139,7 @@ pub mod frtb_drc_quote;
 pub use frtb_drc_quote::*;
 pub mod cross_asset_xva_quote;
 pub use cross_asset_xva_quote::*;
+pub(crate) mod desk_frame;
 pub mod institutional_orea_desk;
 pub use institutional_orea_desk::*;
 pub mod cross_asset_dim_tarf_desk;

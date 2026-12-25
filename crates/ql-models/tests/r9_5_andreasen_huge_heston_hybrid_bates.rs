@@ -673,7 +673,7 @@ fn dated_analytic_heston_hull_white_and_bates_extensions_match_cpp_quantlib_156c
     assert!(grad_k[0] > 0.4 && grad_k[1] > 0.0);
     tape.clear();
 
-    // Red-team regressions (R9-B):
+    // Edge-case regressions:
     // 1) theta == 0.0 with rho_xr != 0.0 is finite (no 0/0 in noncentral chi-square series)
     let hp_theta0 = HestonParams {
         v0: 0.05,

@@ -3221,3 +3221,146 @@ fn active_ad_time_derivative_lanes_at_zero_and_calibration_guards() {
         ql_levy::price_ctmc_proj_sv_arithmetic_asian(&small_v0_sv, &asian_spec).unwrap();
     assert!(asian_rep.price.is_finite() && asian_rep.price > 0.5 && asian_rep.price < 35.0);
 }
+
+#[test]
+fn calibration_honors_caller_grad_tol_verbatim_and_certifies_spd_hessian() {
+    let (spot, r, q) = (100.0, 0.03, 0.01);
+    let expiries = [0.5, 1.0];
+    let strikes_per_slice = vec![
+        vec![85.0, 95.0, 100.0, 105.0, 115.0],
+        vec![85.0, 95.0, 100.0, 105.0, 115.0],
+    ];
+    let true_sato = SatoProcess::new(NormalInverseGaussian::pure_jump(15.0, -3.5, 0.45), 0.65);
+    let cos_cfg = MomentCertifiedCosConfig {
+        fixed_terms: Some(256),
+        ..MomentCertifiedCosConfig::default()
+    };
+    let noisy_offsets = [
+        vec![0.002, -0.0015, 0.001, -0.002, 0.0015],
+        vec![-0.001, 0.002, -0.001, 0.0015, -0.002],
+    ];
+    let slices = build_synthetic_surface_from_prices(
+        spot,
+        &expiries,
+        &strikes_per_slice,
+        r,
+        q,
+        |t, ks, ots| {
+            try_cos_sato_price_strip_simd(&true_sato, spot, ks, ots, r, q, t, &cos_cfg)
+                .unwrap()
+                .0
+        },
+        Some(&noisy_offsets),
+    );
+    let init_family = SatoCalibrationFamily::NigSato(SatoProcess::new(
+        NormalInverseGaussian::pure_jump(13.0, -2.8, 0.38),
+        0.55,
+    ));
+
+    // 1. Default config (grad_tol: 1e-8) polishes to <= 1e-11 and certifies SPD Hessian.
+    let default_cfg = SurfaceCalibrationConfig::default();
+    assert!((default_cfg.grad_tol - 1.0e-8).abs() < 1e-20);
+    let rep_default =
+        calibrate_sato_surface_ift(spot, &slices, &init_family, &default_cfg).unwrap();
+    assert!(
+        rep_default.converged && rep_default.grad_norm_inf <= 1.0e-10,
+        "default calibration should converge tightly: converged={}, grad={:.3e}",
+        rep_default.converged,
+        rep_default.grad_norm_inf
+    );
+
+    // Independently verify Hessian is strictly SPD with well-conditioned diagonal-scaled Cholesky
+    // and that dtheta_dsigma satisfies G_theta * dtheta_dsigma = -jac_f_sigma to machine precision.
+    let p = rep_default.ift.params.len();
+    let m = rep_default.ift.jac_f_sigma.len() / p;
+    let h = &rep_default.ift.hessian_g_theta;
+    let diag_s: Vec<f64> = (0..p).map(|i| h[i * p + i].sqrt()).collect();
+    let mut l_scaled = vec![0.0_f64; p * p];
+    let (mut min_l, mut max_l) = (f64::INFINITY, 0.0_f64);
+    for i in 0..p {
+        for j in 0..=i {
+            let mut sum = 0.5 * (h[i * p + j] + h[j * p + i]) / (diag_s[i] * diag_s[j]);
+            for k in 0..j {
+                sum -= l_scaled[i * p + k] * l_scaled[j * p + k];
+            }
+            if i == j {
+                assert!(sum > 0.0, "Hessian not SPD at pivot {i}: sum={sum}");
+                let lii = sum.sqrt();
+                min_l = min_l.min(lii);
+                max_l = max_l.max(lii);
+                l_scaled[i * p + j] = lii;
+            } else {
+                l_scaled[i * p + j] = sum / l_scaled[j * p + j];
+            }
+        }
+    }
+    assert!(
+        min_l / max_l >= 1e-8,
+        "expected well-conditioned SPD Hessian: ratio={:.3e}",
+        min_l / max_l
+    );
+    for col in 0..m {
+        for i in 0..p {
+            let lhs: f64 = (0..p)
+                .map(|j| h[i * p + j] * rep_default.ift.dtheta_dsigma[j * m + col])
+                .sum();
+            let rhs = -rep_default.ift.jac_f_sigma[i * m + col];
+            assert!(
+                (lhs - rhs).abs() < 1e-9 * (1.0 + rhs.abs()),
+                "IFT Cholesky residual mismatch at ({i},{col}): lhs={lhs}, rhs={rhs}"
+            );
+        }
+    }
+
+    // 2. Caller grad_tol < 1e-7 is honored verbatim (not overridden by .max(1e-7)):
+    //    (a) Achievable tight caller tolerance (1e-10) polishes and converges cleanly.
+    let tight_ok_cfg = SurfaceCalibrationConfig {
+        grad_tol: 1.0e-10,
+        ..default_cfg
+    };
+    let rep_tight_ok =
+        calibrate_sato_surface_ift(spot, &slices, &init_family, &tight_ok_cfg).unwrap();
+    assert!(
+        rep_tight_ok.converged && rep_tight_ok.grad_norm_inf <= 1.0e-10,
+        "achievable tight grad_tol=1e-10 should converge: converged={}, grad={:.3e}",
+        rep_tight_ok.converged,
+        rep_tight_ok.grad_norm_inf
+    );
+
+    //    (b) Sub-machine-noise caller tolerance (1e-20) must NOT report converged when
+    //        grad_tol < grad_norm_inf < 1e-7 (previously masked by .max(1e-7)).
+    let strict_cfg = SurfaceCalibrationConfig {
+        grad_tol: 1.0e-20,
+        max_newton_polish_iters: 1,
+        ..default_cfg
+    };
+    let rep_strict = calibrate_sato_surface_ift(spot, &slices, &init_family, &strict_cfg).unwrap();
+    assert!(
+        rep_strict.grad_norm_inf > strict_cfg.grad_tol && rep_strict.grad_norm_inf < 1.0e-7,
+        "expected intermediate gradient norm in ({:.3e}, 1e-7), got {:.3e}",
+        strict_cfg.grad_tol,
+        rep_strict.grad_norm_inf
+    );
+    assert!(
+        !rep_strict.converged,
+        "caller grad_tol={:.3e} must be honored verbatim without .max(1e-7) override (grad={:.3e})",
+        strict_cfg.grad_tol, rep_strict.grad_norm_inf
+    );
+
+    //    (c) Unpolished LM-only run with tight grad_tol=1e-12 matches exact threshold comparison.
+    let unpolished_cfg = SurfaceCalibrationConfig {
+        max_lm_iters: 100,
+        max_newton_polish_iters: 0,
+        grad_tol: 1.0e-12,
+        ..default_cfg
+    };
+    let rep_unpolished =
+        calibrate_sato_surface_ift(spot, &slices, &init_family, &unpolished_cfg).unwrap();
+    if rep_unpolished.grad_norm_inf > 1.0e-12 {
+        assert!(
+            !rep_unpolished.converged,
+            "grad_tol=1e-12 must not report converged when grad_norm_inf={:.3e}",
+            rep_unpolished.grad_norm_inf
+        );
+    }
+}

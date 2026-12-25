@@ -375,12 +375,16 @@ fn constituent_quantile_spot_and_derivs<T: Real>(
     z: T,
     tol: f64,
     max_iter: usize,
+    need_derivs: bool,
 ) -> Result<(T, T, f64), LscExoticError> {
     match surf {
         LscSmileSurface::Flat(v) => {
             let st = *v * t.sqrt();
             let y = st * z - (*v * *v) * (0.5 * t);
             let s = fwd * y.exp();
+            if !need_derivs {
+                return Ok((s, T::zero(), 0.0));
+            }
             let ds_dz = s * st;
             let d2s_dz2 = (ds_dz * st).val();
             Ok((s, ds_dz, d2s_dz2))
@@ -467,6 +471,8 @@ fn constituent_quantile_spot_and_derivs<T: Real>(
             }
 
             // Lift y_star into <T: Real> using try_ift_lift_1d (propagates BOTH surface quotes AND z).
+            // Keep fy_t / d_probit_dy at detached primal y_star for the inner IFT lift, then
+            // re-evaluate at y_t when forming dy_dz so d/dq(ds/dz) includes f_YY(y*) * dy*/dq.
             let (y_lifted, dy_dz, d2y_dz2) = if use_exact_cdf {
                 let (_, fy_t) = surf.marginal_cdf_and_density_y(t, T::from_f64(y_star))?;
                 let h = 1e-5;
@@ -487,17 +493,23 @@ fn constituent_quantile_spot_and_derivs<T: Real>(
                 .map_err(|e| {
                     LscExoticError::CalibrationFailed(format!("constituent quantile IFT lift: {e}"))
                 })?;
-                let phi_z = z.norm_pdf();
-                let dy_dz = phi_z / fy_t;
-                // d^2 y / dz^2 = (d/dz)(phi(z)/f_Y(y)) = (-z*phi(z) - f_YY*(dy/dz)^2)/f_Y
-                let dy0 = dy_dz.val();
-                let d2y = (-zv * phi_z.val() - fyy * dy0 * dy0) / fy_t.val();
-                (y_t, dy_dz, d2y)
+                if !need_derivs {
+                    (y_t, T::zero(), 0.0)
+                } else {
+                    let (_, fy_lifted) = surf.marginal_cdf_and_density_y(t, y_t)?;
+                    let phi_z = z.norm_pdf();
+                    let dy_dz = phi_z / fy_lifted;
+                    // d^2 y / dz^2 = (d/dz)(phi(z)/f_Y(y)) = (-z*phi(z) - f_YY*(dy/dz)^2)/f_Y
+                    let dy0 = dy_dz.val();
+                    let d2y = (-zv * phi_z.val() - fyy * dy0 * dy0) / fy_lifted.val();
+                    (y_t, dy_dz, d2y)
+                }
             } else {
                 let (w_t, _, wy_t, _) = surf.total_variance_jet(t, T::from_f64(y_star))?;
-                let sw = w_t.max_val(T::from_f64(1e-12)).sqrt();
+                let w_safe = w_t.max_val(T::from_f64(1e-12));
+                let sw = w_safe.sqrt();
                 let d_probit_dy =
-                    (T::one() - (T::from_f64(y_star) * wy_t) / (w_t * 2.0) + wy_t * 0.25) / sw;
+                    (T::one() - (T::from_f64(y_star) * wy_t) / (w_safe * 2.0) + wy_t * 0.25) / sw;
                 let h = 1e-5;
                 let dp = (primal_res(y_star + h) - 2.0 * primal_res(y_star)
                     + primal_res(y_star - h))
@@ -516,13 +528,26 @@ fn constituent_quantile_spot_and_derivs<T: Real>(
                 .map_err(|e| {
                     LscExoticError::CalibrationFailed(format!("tail quantile IFT lift: {e}"))
                 })?;
-                let dy_dz = T::one() / d_probit_dy;
-                let dy0 = dy_dz.val();
-                let d2y = -dp * dy0 * dy0 * dy0;
-                (y_t, dy_dz, d2y)
+                if !need_derivs {
+                    (y_t, T::zero(), 0.0)
+                } else {
+                    let (w_lifted, _, wy_lifted, _) = surf.total_variance_jet(t, y_t)?;
+                    let w_lifted_safe = w_lifted.max_val(T::from_f64(1e-12));
+                    let sw_lifted = w_lifted_safe.sqrt();
+                    let d_probit_dy_lifted = (T::one() - (y_t * wy_lifted) / (w_lifted_safe * 2.0)
+                        + wy_lifted * 0.25)
+                        / sw_lifted;
+                    let dy_dz = T::one() / d_probit_dy_lifted;
+                    let dy0 = dy_dz.val();
+                    let d2y = -dp * dy0 * dy0 * dy0;
+                    (y_t, dy_dz, d2y)
+                }
             };
 
             let s = fwd * y_lifted.exp();
+            if !need_derivs {
+                return Ok((s, T::zero(), 0.0));
+            }
             let ds_dz = s * dy_dz;
             let d2s_dz2 = s.val() * (d2y_dz2 + dy_dz.val() * dy_dz.val());
             Ok((s, ds_dz, d2s_dz2))
@@ -554,6 +579,7 @@ fn solve_comonotonic_quantile<T: Real>(
                 z,
                 tol,
                 max_iter,
+                true,
             )?;
             let w = market_f64.index_weights[i];
             sum += w * s;
@@ -633,6 +659,7 @@ fn solve_comonotonic_quantile<T: Real>(
             T::from_f64(z_star),
             tol,
             max_iter,
+            true,
         )?;
         sum_s += market.index_weights[i] * s;
         g_z += market.index_weights[i] * ds;
@@ -652,6 +679,7 @@ fn solve_comonotonic_quantile<T: Real>(
             z_lifted,
             tol,
             max_iter,
+            false,
         )?;
         s_star.push(s);
     }

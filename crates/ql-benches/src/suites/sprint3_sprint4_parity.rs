@@ -106,6 +106,7 @@ pub(super) fn bench_parity_pair(
     let (Some(b), Some(s)) = (lb, ls) else {
         return zero_sample_row(id, desc, tol);
     };
+    assert_eq!(b.len(), weights.len(), "{tag} weights length mismatch");
     let md = max_rel_diff(&s, &b, tol, tag);
     patch_row_parity(&mut row, md);
     row

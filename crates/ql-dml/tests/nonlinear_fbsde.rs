@@ -1925,7 +1925,7 @@ fn test_error_contracts_and_zero_tape_leaks() {
 }
 
 // ===========================================================================
-// 5. Targeted Audit Regression Tests (P1/P2 Fixes & Coverage Extensions)
+// 5. Unsmoothed Norm Hessians, Obstacle Blending & Solver Edge-Case Tests
 // ===========================================================================
 
 #[test]
@@ -3086,7 +3086,7 @@ fn test_simd8_xva_funding_cole_hopf_gamma_and_mixed_curvature_brackets() {
         );
     }
 
-    // Loop-2 micro-regressions:
+    // Overflow and negative-upper-obstacle edge cases:
     // (a) Huge-scale payoff overflowing obj to +inf must return NonFinite rather than fake convergence.
     let huge_prob = NonlinearFbsdeProblem {
         forward_sde: ForwardSdeSpec::gbm_equicorrelated(1, 100.0, 0.10, 0.0, 0.2, 0.0),
@@ -3172,4 +3172,324 @@ fn test_simd8_xva_funding_cole_hopf_gamma_and_mixed_curvature_brackets() {
             .0
             .is_nan()
     );
+}
+
+#[test]
+fn test_correlation_unit_diagonal_symmetry_validation_and_tape_rollback() {
+    let invalid_corrs = [
+        // Non-unit diagonal SPD covariance matrix (would silently diverge vs SIMD8 unit diagonal):
+        vec![vec![4.0, 0.0], vec![0.0, 4.0]],
+        vec![vec![4.0, 1.5], vec![1.5, 4.0]],
+        // Slightly off-unit diagonal beyond 1e-12:
+        vec![vec![1.0 + 1e-9, 0.2], vec![0.2, 1.0]],
+        // Asymmetric beyond 1e-10:
+        vec![vec![1.0, 0.3], vec![0.3 + 1e-8, 1.0]],
+        // Non-square row:
+        vec![vec![1.0, 0.2], vec![0.2]],
+        // Non-finite entry:
+        vec![vec![1.0, f64::NAN], vec![f64::NAN, 1.0]],
+    ];
+
+    let valid_prob = NonlinearFbsdeProblem {
+        forward_sde: ForwardSdeSpec::gbm_equicorrelated(2, 100.0, 0.03, 0.01, 0.2, 0.3),
+        driver: FbsdeDriverSpec::ColeHopfQuadratic {
+            rate: 0.03,
+            gamma: 0.1,
+        },
+        terminal_payoff: FbsdePayoffKind::AffineLogSpot {
+            constant: 0.0,
+            weights: vec![0.5, 0.5],
+            anchor_spots: vec![100.0, 100.0],
+        },
+        obstacle: FbsdeObstacleSpec::Unreflected,
+        maturity: 0.5,
+        n_steps: 3,
+    };
+    let valid_pol = try_solve_dbdp(
+        &valid_prob,
+        &DbdpConfig {
+            n_paths: 64,
+            seed: 77,
+            ..DbdpConfig::default()
+        },
+    )
+    .expect("valid reference DBDP solve");
+
+    for bad_corr in &invalid_corrs {
+        let bad_sde = ForwardSdeSpec::GbmLogNormal {
+            spots: vec![100.0, 100.0],
+            drifts: vec![0.03, 0.03],
+            dividends: vec![0.01, 0.01],
+            vols: vec![0.2, 0.2],
+            corr: bad_corr.clone(),
+        };
+        assert!(
+            matches!(
+                bad_sde.validate_and_factor(),
+                Err(NonlinearFbsdeError::InvalidInput(_))
+            ),
+            "expected InvalidInput from validate_and_factor for corr={bad_corr:?}"
+        );
+
+        let bad_prob = NonlinearFbsdeProblem {
+            forward_sde: bad_sde,
+            ..valid_prob.clone()
+        };
+        assert!(matches!(
+            try_solve_dbdp(
+                &bad_prob,
+                &DbdpConfig {
+                    n_paths: 64,
+                    ..DbdpConfig::default()
+                }
+            ),
+            Err(NonlinearFbsdeError::InvalidInput(_))
+        ));
+
+        assert!(matches!(
+            try_eval_fbsde_frozen_policy_primal(
+                &bad_prob,
+                &valid_pol,
+                &FbsdeSimd8Config {
+                    n_eval_paths: 16,
+                    ..FbsdeSimd8Config::default()
+                }
+            ),
+            Err(NonlinearFbsdeError::InvalidInput(_))
+        ));
+
+        // Verify SimdTapeScope rollback on invalid correlation in SIMD8 sensitivities.
+        {
+            let _guard = SimdTapeScope::guard();
+            let _sentinel = SimdTapeScope::input_splat(1.0);
+            let before = SimdTapeScope::with_active(|t| t.len());
+            assert!(matches!(
+                try_compute_fbsde_simd8_sensitivities(
+                    &bad_prob,
+                    &valid_pol,
+                    &FbsdeSimd8Config {
+                        n_eval_paths: 16,
+                        ..FbsdeSimd8Config::default()
+                    }
+                ),
+                Err(NonlinearFbsdeError::InvalidInput(_))
+            ));
+            let after = SimdTapeScope::with_active(|t| t.len());
+            assert_eq!(before, after, "SimdTapeScope leaked ops on invalid corr");
+        }
+
+        // Verify all three closed-form benchmarks reject invalid correlations with InvalidInput.
+        assert!(matches!(
+            cole_hopf_affine_closed_form(
+                &[0.03, 0.03],
+                &[0.01, 0.01],
+                &[0.2, 0.2],
+                bad_corr,
+                0.5,
+                0.03,
+                0.1,
+                0.0,
+                &[0.5, 0.5],
+            ),
+            Err(NonlinearFbsdeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cole_hopf_log_sum_exp_closed_form(
+                &[0.03, 0.03],
+                &[0.01, 0.01],
+                &[0.2, 0.2],
+                bad_corr,
+                0.5,
+                0.5,
+                &[0.6, 0.4],
+                &[vec![0.5, 0.2], vec![0.1, 0.4]],
+            ),
+            Err(NonlinearFbsdeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            knightian_geometric_basket_closed_form(
+                &[100.0, 100.0],
+                &[0.03, 0.03],
+                &[0.01, 0.01],
+                &[0.2, 0.2],
+                bad_corr,
+                0.5,
+                0.03,
+                0.15,
+                true,
+                100.0,
+                &[0.5, 0.5],
+                true,
+            ),
+            Err(NonlinearFbsdeError::InvalidInput(_))
+        ));
+    }
+
+    // Verify TapeScope rollback in try_solve_dbdp_ift on non-unit diagonal & asymmetric correlations.
+    {
+        let _guard = TapeScope::guard();
+        let x = TapeScope::with_active(|t| t.input(100.0));
+        let before = TapeScope::with_active(|t| t.len());
+        let mut bad_ift = make_ift_spec_bergman::<TapeVar>(
+            x,
+            TapeVar::from_f64(100.0),
+            TapeVar::from_f64(0.2),
+            TapeVar::from_f64(0.3),
+            TapeVar::from_f64(0.01),
+            TapeVar::from_f64(0.05),
+            false,
+        );
+        bad_ift.corr = vec![
+            vec![TapeVar::from_f64(4.0), TapeVar::from_f64(0.0)],
+            vec![TapeVar::from_f64(0.0), TapeVar::from_f64(4.0)],
+        ];
+        assert!(matches!(
+            try_solve_dbdp_ift(&bad_ift),
+            Err(NonlinearFbsdeError::InvalidInput(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        bad_ift.corr = vec![
+            vec![TapeVar::from_f64(1.0), TapeVar::from_f64(0.2)],
+            vec![TapeVar::from_f64(0.25), TapeVar::from_f64(1.0)],
+        ];
+        assert!(matches!(
+            try_solve_dbdp_ift(&bad_ift),
+            Err(NonlinearFbsdeError::InvalidInput(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+}
+
+#[test]
+fn test_try_solve_dbdp_rejects_unconverged_smooth_c2_driver() {
+    // ColeHopfQuadratic (globally C^infinity) and smoothed Bergman (smoothing_eps > 0) are smooth C^2.
+    let ch_prob = NonlinearFbsdeProblem {
+        forward_sde: ForwardSdeSpec::gbm_equicorrelated(2, 100.0, 0.03, 0.01, 0.25, 0.4),
+        driver: FbsdeDriverSpec::ColeHopfQuadratic {
+            rate: 0.02,
+            gamma: 1.5,
+        },
+        terminal_payoff: FbsdePayoffKind::LogSumExpLogSpot {
+            gamma: 1.5,
+            weights: vec![0.6, 0.4],
+            loadings: vec![vec![0.4, 0.1], vec![0.1, 0.5]],
+            anchor_spots: vec![100.0, 100.0],
+        },
+        obstacle: FbsdeObstacleSpec::Unreflected,
+        maturity: 1.0,
+        n_steps: 4,
+    };
+    assert!(ch_prob.driver.is_smooth_c2());
+
+    // With max_newton_iters: 1, nonlinear quadratic-Z stationarity cannot converge to 1e-13.
+    let starved_cfg = DbdpConfig {
+        basis: FbsdeBasisKind::HermitePolynomial { degree: 2 },
+        n_paths: 256,
+        max_newton_iters: 1,
+        newton_tol: 1e-13,
+        seed: 101,
+        ..DbdpConfig::default()
+    };
+    assert!(matches!(
+        try_solve_dbdp(&ch_prob, &starved_cfg),
+        Err(NonlinearFbsdeError::ConvergenceFailure(_))
+    ));
+
+    // With normal Newton iteration budget, the exact same smooth-C^2 problem converges cleanly.
+    let ok_cfg = DbdpConfig {
+        max_newton_iters: 25,
+        ..starved_cfg
+    };
+    let sol = try_solve_dbdp(&ch_prob, &ok_cfg).expect("smooth C^2 Cole-Hopf should converge");
+    assert!(sol.max_stationarity_residual < 1e-10);
+
+    // Also verify smooth-C^2 classification for smoothed Bergman vs nonsmooth Bergman.
+    let smooth_bergman = FbsdeDriverSpec::Bergman {
+        lending_rate: 0.01,
+        borrowing_rate: 0.08,
+        ref_rate: 0.01,
+        smoothing_eps: 1e-3,
+    };
+    let nonsmooth_bergman = FbsdeDriverSpec::Bergman {
+        lending_rate: 0.01,
+        borrowing_rate: 0.08,
+        ref_rate: 0.01,
+        smoothing_eps: 0.0,
+    };
+    let linear_bergman = FbsdeDriverSpec::Bergman {
+        lending_rate: 0.03,
+        borrowing_rate: 0.03,
+        ref_rate: 0.03,
+        smoothing_eps: 0.0,
+    };
+    assert!(smooth_bergman.is_smooth_c2());
+    assert!(!nonsmooth_bergman.is_smooth_c2());
+    assert!(linear_bergman.is_smooth_c2());
+    // Out-of-domain or non-finite parameters must never panic or report smooth C^2.
+    assert!(
+        !FbsdeDriverSpec::<f64>::Bergman {
+            lending_rate: 0.01,
+            borrowing_rate: 0.05,
+            ref_rate: 0.01,
+            smoothing_eps: f64::INFINITY,
+        }
+        .is_smooth_c2()
+    );
+    assert!(
+        !FbsdeDriverSpec::<f64>::EndogenousImXva {
+            risk_free_rate: 0.02,
+            funding_spread_pos: 0.01,
+            funding_spread_neg: 0.01,
+            counterparty_hazard: 0.02,
+            counterparty_recovery: 0.4,
+            own_hazard: 0.02,
+            own_recovery: 0.4,
+            collateral_ratio: 0.5,
+            collateral_const: 0.0,
+            im_confidence: 1.0,
+            mpor: 0.0,
+            im_funding_spread: 0.0,
+            smoothing_eps: 0.0,
+            convention: FbsdeXvaSignConvention::ValuationAdjustment,
+        }
+        .is_smooth_c2()
+    );
+    assert!(
+        !FbsdeDriverSpec::<f64>::EndogenousImXva {
+            risk_free_rate: 0.02,
+            funding_spread_pos: 0.01,
+            funding_spread_neg: 0.01,
+            counterparty_hazard: 0.02,
+            counterparty_recovery: 0.4,
+            own_hazard: 0.02,
+            own_recovery: 0.4,
+            collateral_ratio: 0.5,
+            collateral_const: 0.0,
+            im_confidence: 0.99,
+            mpor: -0.04,
+            im_funding_spread: 0.01,
+            smoothing_eps: 1e-4,
+            convention: FbsdeXvaSignConvention::ValuationAdjustment,
+        }
+        .is_smooth_c2()
+    );
+
+    let bergman_prob = NonlinearFbsdeProblem {
+        forward_sde: ForwardSdeSpec::gbm_equicorrelated(1, 100.0, 0.02, 0.0, 0.25, 0.0),
+        driver: smooth_bergman,
+        terminal_payoff: FbsdePayoffKind::EuropeanPut {
+            strike: 105.0,
+            asset_index: 0,
+        },
+        obstacle: FbsdeObstacleSpec::Unreflected,
+        maturity: 1.0,
+        n_steps: 4,
+    };
+    assert!(matches!(
+        try_solve_dbdp(&bergman_prob, &starved_cfg),
+        Err(NonlinearFbsdeError::ConvergenceFailure(_))
+    ));
+    let sol_b = try_solve_dbdp(&bergman_prob, &ok_cfg).expect("smoothed Bergman should converge");
+    assert!(sol_b.max_stationarity_residual < 1e-10);
 }

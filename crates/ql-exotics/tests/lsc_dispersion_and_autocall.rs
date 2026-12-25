@@ -1,7 +1,7 @@
-//! Comprehensive integration verification suite for Sprint 5 Pillar 3:
-//! Multi-Asset Local-Stochastic Correlation (`LSC`) Joint Index–Constituent Smile Calibration,
-//! Nonlinear Dispersion / Realized-Correlation Options, and Worst-Of Autocallable / Barrier
-//! 8-Lane `ArenaTape<F64x8>` SIMD-AAD Engine.
+//! Comprehensive integration verification suite for Multi-Asset Local-Stochastic
+//! Correlation (`LSC`) Joint Index–Constituent Smile Calibration, Nonlinear Dispersion /
+//! Realized-Correlation Options, and Worst-Of Autocallable / Barrier 8-Lane
+//! `ArenaTape<F64x8>` SIMD-AAD Engine.
 
 use ql_ad::{Dual, Dual2, Real, SimdTapeScope, TapeScope, TapeVar};
 use ql_exotics::{
@@ -86,7 +86,7 @@ fn realistic_index_smile() -> LscSmileSurface<f64> {
 }
 
 // =============================================================================
-// Mandatory Pillar 1: Flat-Vol Constant-Rho Degeneracy vs Independent Engines
+// Flat-Vol Constant-Rho Degeneracy vs Independent Engines
 // =============================================================================
 
 #[test]
@@ -387,7 +387,7 @@ fn test_degeneracy_basket_matches_choi_basket() {
 }
 
 // =============================================================================
-// Mandatory Pillar 2: Exact Constituent Marginal Invariance & < 15 bps Index Smile
+// Constituent Marginal Invariance & Index Smile Calibration
 // =============================================================================
 
 #[test]
@@ -615,7 +615,7 @@ fn test_langnau_quantile_calibrator_exact_comonotonic_matching_and_skew() {
 }
 
 // =============================================================================
-// Mandatory Pillar 3: Dispersion Put-Call Parity, Static Swap Convergence & Skew Shift
+// Dispersion Put-Call Parity, Static Swap Convergence & Correlation Skew Shift
 // =============================================================================
 
 #[test]
@@ -953,8 +953,8 @@ fn test_negative_correlation_skew_convexity_shift() {
 }
 
 // =============================================================================
-// Mandatory Pillar 4: TapeVar8 == Scalar TapeVar == Dual == Central FD,
-//                     IFT VJP vs Bumped-Quote Recalibration & Zero Tape Leaks
+// AD Parity (TapeVar8, Scalar TapeVar, Dual, Central FD),
+// IFT VJP vs Bumped-Quote Recalibration & Zero Tape Leaks
 // =============================================================================
 
 #[test]
@@ -1884,7 +1884,7 @@ fn test_convex_factor_spd_and_unit_diagonal_exact() {
 }
 
 // =============================================================================
-// Adversarial Audit Regression Tests (Findings #1-#7)
+// Numerical Edge-Case, Monotonicity & Tape-Isolation Regression Tests
 // =============================================================================
 
 #[test]
@@ -2016,7 +2016,7 @@ fn test_iid_philox_std_error_matches_exact_sample_se_and_antithetic_odd_even() {
 
 #[test]
 fn test_c2_pchip_and_ad_pchip_preserve_strict_monotonicity_under_steep_spacing() {
-    // Audit counterexample: strictly increasing with extreme spacing ratio 100:1.
+    // Steep spacing counterexample: strictly increasing with extreme spacing ratio 100:1.
     let x = vec![0.0, 0.01, 1.01, 1.02];
     let y_inc = vec![0.0, 1.0, 2.0, 3.0];
     let slice_inc = C2PchipSlice::try_new(x.clone(), y_inc.clone()).unwrap();
@@ -2695,4 +2695,370 @@ fn test_parametric_smile_interior_extremum_and_lambda_max_mismatch_rejected() {
         try_price_lsc_exotic_generic(&unvalidated_model, &payoff, &mc),
         Err(LscExoticError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn test_langnau_dual2_hessian_vs_central_fd_under_constituent_smile_bumps() {
+    type D2 = Dual2<4>;
+    let base_mkt = realistic_skewed_4asset_market(LscJacobiParams::deterministic());
+    let base_idx = realistic_index_smile();
+
+    let cal_cfg = LangnauCalibrationConfig::from_log_moneyness_grid(
+        &base_mkt,
+        vec![0.5, 1.0],
+        &[-0.18, 0.0, 0.16],
+    )
+    .unwrap();
+    let cfg_no_ift = LangnauCalibrationConfig {
+        compute_ift_sensitivity: false,
+        ..cal_cfg.clone()
+    };
+
+    // Seed Dual2<4> on constituent 0 (atm_vol=lane 0, skew=lane 1, convexity=lane 2)
+    // and constituent 1 (atm_vol=lane 3).
+    let lift_mkt = |m: &LscMarketSpec<f64>| -> LscMarketSpec<D2> {
+        let mut const_surfs = Vec::with_capacity(m.constituent_surfaces.len());
+        for (i, s) in m.constituent_surfaces.iter().enumerate() {
+            let LscSmileSurface::ParametricSmile {
+                atm_vol,
+                skew,
+                convexity,
+                wing_scale,
+            } = *s
+            else {
+                unreachable!();
+            };
+            let surf_d2 = match i {
+                0 => LscSmileSurface::ParametricSmile {
+                    atm_vol: D2::variable(atm_vol, 0),
+                    skew: D2::variable(skew, 1),
+                    convexity: D2::variable(convexity, 2),
+                    wing_scale: D2::from_f64(wing_scale),
+                },
+                1 => LscSmileSurface::ParametricSmile {
+                    atm_vol: D2::variable(atm_vol, 3),
+                    skew: D2::from_f64(skew),
+                    convexity: D2::from_f64(convexity),
+                    wing_scale: D2::from_f64(wing_scale),
+                },
+                _ => LscSmileSurface::ParametricSmile {
+                    atm_vol: D2::from_f64(atm_vol),
+                    skew: D2::from_f64(skew),
+                    convexity: D2::from_f64(convexity),
+                    wing_scale: D2::from_f64(wing_scale),
+                },
+            };
+            const_surfs.push(surf_d2);
+        }
+        LscMarketSpec {
+            spots: m.spots.iter().copied().map(D2::from_f64).collect(),
+            index_weights: m.index_weights.iter().copied().map(D2::from_f64).collect(),
+            rate: LscRateSchedule::Flat(D2::from_f64(0.03)),
+            div_yields: m.div_yields.iter().copied().map(D2::from_f64).collect(),
+            constituent_surfaces: const_surfs,
+            base_correlation: m
+                .base_correlation
+                .iter()
+                .map(|r| r.iter().copied().map(D2::from_f64).collect())
+                .collect(),
+            lambda_max: m.lambda_max,
+            jacobi: LscJacobiParams::deterministic(),
+        }
+    };
+    let LscSmileSurface::ParametricSmile {
+        atm_vol: ia,
+        skew: isk,
+        convexity: icv,
+        wing_scale: iws,
+    } = base_idx
+    else {
+        unreachable!();
+    };
+    let idx_d2 = LscSmileSurface::ParametricSmile {
+        atm_vol: D2::from_f64(ia),
+        skew: D2::from_f64(isk),
+        convexity: D2::from_f64(icv),
+        wing_scale: D2::from_f64(iws),
+    };
+
+    let d2_res =
+        LangnauQuantileLcCalibrator::calibrate(&lift_mkt(&base_mkt), &idx_d2, &cfg_no_ift).unwrap();
+    assert_eq!(d2_res.clamped_nodes, 0, "all nodes should be interior");
+
+    let bump_mkt = |lane: usize, delta: f64, m: &mut LscMarketSpec<f64>| match lane {
+        0 => {
+            if let LscSmileSurface::ParametricSmile { atm_vol, .. } = &mut m.constituent_surfaces[0]
+            {
+                *atm_vol += delta;
+            }
+        }
+        1 => {
+            if let LscSmileSurface::ParametricSmile { skew, .. } = &mut m.constituent_surfaces[0] {
+                *skew += delta;
+            }
+        }
+        2 => {
+            if let LscSmileSurface::ParametricSmile { convexity, .. } =
+                &mut m.constituent_surfaces[0]
+            {
+                *convexity += delta;
+            }
+        }
+        3 => {
+            if let LscSmileSurface::ParametricSmile { atm_vol, .. } = &mut m.constituent_surfaces[1]
+            {
+                *atm_vol += delta;
+            }
+        }
+        _ => unreachable!(),
+    };
+    let eval_f64 = |bumps: &[(usize, f64)]| {
+        let mut m = base_mkt.clone();
+        for &(lane, dh) in bumps {
+            bump_mkt(lane, dh, &mut m);
+        }
+        LangnauQuantileLcCalibrator::calibrate(&m, &base_idx, &cfg_no_ift).unwrap()
+    };
+
+    let base_f64 = eval_f64(&[]);
+    let h = 2e-4;
+    let mut max_d1_err = 0.0_f64;
+    let mut max_d2_err = 0.0_f64;
+    let mut max_z_d2_err = 0.0_f64;
+
+    // 1. Diagonal first and second derivatives across all 4 smile lanes.
+    for a in 0..4 {
+        let up = eval_f64(&[(a, h)]);
+        let dn = eval_f64(&[(a, -h)]);
+        for m in 0..cal_cfg.expiries.len() {
+            for g in 0..cal_cfg.strike_grid[m].len() {
+                let lam_d2 = d2_res.model.local_correlation.lambdas[m][g];
+                let l0 = base_f64.model.local_correlation.lambdas[m][g];
+                let lp = up.model.local_correlation.lambdas[m][g];
+                let lm = dn.model.local_correlation.lambdas[m][g];
+                let fd1 = (lp - lm) / (2.0 * h);
+                let fd2 = (lp - 2.0 * l0 + lm) / (h * h);
+                max_d1_err = max_d1_err.max((lam_d2.d1[a] - fd1).abs());
+                let rel_d2 = (lam_d2.d2[a][a] - fd2).abs() / (1.0 + fd2.abs());
+                max_d2_err = max_d2_err.max(rel_d2);
+                assert!(
+                    rel_d2 < 1e-4,
+                    "lambda[{m}][{g}] d2[{a}][{a}] Dual2={} vs FD={fd2} (rel={rel_d2})",
+                    lam_d2.d2[a][a]
+                );
+
+                let z_d2 = d2_res.comonotonic_quantiles_z[m][g];
+                let z0 = base_f64.comonotonic_quantiles_z[m][g];
+                let zp = up.comonotonic_quantiles_z[m][g];
+                let zm = dn.comonotonic_quantiles_z[m][g];
+                let z_fd2 = (zp - 2.0 * z0 + zm) / (h * h);
+                let rel_z = (z_d2.d2[a][a] - z_fd2).abs() / (1.0 + z_fd2.abs());
+                max_z_d2_err = max_z_d2_err.max(rel_z);
+                assert!(
+                    rel_z < 1e-4,
+                    "z_k[{m}][{g}] d2[{a}][{a}] Dual2={} vs FD={z_fd2} (rel={rel_z})",
+                    z_d2.d2[a][a]
+                );
+            }
+        }
+    }
+
+    // 2. Off-diagonal mixed second derivatives d2 / (dq_a dq_b).
+    for a in 0..4 {
+        for b in (a + 1)..4 {
+            let pp = eval_f64(&[(a, h), (b, h)]);
+            let pm = eval_f64(&[(a, h), (b, -h)]);
+            let mp = eval_f64(&[(a, -h), (b, h)]);
+            let mm = eval_f64(&[(a, -h), (b, -h)]);
+            for m in 0..cal_cfg.expiries.len() {
+                for g in 0..cal_cfg.strike_grid[m].len() {
+                    let lam_d2 = d2_res.model.local_correlation.lambdas[m][g];
+                    let fd_ab = (pp.model.local_correlation.lambdas[m][g]
+                        - pm.model.local_correlation.lambdas[m][g]
+                        - mp.model.local_correlation.lambdas[m][g]
+                        + mm.model.local_correlation.lambdas[m][g])
+                        / (4.0 * h * h);
+                    let rel_ab = (lam_d2.d2[a][b] - fd_ab).abs() / (1.0 + fd_ab.abs());
+                    max_d2_err = max_d2_err.max(rel_ab);
+                    assert!(
+                        rel_ab < 1e-4,
+                        "lambda[{m}][{g}] d2[{a}][{b}] Dual2={} vs FD={fd_ab} (rel={rel_ab})",
+                        lam_d2.d2[a][b]
+                    );
+
+                    let z_d2 = d2_res.comonotonic_quantiles_z[m][g];
+                    let z_fd_ab = (pp.comonotonic_quantiles_z[m][g]
+                        - pm.comonotonic_quantiles_z[m][g]
+                        - mp.comonotonic_quantiles_z[m][g]
+                        + mm.comonotonic_quantiles_z[m][g])
+                        / (4.0 * h * h);
+                    let rel_z_ab = (z_d2.d2[a][b] - z_fd_ab).abs() / (1.0 + z_fd_ab.abs());
+                    max_z_d2_err = max_z_d2_err.max(rel_z_ab);
+                    assert!(
+                        rel_z_ab < 1e-4,
+                        "z_k[{m}][{g}] d2[{a}][{b}] Dual2={} vs FD={z_fd_ab} (rel={rel_z_ab})",
+                        z_d2.d2[a][b]
+                    );
+                }
+            }
+        }
+    }
+    assert!(max_d1_err < 1e-6, "max d1 err = {max_d1_err}");
+    assert!(max_d2_err < 1e-4, "max lambda d2 rel err = {max_d2_err}");
+    assert!(max_z_d2_err < 1e-4, "max z d2 rel err = {max_z_d2_err}");
+
+    // 3. Tail probit branch (|z| > 6.2): verify Dual2<4> second derivatives on z_k and raw_lam.
+    let tail_cfg = LangnauCalibrationConfig {
+        compute_ift_sensitivity: false,
+        ..LangnauCalibrationConfig::from_log_moneyness_grid(&base_mkt, vec![1.0], &[1.95]).unwrap()
+    };
+    let tail_d2 =
+        LangnauQuantileLcCalibrator::calibrate(&lift_mkt(&base_mkt), &idx_d2, &tail_cfg).unwrap();
+    let tail_z0 = tail_d2.comonotonic_quantiles_z[0][0];
+    assert!(
+        tail_z0.val().abs() > 6.2,
+        "expected extreme tail branch |z| > 6.2, got {}",
+        tail_z0.val()
+    );
+    let eval_tail = |lane: usize, dh: f64| {
+        let mut m = base_mkt.clone();
+        bump_mkt(lane, dh, &mut m);
+        LangnauQuantileLcCalibrator::calibrate(&m, &base_idx, &tail_cfg).unwrap()
+    };
+    let tail_0 = LangnauQuantileLcCalibrator::calibrate(&base_mkt, &base_idx, &tail_cfg).unwrap();
+    let mut max_tail_z_d2_err = 0.0_f64;
+    let mut max_tail_r_d2_err = 0.0_f64;
+    for a in 0..4 {
+        let up = eval_tail(a, h);
+        let dn = eval_tail(a, -h);
+        let z_fd2 = (up.comonotonic_quantiles_z[0][0] - 2.0 * tail_0.comonotonic_quantiles_z[0][0]
+            + dn.comonotonic_quantiles_z[0][0])
+            / (h * h);
+        let rel_z = (tail_z0.d2[a][a] - z_fd2).abs() / (1.0 + z_fd2.abs());
+        max_tail_z_d2_err = max_tail_z_d2_err.max(rel_z);
+        assert!(
+            rel_z < 1e-4,
+            "tail z_k d2[{a}][{a}] Dual2={} vs FD={z_fd2} (rel={rel_z})",
+            tail_z0.d2[a][a]
+        );
+        let r_d2 = tail_d2.raw_unclamped_lambdas[0][0];
+        let r_fd2 = (up.raw_unclamped_lambdas[0][0] - 2.0 * tail_0.raw_unclamped_lambdas[0][0]
+            + dn.raw_unclamped_lambdas[0][0])
+            / (h * h);
+        let rel_r = (r_d2.d2[a][a] - r_fd2).abs() / (1.0 + r_fd2.abs());
+        max_tail_r_d2_err = max_tail_r_d2_err.max(rel_r);
+        assert!(
+            rel_r < 1e-4,
+            "tail raw_lam d2[{a}][{a}] Dual2={} vs FD={r_fd2} (rel={rel_r})",
+            r_d2.d2[a][a]
+        );
+    }
+    println!(
+        "Langnau Dual2 Hessian vs FD: max_d1_err={max_d1_err:.3e}, max_lambda_d2_rel={max_d2_err:.3e}, max_z_d2_rel={max_z_d2_err:.3e}, tail_z_d2_rel={max_tail_z_d2_err:.3e}, tail_raw_lam_d2_rel={max_tail_r_d2_err:.3e}"
+    );
+}
+
+#[test]
+fn test_lsc_smile_surface_butterfly_no_arbitrage_validation_and_tape_rollback() {
+    // 1. Concave ParametricSmile: sigma(u) in [0.05, 0.20] > 0 everywhere, yet g(1, 0) = -23 < 0.
+    let concave_param = LscSmileSurface::ParametricSmile {
+        atm_vol: 0.20,
+        skew: 0.0,
+        convexity: -0.30,
+        wing_scale: 0.05,
+    };
+    assert!(matches!(
+        concave_param.validate(),
+        Err(LscExoticError::NoArbitrageViolation(_))
+    ));
+
+    // 2. W-shaped QuotedGrid: positive vols, g(t, y_k) = 1 at all 3 knots, yet g(t, y) < 0 inside intervals.
+    let w_shaped_grid = LscSmileSurface::QuotedGrid {
+        expiries: vec![1.0],
+        log_moneyness: vec![-0.20, 0.0, 0.20],
+        implied_vols: vec![vec![0.10, 0.50, 0.10]],
+    };
+    assert!(matches!(
+        w_shaped_grid.validate(),
+        Err(LscExoticError::NoArbitrageViolation(_))
+    ));
+
+    // 3. Multi-tenor QuotedGrid with valid first tenor and butterfly-violating second tenor.
+    let multi_bad_grid = LscSmileSurface::QuotedGrid {
+        expiries: vec![0.5, 1.0],
+        log_moneyness: vec![-0.20, 0.0, 0.20],
+        implied_vols: vec![vec![0.10, 0.10, 0.10], vec![0.10, 0.50, 0.10]],
+    };
+    assert!(matches!(
+        multi_bad_grid.validate(),
+        Err(LscExoticError::NoArbitrageViolation(_))
+    ));
+
+    // 4. TapeScope rollback / zero orphan nodes on TapeVar validate() and calibrate().
+    let _guard = TapeScope::guard();
+    let v_atm = TapeScope::with_active(|t| t.input(0.20));
+    let v_conv = TapeScope::with_active(|t| t.input(-0.30));
+    let v_lo = TapeScope::with_active(|t| t.input(0.10));
+    let v_hi = TapeScope::with_active(|t| t.input(0.50));
+    let len_before = TapeScope::with_active(|t| t.len());
+
+    let concave_tv = LscSmileSurface::ParametricSmile {
+        atm_vol: v_atm,
+        skew: TapeVar::from_f64(0.0),
+        convexity: v_conv,
+        wing_scale: TapeVar::from_f64(0.05),
+    };
+    assert!(matches!(
+        concave_tv.validate(),
+        Err(LscExoticError::NoArbitrageViolation(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    let w_grid_tv = LscSmileSurface::QuotedGrid {
+        expiries: vec![1.0],
+        log_moneyness: vec![-0.20, 0.0, 0.20],
+        implied_vols: vec![vec![v_lo, v_hi, v_lo]],
+    };
+    assert!(matches!(
+        w_grid_tv.validate(),
+        Err(LscExoticError::NoArbitrageViolation(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    // Valid TapeVar surfaces pass validate() with zero orphan tape ops.
+    let valid_tv = LscSmileSurface::ParametricSmile {
+        atm_vol: v_atm,
+        skew: TapeVar::from_f64(-0.04),
+        convexity: TapeVar::from_f64(0.02),
+        wing_scale: TapeVar::from_f64(0.55),
+    };
+    assert!(valid_tv.validate().is_ok());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    // Reject inside LangnauQuantileLcCalibrator::calibrate with zero tape leaks.
+    let bad_market_tv = LscMarketSpec {
+        spots: vec![TapeVar::from_f64(100.0), TapeVar::from_f64(100.0)],
+        index_weights: vec![TapeVar::from_f64(0.5), TapeVar::from_f64(0.5)],
+        rate: LscRateSchedule::Flat(TapeVar::from_f64(0.03)),
+        div_yields: vec![TapeVar::from_f64(0.01), TapeVar::from_f64(0.01)],
+        constituent_surfaces: vec![concave_tv, valid_tv.clone()],
+        base_correlation: vec![
+            vec![TapeVar::from_f64(1.0), TapeVar::from_f64(0.3)],
+            vec![TapeVar::from_f64(0.3), TapeVar::from_f64(1.0)],
+        ],
+        lambda_max: 0.90,
+        jacobi: LscJacobiParams::deterministic(),
+    };
+    let cfg = LangnauCalibrationConfig {
+        expiries: vec![1.0],
+        strike_grid: vec![vec![100.0]],
+        root_tol: 1e-12,
+        max_iter: 64,
+        compute_ift_sensitivity: false,
+    };
+    assert!(matches!(
+        LangnauQuantileLcCalibrator::calibrate(&bad_market_tv, &valid_tv, &cfg),
+        Err(LscExoticError::NoArbitrageViolation(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
 }

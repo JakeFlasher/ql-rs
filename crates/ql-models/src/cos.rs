@@ -291,18 +291,6 @@ fn cos_put_vk_phasor_unscaled<T: Real>(exp_m1: T, om: T, cos_ang: T, sin_ang: T)
     (exp_m1 + one_minus_cos + sin_ang / om) / (T::one() + om * om)
 }
 
-#[inline]
-fn complex_expm1_f64(w: Complex<f64>) -> Complex<f64> {
-    if w.re < -0.5 {
-        return w.exp() - Complex::one();
-    }
-    let sin_half = (w.im * 0.5).sin();
-    let (sin_im, cos_im) = w.im.sin_cos();
-    let re = w.re.exp_m1() * cos_im - sin_half * sin_half * 2.0;
-    let im = w.re.exp() * sin_im;
-    Complex::new(re, im)
-}
-
 /// Fast pure-`f64` forward + holomorphic reverse-mode adjoint kernel for single-strike
 /// Heston COS pricing on first-order AD scalars (`Dual<N>` and 1st-order `TapeVar`).
 /// Returns `None` on edge branches (`Dual2`, tiny `sigma_v`, high `|rho|`, small `|z|`)
@@ -406,23 +394,12 @@ fn try_heston_cos_single_adjoint<T: Real>(
     for n in 1..n_terms {
         let nf = n as f64;
         let u = d_om * nf;
-        if n & 31 == 0 {
-            let (ps, pc) = (d_phase * nf).sin_cos();
-            ph_c = pc;
-            ph_s = ps;
-            let (as_, ac) = (d_ang * nf).sin_cos();
-            ang_c = ac;
-            ang_s = as_;
-        } else {
-            let npc = ph_c * step_pc - ph_s * step_ps;
-            let nps = ph_s * step_pc + ph_c * step_ps;
-            ph_c = npc;
-            ph_s = nps;
-            let nac = ang_c * step_ac - ang_s * step_as;
-            let nas = ang_s * step_ac + ang_c * step_as;
-            ang_c = nac;
-            ang_s = nas;
-        }
+        crate::contour_and_certified_cos::step_phasor_32(
+            n, d_phase, step_pc, step_ps, &mut ph_c, &mut ph_s,
+        );
+        crate::contour_and_certified_cos::step_phasor_32(
+            n, d_ang, step_ac, step_as, &mut ang_c, &mut ang_s,
+        );
 
         let xi = Complex::new(kap, -rho * sig * u);
         let u2iu = Complex::new(u * u, u);
@@ -444,7 +421,7 @@ fn try_heston_cos_single_adjoint<T: Real>(
         };
         let r = r_over_sig2 * sig2;
         let neg_dt = -d * tau;
-        let expm1_neg_dt = complex_expm1_f64(neg_dt);
+        let expm1_neg_dt = crate::heston::complex_expm1(neg_dt);
         let e_neg = expm1_neg_dt + Complex::one();
         let inv_2d = Complex::one() / (d * 2.0);
         let y = expm1_neg_dt * inv_2d;
@@ -678,35 +655,14 @@ pub(crate) fn cos_price_single_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T
     let mut ang_c = T::one();
     let mut ang_s = T::zero();
     for n in 1..n_terms {
-        let nf = n as f64;
-        let om = d_om * nf;
-        if n == 1 {
-            ph_c = step_pc;
-            ph_s = step_ps;
-            if a_neg {
-                ang_c = step_ac;
-                ang_s = step_as;
-            }
-        } else if n & 31 == 0 {
-            let p_th = d_phase * nf;
-            ph_c = p_th.cos();
-            ph_s = p_th.sin();
-            if a_neg {
-                let a_th = d_ang * nf;
-                ang_c = a_th.cos();
-                ang_s = a_th.sin();
-            }
-        } else {
-            let npc = ph_c * step_pc - ph_s * step_ps;
-            let nps = ph_s * step_pc + ph_c * step_ps;
-            ph_c = npc;
-            ph_s = nps;
-            if a_neg {
-                let nac = ang_c * step_ac - ang_s * step_as;
-                let nas = ang_s * step_ac + ang_c * step_as;
-                ang_c = nac;
-                ang_s = nas;
-            }
+        let om = d_om * (n as f64);
+        crate::contour_and_certified_cos::step_phasor_real_32(
+            n, d_phase, step_pc, step_ps, &mut ph_c, &mut ph_s,
+        );
+        if a_neg {
+            crate::contour_and_certified_cos::step_phasor_real_32(
+                n, d_ang, step_ac, step_as, &mut ang_c, &mut ang_s,
+            );
         }
         let ph_n = cf(Complex::from_real(om));
         let vk = if a_neg {
@@ -808,22 +764,11 @@ pub(crate) fn cos_price_strip_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>
     let mut ang_c = T::one();
     let mut ang_s = T::zero();
     for n in 1..n_terms {
-        let nf = n as f64;
-        let om = d_om * nf;
+        let om = d_om * (n as f64);
         if a_neg {
-            if n == 1 {
-                ang_c = step_ac;
-                ang_s = step_as;
-            } else if n & 31 == 0 {
-                let a_th = d_ang * nf;
-                ang_c = a_th.cos();
-                ang_s = a_th.sin();
-            } else {
-                let nac = ang_c * step_ac - ang_s * step_as;
-                let nas = ang_s * step_ac + ang_c * step_as;
-                ang_c = nac;
-                ang_s = nas;
-            }
+            crate::contour_and_certified_cos::step_phasor_real_32(
+                n, d_ang, step_ac, step_as, &mut ang_c, &mut ang_s,
+            );
         }
         let ph_n = cf(Complex::from_real(om));
         let vk = if a_neg {
@@ -854,19 +799,9 @@ pub(crate) fn cos_price_strip_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>
             let mut ph_c = T::one();
             let mut ph_s = T::zero();
             for (n, weighted_ph) in terms.iter().enumerate().skip(1) {
-                if n == 1 {
-                    ph_c = step_pc;
-                    ph_s = step_ps;
-                } else if n & 31 == 0 {
-                    let p_th = d_phase * (n as f64);
-                    ph_c = p_th.cos();
-                    ph_s = p_th.sin();
-                } else {
-                    let npc = ph_c * step_pc - ph_s * step_ps;
-                    let nps = ph_s * step_pc + ph_c * step_ps;
-                    ph_c = npc;
-                    ph_s = nps;
-                }
+                crate::contour_and_certified_cos::step_phasor_real_32(
+                    n, d_phase, step_pc, step_ps, &mut ph_c, &mut ph_s,
+                );
                 put += weighted_ph.re * ph_c - weighted_ph.im * ph_s;
             }
             let put = strike * df_r * put * two_inv_width;
@@ -934,9 +869,6 @@ impl CosHestonEngine {
     ) -> T {
         if let Some(price) = gaussian_payoff(p, spot, rate, div, expiry, is_call) {
             return price(strike);
-        }
-        if expiry.val() == 0.0 {
-            return intrinsic(spot, strike, is_call);
         }
         let window = self.heston_cos_window(
             p.v0,

@@ -7,6 +7,7 @@ use super::{
     all_finite, ensure, integrate_sv_jy_riccati_window, nonneg_finite, pos_finite,
 };
 use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+use ql_math::ou_moments::decay_ratio;
 use ql_math::{brent_solve, solve_tridiagonal};
 
 pub use super::mc_lsmc::*;
@@ -328,12 +329,12 @@ fn build_time_grid(
 ) -> SvJyResult<(Vec<f64>, Vec<bool>)> {
     let mut anchors = vec![0.0, t_max];
     for &t in event_times {
-        if t > 1e-12 && t < t_max - 1e-12 {
+        if t > 1e-11 && t < t_max - 1e-11 {
             anchors.push(t);
         }
     }
     for &bp in breakpoints {
-        if bp > 1e-12 && bp < t_max - 1e-12 {
+        if bp > 1e-11 && bp < t_max - 1e-11 {
             anchors.push(bp);
         }
     }
@@ -349,7 +350,7 @@ fn build_time_grid(
     for seg in anchors.windows(2) {
         let (ta, tb) = (seg[0], seg[1]);
         let dt_seg = tb - ta;
-        if dt_seg <= 1e-12 {
+        if dt_seg <= 1e-11 {
             continue;
         }
         let n_sub = ((dt_seg * steps_per_year as f64).ceil() as usize).max(1);
@@ -415,9 +416,9 @@ impl<T: Real> SvJyBermudanZciisSwaption<T> {
         for (i, &t) in self.exercise_times.iter().enumerate() {
             ensure(
                 t.is_finite()
-                    && t > 0.0
-                    && t <= self.maturity_time + 1e-12
-                    && (i == 0 || t > self.exercise_times[i - 1] + 1e-12),
+                    && t > 1e-11
+                    && t <= self.maturity_time + 1e-11
+                    && (i == 0 || t > self.exercise_times[i - 1] + 1e-11),
                 SvJyInflationError::InvalidDates,
             )?;
         }
@@ -1222,7 +1223,7 @@ impl<T: Real> SvJyBermudanYyiisSwaption<T> {
             ensure(
                 self.period_times[j].is_finite()
                     && self.period_times[j] >= 0.0
-                    && (j == 0 || self.period_times[j] > self.period_times[j - 1] + 1e-12)
+                    && (j == 0 || self.period_times[j] > self.period_times[j - 1] + 1e-11)
                     && pos_finite(self.nominal_discounts[j])
                     && pos_finite(self.forward_cpi_ratios[j]),
                 SvJyInflationError::InvalidDates,
@@ -1558,12 +1559,15 @@ impl<T: Real> SvJyCallableFlooredLinker<T> {
             )?;
         }
         for e in &self.events {
+            let dirty = e.strike_price.val() + e.accrued_interest.val();
             ensure(
                 e.time.is_finite()
                     && e.time > 0.0
                     && e.time < self.maturity_time - 1e-11
                     && pos_finite(e.strike_price)
                     && e.accrued_interest.all_lanes_finite()
+                    && dirty.is_finite()
+                    && dirty > 0.0
                     && pos_finite(e.discount_factor)
                     && pos_finite(e.forward_cpi_ratio),
                 SvJyInflationError::InvalidParameters("invalid linker call/put event"),
@@ -1581,8 +1585,9 @@ impl<T: Real> SvJyCallableFlooredLinker<T> {
                     )?;
                     let (call_ev, put_ev) = if ei.is_call { (ei, ej) } else { (ej, ei) };
                     if call_ev.strike_type == put_ev.strike_type {
-                        let call_dirty = (call_ev.strike_price + call_ev.accrued_interest).val();
-                        let put_dirty = (put_ev.strike_price + put_ev.accrued_interest).val();
+                        let call_dirty =
+                            call_ev.strike_price.val() + call_ev.accrued_interest.val();
+                        let put_dirty = put_ev.strike_price.val() + put_ev.accrued_interest.val();
                         ensure(
                             put_ev.strike_price.val() <= call_ev.strike_price.val()
                                 && put_dirty <= call_dirty,
@@ -1662,6 +1667,372 @@ pub struct SvJyLinkerOasReport<T: Real = f64> {
     pub d2v_ds2: T,
 }
 
+/// Conditional $\mathbb{Q}_n^t$ Gaussian projection of the real-bond log-factor
+/// $Z_r(t) = G_r(t, T_M) x_r(t) + \frac{1}{2} G_r(t, T_M)^2 y_r(t)$ onto the 3D PDE state
+/// $(x_n(t), \tilde{y}_I(t), V(t))$, where $y_I(t) = \tilde{y}_I(t) + Z_r(t)$, regularized by
+/// the discrete grid resolution so regression slopes remain bounded and smooth across
+/// $\xi_v \to 0^+$ and $\sigma_n \to 0^+$ while preserving $\mathbb{E}[e^{\tilde{y}_I + \text{log\_fwd\_shift}(X)}] \equiv 1$.
+struct ZrConditionalProjection<T: Real> {
+    log_shift_const: T,
+    beta_x: T,
+    beta_y: T,
+    beta_v: T,
+    sigma_cond: T,
+}
+
+impl<T: Real> ZrConditionalProjection<T> {
+    fn zero() -> Self {
+        Self {
+            log_shift_const: T::zero(),
+            beta_x: T::zero(),
+            beta_y: T::zero(),
+            beta_v: T::zero(),
+            sigma_cond: T::zero(),
+        }
+    }
+
+    fn center_grid_spacing(grid: &[f64], anchor: f64) -> f64 {
+        if grid.len() < 2 {
+            return 1.0;
+        }
+        let i = grid
+            .partition_point(|&g| g < anchor)
+            .clamp(1, grid.len() - 1);
+        (grid[i] - grid[i - 1]).abs().max(1e-6)
+    }
+
+    /// Build the grid-regularized $\mathbb{Q}_n^t$ conditional Gaussian projection of $Z_r(t)$
+    /// given $(x_n(t), \tilde{y}_I(t), V(t))$ by composite 8-point Gauss-Legendre integration.
+    fn build(model: &SvJyModel<T>, axes: &Adi3dAxes, t: f64, t_mat: f64) -> Self {
+        if t <= 1e-12 || t >= t_mat - 1e-12 {
+            return Self::zero();
+        }
+        const GL8_U: [f64; 8] = [
+            0.019_855_071_751_231_884,
+            0.101_666_761_293_186_63,
+            0.237_233_795_041_835_5,
+            0.408_282_678_752_175_1,
+            0.591_717_321_247_825,
+            0.762_766_204_958_164_5,
+            0.898_333_238_706_813_4,
+            0.980_144_928_248_768_1,
+        ];
+        const GL8_W: [f64; 8] = [
+            0.050_614_268_145_188_13,
+            0.111_190_517_226_687_23,
+            0.156_853_322_938_943_64,
+            0.181_341_891_689_181,
+            0.181_341_891_689_181,
+            0.156_853_322_938_943_64,
+            0.111_190_517_226_687_23,
+            0.050_614_268_145_188_13,
+        ];
+        const GL2_A: f64 = 0.211_324_865_405_187_13; // 0.5 - 1/(2*sqrt(3))
+        const GL2_B: f64 = 0.788_675_134_594_812_9; // 0.5 + 1/(2*sqrt(3))
+
+        let p = model.params();
+        let gr_t_tm = model.g_real(t, t_mat);
+        let c_mat = p.corr.matrix();
+        let kv_th = p.kappa_v * p.theta_v;
+
+        let mut knots = vec![0.0];
+        for &bp in model.merged_breakpoints() {
+            if bp > 1e-12 && bp < t - 1e-12 {
+                knots.push(bp);
+            }
+        }
+        knots.push(t);
+
+        let step_v_bar = |v_cur: &mut T, k_cur: &mut T, s_from: f64, s_to: f64, sn: T| {
+            let delta = s_to - s_from;
+            if delta <= 0.0 {
+                return;
+            }
+            let u1 = s_from + GL2_A * delta;
+            let u2 = s_from + GL2_B * delta;
+            let kv1 = p.kappa_v + p.corr.rho_nv * p.xi_v * model.g_nom(u1, t) * sn;
+            let kv2 = p.kappa_v + p.corr.rho_nv * p.xi_v * model.g_nom(u2, t) * sn;
+            let dk = (kv1 + kv2) * (0.5 * delta);
+            *v_cur = (-dk).exp() * *v_cur + kv_th * decay_ratio(dk) * delta;
+            *k_cur += dk;
+        };
+
+        // Pass 1: integrate Q_n^t mean variance V_bar(s) and K(s) = int_0^s tilde_kappa_v(u) du.
+        let mut samples: Vec<(f64, f64, T, T, T, T, T)> = Vec::new();
+        let mut v_cur = p.v0;
+        let mut k_cur = T::zero();
+        for seg in knots.windows(2) {
+            let (ta, tb) = (seg[0], seg[1]);
+            let seg_len = tb - ta;
+            if seg_len <= 1e-14 {
+                continue;
+            }
+            let t_seg_mid = 0.5 * (ta + tb);
+            let sn = p.sigma_n.at(t_seg_mid);
+            let sr = p.sigma_r.at(t_seg_mid);
+            let si = p.sigma_i.at(t_seg_mid);
+            let n_sub = ((seg_len * 2.0).ceil() as usize).max(1);
+            let h = seg_len / (n_sub as f64);
+            for sub in 0..n_sub {
+                let s0 = ta + (sub as f64) * h;
+                let s1 = if sub + 1 == n_sub { tb } else { s0 + h };
+                let dh = s1 - s0;
+                let mut prev = s0;
+                for q in 0..8 {
+                    let sq = s0 + GL8_U[q] * dh;
+                    step_v_bar(&mut v_cur, &mut k_cur, prev, sq, sn);
+                    samples.push((sq, GL8_W[q] * dh, v_cur, k_cur, sn, sr, si));
+                    prev = sq;
+                }
+                step_v_bar(&mut v_cur, &mut k_cur, prev, s1, sn);
+            }
+        }
+        let v_bar_t = v_cur;
+        let k_t = k_cur;
+
+        // Pass 2: accumulate 4x4 Q_n^t covariance matrix of (x_n(t), y_tilde_I(t), V(t), Z_r(t)).
+        let mut sig = [[T::zero(); 4]; 4];
+        for &(sq, wq, vb, kq, sn, sr, si) in &samples {
+            let tau = t - sq;
+            let en = (-p.kappa_n * tau).exp();
+            let er = (-p.kappa_r * tau).exp();
+            let gn_st = model.g_nom(sq, t);
+            let gr_stm = model.g_real(sq, t_mat);
+            let phi_v = (kq - k_t).exp();
+            let load = [
+                [en * sn, T::zero(), T::zero(), T::zero()],
+                [gn_st * sn, -gr_stm * sr, si, T::zero()],
+                [T::zero(), T::zero(), T::zero(), phi_v * p.xi_v],
+                [T::zero(), gr_t_tm * er * sr, T::zero(), T::zero()],
+            ];
+            let wt = vb * wq;
+            for a in 0..4 {
+                let mut ck = [T::zero(); 4];
+                for j in 0..4 {
+                    ck[j] = c_mat[j][0] * load[a][0]
+                        + c_mat[j][1] * load[a][1]
+                        + c_mat[j][2] * load[a][2]
+                        + c_mat[j][3] * load[a][3];
+                }
+                for b in a..4 {
+                    let dot = load[b][0] * ck[0]
+                        + load[b][1] * ck[1]
+                        + load[b][2] * ck[2]
+                        + load[b][3] * ck[3];
+                    sig[a][b] += dot * wt;
+                }
+            }
+        }
+        for a in 0..4 {
+            for b in 0..a {
+                sig[a][b] = sig[b][a];
+            }
+        }
+
+        // Sub-grid resolution ridge regularization: Sigma_XX + diag(eps^2) is strictly SPD
+        // everywhere, keeping beta bounded and smooth across xi_v -> 0+ and sigma_n -> 0+.
+        let eps_x = 0.15 * Self::center_grid_spacing(&axes.x, 0.0);
+        let eps_y = 0.15 * Self::center_grid_spacing(&axes.y, 0.0);
+        let eps_v = 0.15 * Self::center_grid_spacing(&axes.v, p.v0.val());
+        let ridge = [eps_x * eps_x, eps_y * eps_y, eps_v * eps_v];
+
+        let mut a_mat = [[T::zero(); 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                a_mat[i][j] = sig[i][j];
+            }
+            a_mat[i][i] += T::from_f64(ridge[i]);
+        }
+        let mut l_mat = [[T::zero(); 3]; 3];
+        for i in 0..3 {
+            for j in 0..i {
+                let mut sum = a_mat[i][j];
+                for k in 0..j {
+                    sum -= l_mat[i][k] * l_mat[j][k];
+                }
+                l_mat[i][j] = sum / l_mat[j][j];
+            }
+            let mut diag = a_mat[i][i];
+            for &lik in l_mat[i].iter().take(i) {
+                diag -= lik * lik;
+            }
+            l_mat[i][i] = diag.sqrt();
+        }
+        let mut z = [T::zero(); 3];
+        for i in 0..3 {
+            let mut s = sig[i][3];
+            for j in 0..i {
+                s -= l_mat[i][j] * z[j];
+            }
+            z[i] = s / l_mat[i][i];
+        }
+        let mut beta = [T::zero(); 3];
+        for i in (0..3).rev() {
+            let mut s = z[i];
+            for j in (i + 1)..3 {
+                s -= l_mat[j][i] * beta[j];
+            }
+            beta[i] = s / l_mat[i][i];
+        }
+
+        let mut quad_beta = T::zero();
+        let mut cov_dot = T::zero();
+        for i in 0..3 {
+            cov_dot += sig[i][3] * beta[i];
+            for j in 0..3 {
+                quad_beta += beta[i] * sig[i][j] * beta[j];
+            }
+        }
+        let raw_var = sig[3][3] - cov_dot * 2.0 + quad_beta;
+        let var_cond = if raw_var.val() < 0.0 {
+            T::zero()
+        } else {
+            raw_var
+        };
+        let sigma_cond = if var_cond.val() > 1e-24 {
+            var_cond.sqrt()
+        } else {
+            T::zero()
+        };
+
+        // Exact martingale-preserving shift so E[exp(y_tilde_I + log_fwd_shift(X))] == 1 for any beta.
+        let mu_y = -sig[1][1] * 0.5;
+        let sig_y_beta = sig[1][0] * beta[0] + sig[1][1] * beta[1] + sig[1][2] * beta[2];
+        let log_shift_const = -sig_y_beta - quad_beta * 0.5 - beta[1] * mu_y - beta[2] * v_bar_t;
+
+        Self {
+            log_shift_const,
+            beta_x: beta[0],
+            beta_y: beta[1],
+            beta_v: beta[2],
+            sigma_cond,
+        }
+    }
+
+    /// Evaluates $\mu_{\mathrm{cond}}(x_n, \tilde{y}_I, V) + \frac{1}{2}\sigma_{\mathrm{cond}}^2$.
+    #[inline]
+    fn log_fwd_shift(&self, x: f64, y: f64, v: f64) -> T {
+        self.log_shift_const + self.beta_x * x + self.beta_y * y + self.beta_v * v
+    }
+}
+
+/// Exact Black-Scholes conditional expectation of the embedded option term for a `Real` strike
+/// $K_{\mathrm{eff}} = F_K \exp(-\frac{1}{2}\sigma^2 + \sigma Z)$ ($Z \sim \mathcal{N}(0, 1)$):
+/// - Call (`is_call = true`):  $\Delta_c = \mathbb{E}[(U - K_{\mathrm{eff}})_+] = U\Phi(-d_-) - F_K\Phi(-d_+)$
+/// - Put  (`is_call = false`): $\Delta_p = \mathbb{E}[(K_{\mathrm{eff}} - U)_+] = F_K\Phi(d_+) - U\Phi(d_-)$
+///
+/// Returns `(delta, d_delta/ds, d^2_delta/ds^2)`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn lognormal_embedded_option_jets<T: Real>(
+    u: T,
+    du: T,
+    d2u: T,
+    fk: T,
+    dfk: T,
+    d2fk: T,
+    sigma: T,
+    is_call: bool,
+    compute_jets: bool,
+) -> (T, T, T) {
+    if fk.val() <= 0.0 {
+        let active = if is_call {
+            u.val() > fk.val()
+        } else {
+            fk.val() > u.val()
+        };
+        return if !active {
+            (T::zero(), T::zero(), T::zero())
+        } else if is_call {
+            if compute_jets {
+                (u - fk, du - dfk, d2u - d2fk)
+            } else {
+                (u - fk, T::zero(), T::zero())
+            }
+        } else if compute_jets {
+            (fk - u, dfk - du, d2fk - d2u)
+        } else {
+            (fk - u, T::zero(), T::zero())
+        };
+    }
+    if u.val() <= 0.0 {
+        return if is_call {
+            (T::zero(), T::zero(), T::zero())
+        } else if compute_jets {
+            (fk - u, dfk - du, d2fk - d2u)
+        } else {
+            (fk - u, T::zero(), T::zero())
+        };
+    }
+    let ln_ratio = (fk / u).ln();
+    let d_plus = (ln_ratio + sigma * sigma * 0.5) / sigma;
+    let d_minus = d_plus - sigma;
+    if is_call {
+        let wu = (-d_minus).norm_cdf();
+        let wk = (-d_plus).norm_cdf();
+        let val = u * wu - fk * wk;
+        if !compute_jets {
+            return (val, T::zero(), T::zero());
+        }
+        let d1 = wu * du - wk * dfk;
+        let rel = du / u - dfk / fk;
+        let cur = u * d_minus.norm_pdf() / sigma;
+        let d2 = wu * d2u - wk * d2fk + cur * rel * rel;
+        (val, d1, d2)
+    } else {
+        let wk = d_plus.norm_cdf();
+        let wu = d_minus.norm_cdf();
+        let val = fk * wk - u * wu;
+        if !compute_jets {
+            return (val, T::zero(), T::zero());
+        }
+        let d1 = wk * dfk - wu * du;
+        let rel = du / u - dfk / fk;
+        let cur = u * d_minus.norm_pdf() / sigma;
+        let d2 = wk * d2fk - wu * d2u + cur * rel * rel;
+        (val, d1, d2)
+    }
+}
+
+/// Apply a deterministic point call/put obstacle (`min`/`max` or `smin`/`smax`) with optional OAS jets.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn apply_point_obstacle_jets<T: Real>(
+    u: T,
+    du: T,
+    d2u: T,
+    k_val: T,
+    dk: T,
+    d2k: T,
+    is_call: bool,
+    eps: f64,
+    compute_jets: bool,
+) -> (T, T, T) {
+    if compute_jets {
+        let (nv, wa, cur) = if is_call {
+            smin_with_weights(u, k_val, eps)
+        } else {
+            smax_with_weights(u, k_val, eps)
+        };
+        let wb = T::one() - wa;
+        let diff_d = du - dk;
+        let ndu = wa * du + wb * dk;
+        let nd2u = if is_call {
+            wa * d2u + wb * d2k - cur * diff_d * diff_d
+        } else {
+            wa * d2u + wb * d2k + cur * diff_d * diff_d
+        };
+        (nv, ndu, nd2u)
+    } else {
+        let nv = if is_call {
+            smin(u, k_val, eps)
+        } else {
+            smax(u, k_val, eps)
+        };
+        (nv, T::zero(), T::zero())
+    }
+}
+
 /// Internal 3D `(x_n, y_tilde_I, V)` PDE solver returning `(dirty, d_dirty/ds, d^2_dirty/ds^2)`.
 fn solve_linker_3d_adi_jets<T: Real>(
     model: &SvJyModel<T>,
@@ -1679,6 +2050,11 @@ fn solve_linker_3d_adi_jets<T: Real>(
     cfg.validate_3d(t_mat)?;
 
     let p = model.params();
+    let has_real_vol = p
+        .sigma_r
+        .sigmas
+        .iter()
+        .any(|s| s.val() > 0.0 || s.has_nonzero_derivative_lanes());
     let (x_hw, y_hw, v_max) = if let Some((xh, yh, vm)) = cfg.fixed_domain {
         ensure(
             xh.is_finite()
@@ -1847,79 +2223,266 @@ fn solve_linker_3d_adi_jets<T: Real>(
             continue;
         }
 
+        // Compute Q_n^{t_now} conditional Gaussian projection of Z_r(t_now) once per date when needed.
+        let has_real_event = linker.events.iter().any(|ev| {
+            (ev.time - t_now).abs() <= 1e-11 && ev.strike_type == SvJyLinkerStrikeType::Real
+        });
+        let has_coupon_now = linker
+            .coupons
+            .iter()
+            .any(|c| (c.payment_time - t_now).abs() <= 1e-11);
+        let has_prior_exercise = linker.events.iter().any(|ev| ev.time < t_now - 1e-11);
+        let zr_proj = if has_real_vol && (has_real_event || (has_coupon_now && has_prior_exercise))
+        {
+            Some(ZrConditionalProjection::build(model, &axes, t_now, t_mat))
+        } else {
+            None
+        };
+
         // Apply Bermudan call/put exercise at t_now (ex-coupon, before adding coupon at t_now).
+        // Nominal events are exact in (x_n, y_tilde_I, V); Real events integrate out Z_r | (x_n, y_tilde_I, V).
+        let exp_s_now = (-oas * t_now).exp();
         for ev in &linker.events {
-            if (ev.time - t_now).abs() > 1e-11 {
+            if (ev.time - t_now).abs() > 1e-11 || ev.strike_type != SvJyLinkerStrikeType::Nominal {
                 continue;
             }
-            let exp_s = (-oas * t_now).exp();
-            let scale_df = ev.discount_factor * exp_s;
-            let base_strike = ev.strike_price + ev.accrued_interest;
-            for iy in 0..axes.y.len() {
-                let k_val = match ev.strike_type {
-                    SvJyLinkerStrikeType::Nominal => scale_df * base_strike,
-                    SvJyLinkerStrikeType::Real => {
-                        scale_df
-                            * base_strike
-                            * (ev.forward_cpi_ratio * T::from_f64(axes.y[iy]).exp())
-                    }
-                };
-                let dk = -k_val * t_now;
-                let d2k = k_val * (t_now * t_now);
-                for iv in 0..axes.v.len() {
+            let k_val = (ev.discount_factor * exp_s_now) * (ev.strike_price + ev.accrued_interest);
+            let dk = -k_val * t_now;
+            let d2k = k_val * (t_now * t_now);
+            for iv in 0..axes.v.len() {
+                for iy in 0..axes.y.len() {
                     for ix in 0..axes.x.len() {
                         let id = axes.idx(ix, iy, iv);
+                        let (nv, ndu, nd2u) = apply_point_obstacle_jets(
+                            u[id],
+                            if compute_jets { du[id] } else { T::zero() },
+                            if compute_jets { d2u[id] } else { T::zero() },
+                            k_val,
+                            dk,
+                            d2k,
+                            ev.is_call,
+                            eps,
+                            compute_jets,
+                        );
+                        u[id] = nv;
                         if compute_jets {
-                            let (nv, wa, cur) = if ev.is_call {
-                                smin_with_weights(u[id], k_val, eps)
-                            } else {
-                                smax_with_weights(u[id], k_val, eps)
-                            };
-                            let wb = T::one() - wa;
-                            let diff_d = du[id] - dk;
-                            let ndu = wa * du[id] + wb * dk;
-                            let nd2u = if ev.is_call {
-                                wa * d2u[id] + wb * d2k - cur * diff_d * diff_d
-                            } else {
-                                wa * d2u[id] + wb * d2k + cur * diff_d * diff_d
-                            };
-                            u[id] = nv;
                             du[id] = ndu;
                             d2u[id] = nd2u;
-                        } else {
-                            u[id] = if ev.is_call {
-                                smin(u[id], k_val, eps)
-                            } else {
-                                smax(u[id], k_val, eps)
-                            };
                         }
                     }
                 }
             }
         }
 
-        // Add any intermediate real coupon paid at t_now.
-        for c in &linker.coupons {
-            if (c.payment_time - t_now).abs() > 1e-11 {
-                continue;
+        if has_real_event {
+            let mut real_call: Option<&SvJyLinkerExerciseEvent<T>> = None;
+            let mut real_put: Option<&SvJyLinkerExerciseEvent<T>> = None;
+            for ev in &linker.events {
+                if (ev.time - t_now).abs() <= 1e-11 && ev.strike_type == SvJyLinkerStrikeType::Real
+                {
+                    if ev.is_call {
+                        real_call = Some(ev);
+                    } else {
+                        real_put = Some(ev);
+                    }
+                }
             }
-            let exp_s = (-oas * t_now).exp();
-            let cf_base = (c.discount_factor * exp_s)
-                * linker.notional
-                * c.real_coupon_rate
-                * c.accrual_fraction
-                * c.forward_cpi_ratio;
-            for iy in 0..axes.y.len() {
-                let cf = cf_base * T::from_f64(axes.y[iy]).exp();
-                let dcf = -cf * t_now;
-                let d2cf = cf * (t_now * t_now);
-                for iv in 0..axes.v.len() {
-                    for ix in 0..axes.x.len() {
-                        let id = axes.idx(ix, iy, iv);
-                        u[id] += cf;
-                        if compute_jets {
-                            du[id] += dcf;
-                            d2u[id] += d2cf;
+            match zr_proj.as_ref() {
+                None => {
+                    for ev in [real_call, real_put].into_iter().flatten() {
+                        let base_k = (ev.discount_factor * exp_s_now)
+                            * (ev.strike_price + ev.accrued_interest)
+                            * ev.forward_cpi_ratio;
+                        for iy in 0..axes.y.len() {
+                            let k_val = base_k * T::from_f64(axes.y[iy]).exp();
+                            let dk = -k_val * t_now;
+                            let d2k = k_val * (t_now * t_now);
+                            for iv in 0..axes.v.len() {
+                                for ix in 0..axes.x.len() {
+                                    let id = axes.idx(ix, iy, iv);
+                                    let (nv, ndu, nd2u) = apply_point_obstacle_jets(
+                                        u[id],
+                                        if compute_jets { du[id] } else { T::zero() },
+                                        if compute_jets { d2u[id] } else { T::zero() },
+                                        k_val,
+                                        dk,
+                                        d2k,
+                                        ev.is_call,
+                                        eps,
+                                        compute_jets,
+                                    );
+                                    u[id] = nv;
+                                    if compute_jets {
+                                        du[id] = ndu;
+                                        d2u[id] = nd2u;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(pr) => {
+                    let call_base = real_call.map(|ev| {
+                        (ev.discount_factor * exp_s_now)
+                            * (ev.strike_price + ev.accrued_interest)
+                            * ev.forward_cpi_ratio
+                    });
+                    let put_base = real_put.map(|ev| {
+                        (ev.discount_factor * exp_s_now)
+                            * (ev.strike_price + ev.accrued_interest)
+                            * ev.forward_cpi_ratio
+                    });
+                    let use_black = pr.sigma_cond.val() > 1e-12;
+                    for iv in 0..axes.v.len() {
+                        let vv = axes.v[iv];
+                        for iy in 0..axes.y.len() {
+                            let yv = axes.y[iy];
+                            for ix in 0..axes.x.len() {
+                                let xv = axes.x[ix];
+                                let id = axes.idx(ix, iy, iv);
+                                let exp_y_eff = (pr.log_fwd_shift(xv, yv, vv) + yv).exp();
+                                let cur_u = u[id];
+                                let cur_du = if compute_jets { du[id] } else { T::zero() };
+                                let cur_d2u = if compute_jets { d2u[id] } else { T::zero() };
+                                if use_black {
+                                    let mut nv = cur_u;
+                                    let mut ndu = cur_du;
+                                    let mut nd2u = cur_d2u;
+                                    if let Some(cb) = call_base {
+                                        let fk = cb * exp_y_eff;
+                                        let dfk = -fk * t_now;
+                                        let d2fk = fk * (t_now * t_now);
+                                        let (dc, ddc, d2dc) = lognormal_embedded_option_jets(
+                                            cur_u,
+                                            cur_du,
+                                            cur_d2u,
+                                            fk,
+                                            dfk,
+                                            d2fk,
+                                            pr.sigma_cond,
+                                            true,
+                                            compute_jets,
+                                        );
+                                        nv -= dc;
+                                        if compute_jets {
+                                            ndu -= ddc;
+                                            nd2u -= d2dc;
+                                        }
+                                    }
+                                    if let Some(pb) = put_base {
+                                        let fk = pb * exp_y_eff;
+                                        let dfk = -fk * t_now;
+                                        let d2fk = fk * (t_now * t_now);
+                                        let (dp, ddp, d2dp) = lognormal_embedded_option_jets(
+                                            cur_u,
+                                            cur_du,
+                                            cur_d2u,
+                                            fk,
+                                            dfk,
+                                            d2fk,
+                                            pr.sigma_cond,
+                                            false,
+                                            compute_jets,
+                                        );
+                                        nv += dp;
+                                        if compute_jets {
+                                            ndu += ddp;
+                                            nd2u += d2dp;
+                                        }
+                                    }
+                                    u[id] = nv;
+                                    if compute_jets {
+                                        du[id] = ndu;
+                                        d2u[id] = nd2u;
+                                    }
+                                } else {
+                                    let (mut nv, mut ndu, mut nd2u) = (cur_u, cur_du, cur_d2u);
+                                    if let Some(cb) = call_base {
+                                        let fk = cb * exp_y_eff;
+                                        (nv, ndu, nd2u) = apply_point_obstacle_jets(
+                                            nv,
+                                            ndu,
+                                            nd2u,
+                                            fk,
+                                            -fk * t_now,
+                                            fk * (t_now * t_now),
+                                            true,
+                                            eps,
+                                            compute_jets,
+                                        );
+                                    }
+                                    if let Some(pb) = put_base {
+                                        let fk = pb * exp_y_eff;
+                                        (nv, ndu, nd2u) = apply_point_obstacle_jets(
+                                            nv,
+                                            ndu,
+                                            nd2u,
+                                            fk,
+                                            -fk * t_now,
+                                            fk * (t_now * t_now),
+                                            false,
+                                            eps,
+                                            compute_jets,
+                                        );
+                                    }
+                                    u[id] = nv;
+                                    if compute_jets {
+                                        du[id] = ndu;
+                                        d2u[id] = nd2u;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Add any intermediate real coupon paid at t_now (projecting E^{Q_n^{t_now}}[e^{Z_r} | x_n, y_tilde_I, V] when sigma_r > 0).
+        if has_coupon_now {
+            for c in &linker.coupons {
+                if (c.payment_time - t_now).abs() > 1e-11 {
+                    continue;
+                }
+                let cf_base = (c.discount_factor * exp_s_now)
+                    * linker.notional
+                    * c.real_coupon_rate
+                    * c.accrual_fraction
+                    * c.forward_cpi_ratio;
+                match zr_proj.as_ref() {
+                    None => {
+                        for iy in 0..axes.y.len() {
+                            let cf = cf_base * T::from_f64(axes.y[iy]).exp();
+                            let dcf = -cf * t_now;
+                            let d2cf = cf * (t_now * t_now);
+                            for iv in 0..axes.v.len() {
+                                for ix in 0..axes.x.len() {
+                                    let id = axes.idx(ix, iy, iv);
+                                    u[id] += cf;
+                                    if compute_jets {
+                                        du[id] += dcf;
+                                        d2u[id] += d2cf;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(pr) => {
+                        for iv in 0..axes.v.len() {
+                            let vv = axes.v[iv];
+                            for iy in 0..axes.y.len() {
+                                let yv = axes.y[iy];
+                                for ix in 0..axes.x.len() {
+                                    let xv = axes.x[ix];
+                                    let cf = cf_base * (pr.log_fwd_shift(xv, yv, vv) + yv).exp();
+                                    let id = axes.idx(ix, iy, iv);
+                                    u[id] += cf;
+                                    if compute_jets {
+                                        du[id] += -cf * t_now;
+                                        d2u[id] += cf * (t_now * t_now);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -1751,7 +1751,7 @@ fn adversarial_regressions_fractional_swing_caps_work_caps_share_measure_and_dt0
 
 #[test]
 fn swing_pde_cell_cap_ift_validation_and_sigma_xi_zero_ad_parity() {
-    // 1. [MEDIUM-2] `price_swing_2f_pde` rejects `n_pts * n_u > 8_388_608` even when
+    // 1. `price_swing_2f_pde` rejects `n_pts * n_u > 8_388_608` even when
     //    `Pde2fConfig::validate()` passes (small `inventory_grid_points = 2`).
     let model = SchwartzSmith2fParams {
         kappa_chi: 1.5,
@@ -1795,7 +1795,7 @@ fn swing_pde_cell_cap_ift_validation_and_sigma_xi_zero_ad_parity() {
         Err(StorageSwing2fError::InvalidGrid(_))
     ));
 
-    // 2. [MEDIUM-3] `calibrated_schwartz_smith_ift_pullback` validates `j_theta` / `j_q`
+    // 2. `calibrated_schwartz_smith_ift_pullback` validates `j_theta` / `j_q`
     //    dimensions and finiteness before calling `vjp` (zero panics).
     let base_cal = {
         let m = SchwartzSmith2F {
@@ -1855,7 +1855,7 @@ fn swing_pde_cell_cap_ift_validation_and_sigma_xi_zero_ad_parity() {
     let mut valid_cal = base_cal;
     valid_cal.sensitivity.j_theta = nalgebra::DMatrix::identity(6, 6);
 
-    // 3. [MEDIUM-4] Continuous `v_pad` across `sigma_xi = 0+` preserves `Dual` vs FD parity
+    // 3. Continuous `v_pad` across `sigma_xi = 0+` preserves `Dual` vs FD parity
     //    when `rho != 0` and `sigma_chi > 0`.
     let sw_spec = Swing2fSpec {
         decision_times: vec![0.25, 0.5, 0.75, 1.0],
@@ -1978,7 +1978,7 @@ fn swing_pde_cell_cap_ift_validation_and_sigma_xi_zero_ad_parity() {
         st_d.d[0]
     );
 
-    // 4. Loop-2 regression: LSMC Stage-1 training cell cap rejects OOM n_train * n_slices,
+    // 4. LSMC training cell cap rejects OOM n_train * n_slices,
     //    and calibrated_schwartz_smith_ift_pullback rejects mismatched j_q.ncols() or bad/non-finite lu_t.
     let huge_lsmc = Lsmc2fConfig {
         n_train_paths: 500_000,

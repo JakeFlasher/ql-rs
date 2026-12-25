@@ -1669,7 +1669,7 @@ fn test_continuous_ko_ad_pde_greeks_multi_tenor_sabr_and_edge_cases() {
 }
 
 // =============================================================================
-// Regression Tests for Adversarial Audit #201 Fixes
+// Barrier Edge-Case, Custom-Surface Validation & AD Regression Tests
 // =============================================================================
 
 #[test]
@@ -2480,5 +2480,266 @@ fn test_regression_t0_diagnostic_bounds_in_arbitrage_report() {
         dc.min_clamped_corr < -0.90,
         "Expected rho_loc_slices[0] wing extremum in min_clamped_corr, got {}",
         dc.min_clamped_corr
+    );
+}
+
+#[test]
+fn test_regression_sabr_dupire_surface_calendar_arbitrage_rejection() {
+    let conv = SabrFxDeltaConvention::SpotUnadjusted;
+
+    // 1. Direct ATM calendar arbitrage: 6M ATM vol 0.25 (w0 = 0.03125) > 1Y ATM vol 0.10 (w1 = 0.010).
+    let s6m_high = SabrFxDeltaSmileSection::try_calibrate(
+        150.0,
+        0.005,
+        0.048,
+        0.5,
+        1.0,
+        conv,
+        &FxMarketSmileQuotes::three_point(0.25, -0.01, 0.004),
+    )
+    .unwrap()
+    .smile;
+    let s1y_low = SabrFxDeltaSmileSection::try_calibrate(
+        150.0,
+        0.005,
+        0.048,
+        1.0,
+        1.0,
+        conv,
+        &FxMarketSmileQuotes::three_point(0.10, -0.005, 0.002),
+    )
+    .unwrap()
+    .smile;
+    assert!(matches!(
+        SabrFxDupireSurface::try_from_sections(vec![s6m_high, s1y_low]),
+        Err(FxTriangleError::InvalidInput(_))
+    ));
+
+    // 2. Wing-only calendar arbitrage: ATM total variance increases (0.5*0.15^2 = 0.01125 < 1.0*0.115^2 = 0.013225),
+    //    but steep 6M wings (large vol-of-vol) exceed flat 1Y wings in total variance.
+    let s6m_steep = SabrFxDeltaSmileSection::try_new(
+        150.0,
+        0.005,
+        0.048,
+        0.5,
+        ql_fx::SabrFxSmileParams::try_new(0.15, 1.0, 0.0, 1.60).unwrap(),
+        conv,
+    )
+    .unwrap();
+    let s1y_flat = SabrFxDeltaSmileSection::try_new(
+        150.0,
+        0.005,
+        0.048,
+        1.0,
+        ql_fx::SabrFxSmileParams::try_new(0.115, 1.0, 0.0, 0.05).unwrap(),
+        conv,
+    )
+    .unwrap();
+    assert!(matches!(
+        SabrFxDupireSurface::try_from_sections(vec![s6m_steep, s1y_flat]),
+        Err(FxTriangleError::InvalidInput(_))
+    ));
+
+    // 3. TapeVar calendar-arbitrage rejection rolls back with zero tape leaks, and valid
+    //    multi-tenor construction records zero orphan tape nodes.
+    let _guard = TapeScope::guard();
+    let a6 = TapeScope::with_active(|t| t.input(0.25));
+    let a12_bad = TapeScope::with_active(|t| t.input(0.10));
+    let a12_ok = TapeScope::with_active(|t| t.input(0.26));
+    let before = TapeScope::with_active(|t| t.len());
+
+    let mk_sec = |t_exp: f64, alpha: TapeVar| {
+        SabrFxDeltaSmileSection::try_new(
+            TapeVar::from_f64(150.0),
+            TapeVar::from_f64(0.005),
+            TapeVar::from_f64(0.048),
+            TapeVar::from_f64(t_exp),
+            ql_fx::SabrFxSmileParams::try_new(
+                alpha,
+                TapeVar::from_f64(1.0),
+                TapeVar::from_f64(-0.15),
+                TapeVar::from_f64(0.35),
+            )
+            .unwrap(),
+            conv,
+        )
+        .unwrap()
+    };
+    let s6_tv = mk_sec(0.5, a6);
+    let s12_bad_tv = mk_sec(1.0, a12_bad);
+    let s12_ok_tv = mk_sec(1.0, a12_ok);
+    let len_after_build = TapeScope::with_active(|t| t.len());
+    assert_eq!(len_after_build, before);
+
+    assert!(matches!(
+        SabrFxDupireSurface::try_from_sections(vec![s6_tv, s12_bad_tv]),
+        Err(FxTriangleError::InvalidInput(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(SabrFxDupireSurface::try_from_sections(vec![s6_tv, s12_ok_tv]).is_ok());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn test_regression_mc_extreme_vol_non_finite_output_and_quanto_log_diff() {
+    let market = realistic_eur_usd_jpy_market();
+    let expiry = 1.0;
+
+    // Build a small valid base surface and construct custom extreme-vol local-vol surfaces
+    // that pass validate_calibrated_surface (strictly positive finite local vols).
+    let base_cal = try_calibrate_fx_triangle_local_corr(
+        &market,
+        expiry,
+        &ConstantFxLocalVol::try_new(0.12).unwrap(),
+        &ConstantFxLocalVol::try_new(0.10).unwrap(),
+        &ConstantFxLocalVol::try_new(0.08).unwrap(),
+        &FxTriangleCalibrationConfig {
+            nx: 15,
+            ny: 15,
+            nz: 15,
+            nt: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Extreme local volatility (sig = 1e308 -> Inf/NaN log-state) and extreme spots
+    //    (spot = 1e300 -> x_spot = y_spot = +Inf -> Inf - K*Inf = NaN and Inf/Inf = NaN):
+    //    must return Err(FxTriangleError::NonFiniteOutput) across calls, puts, cross, quanto,
+    //    and digitals (never silently masked to 0.0 by `.simd_max(zero)`).
+    let mut extreme_vol_cal = base_cal.clone();
+    for row in &mut extreme_vol_cal.sig_x_slices {
+        row.fill(1e308);
+    }
+    for row in &mut extreme_vol_cal.sig_y_slices {
+        row.fill(1e308);
+    }
+    for row in &mut extreme_vol_cal.rho_loc_slices {
+        row.fill(0.5);
+    }
+
+    let mut overflow_spot_cal = base_cal.clone();
+    overflow_spot_cal.market.spot_x = 1e308;
+    overflow_spot_cal.market.spot_y = 1e308;
+    for row in &mut overflow_spot_cal.sig_x_slices {
+        row.fill(2.0);
+    }
+    for row in &mut overflow_spot_cal.sig_y_slices {
+        row.fill(2.0);
+    }
+
+    let payoffs = [
+        FxTrianglePayoff::CrossPairVanilla {
+            strike_z: 1.08,
+            is_call: true,
+            settle_in_pivot_c2: true,
+        },
+        FxTrianglePayoff::LegXVanilla {
+            strike: 162.0,
+            is_call: false,
+        },
+        FxTrianglePayoff::QuantoCrossBasket {
+            weight_z: 1.0,
+            weight_y: 0.0,
+            strike: 1.08,
+            is_call: true,
+            quanto_fx_rate: 150.0,
+            notional: 1.0,
+        },
+        FxTrianglePayoff::QuantoCrossBasket {
+            weight_z: 1.0,
+            weight_y: 0.0,
+            strike: 1.08,
+            is_call: false,
+            quanto_fx_rate: 150.0,
+            notional: 1.0,
+        },
+        FxTrianglePayoff::DualCurrencyCorridorDigital {
+            lower_x: 100.0,
+            upper_x: 200.0,
+            lower_y: 100.0,
+            upper_y: 200.0,
+            notional: 100.0,
+        },
+    ];
+    for (label, bad_cal) in [
+        ("extreme_vol", &extreme_vol_cal),
+        ("overflow_spot", &overflow_spot_cal),
+    ] {
+        for n_paths in [16usize, 19usize] {
+            let mc_cfg = FxTriangleMcConfig {
+                n_paths,
+                steps_per_year: 8,
+                seed: 4242,
+            };
+            for pay in &payoffs {
+                let res = try_price_fx_triangle_exotic_mc(bad_cal, pay, &mc_cfg);
+                assert!(
+                    matches!(res, Err(FxTriangleError::NonFiniteOutput)),
+                    "expected NonFiniteOutput on {label} (n_paths={n_paths}, payoff={pay:?}), got {res:?}"
+                );
+            }
+        }
+    }
+    // ADI terminal grid overflow check also returns NonFiniteOutput cleanly.
+    let adi_overflow = try_price_fx_triangle_exotic_adi(
+        &overflow_spot_cal,
+        &payoffs[2],
+        &FxTriangleAdiConfig {
+            nx: 15,
+            ny: 15,
+            nt: 4,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        adi_overflow,
+        Err(FxTriangleError::NonFiniteOutput)
+    ));
+
+    // 2. High-vol co-moving regime (sig_x = sig_y = 40, rho = 0.9999) where exp(xp) and exp(yp)
+    //    both underflow to 0.0 (so x_spot / y_spot would produce 0.0 / 0.0 = NaN), while
+    //    direct z_spot = fwd_z_t * exp(xp - yp) stays finite and matches closed-form quanto pricing.
+    let mut comoving_cal = base_cal;
+    let sig_leg = 40.0;
+    let rho_hi = 0.9999;
+    for row in &mut comoving_cal.sig_x_slices {
+        row.fill(sig_leg);
+    }
+    for row in &mut comoving_cal.sig_y_slices {
+        row.fill(sig_leg);
+    }
+    for row in &mut comoving_cal.rho_loc_slices {
+        row.fill(rho_hi);
+    }
+    let quanto_call = FxTrianglePayoff::QuantoCrossBasket {
+        weight_z: 1.0,
+        weight_y: 0.0,
+        strike: 0.95,
+        is_call: true,
+        quanto_fx_rate: 150.0,
+        notional: 1.0,
+    };
+    let mc_quanto = try_price_fx_triangle_exotic_mc(
+        &comoving_cal,
+        &quanto_call,
+        &FxTriangleMcConfig {
+            n_paths: 8_192,
+            steps_per_year: 24,
+            seed: 909,
+        },
+    )
+    .expect("direct exp(xp - yp) avoids 0/0 underflow NaN");
+    let exact_quanto = try_price_quanto_cross_vanilla_closed_form(
+        &market, expiry, sig_leg, sig_leg, rho_hi, 0.95, true, 150.0, 1.0,
+    )
+    .unwrap();
+    assert!(
+        mc_quanto.price > 10.0
+            && (mc_quanto.price - exact_quanto).abs() < 4.0 * mc_quanto.std_error + 2.0,
+        "Quanto direct exp(xp - yp) MC={} (se={}) vs exact={exact_quanto}",
+        mc_quanto.price,
+        mc_quanto.std_error
     );
 }

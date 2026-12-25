@@ -1,6 +1,6 @@
 use ql_ad::Real;
 
-const GL8_NODES: [f64; 8] = [
+pub(crate) const GL8_NODES: [f64; 8] = [
     -0.9602898564975363,
     -0.7966664774136267,
     -0.525532409916329,
@@ -10,7 +10,7 @@ const GL8_NODES: [f64; 8] = [
     0.7966664774136267,
     0.9602898564975363,
 ];
-const GL8_WEIGHTS: [f64; 8] = [
+pub(crate) const GL8_WEIGHTS: [f64; 8] = [
     0.10122853629037626,
     0.22238103445337448,
     0.31370664587788727,
@@ -285,6 +285,24 @@ pub fn bergomi_2f_smile_moments_bg<T: Real>(p: &Bergomi2FParams<T>, expiry: T) -
     let curv = s0 * (w0 * cmu * 4.0 + w0 * cxx - cxi_sq * 6.0) / (w0_sq * w0_sq * 4.0);
     (atm, skew, curv)
 }
+#[inline]
+fn bergomi_bg_strike_vol<T: Real>(a: T, s: T, c: T, forward: T, strike: T, floor: T) -> T {
+    if !(forward.val() > 0.0 && strike.val() > 0.0) {
+        return (a * f64::NAN)
+            + (s * f64::NAN)
+            + (c * f64::NAN)
+            + (forward * f64::NAN)
+            + (strike * f64::NAN);
+    }
+    let k = (strike / forward).ln();
+    let raw = a + s * k + c * k * k * 0.5;
+    if raw.val().is_nan() {
+        raw
+    } else {
+        raw.max_val(floor)
+    }
+}
+
 pub fn bergomi_2f_implied_vol_bg<T: Real>(
     p: &Bergomi2FParams<T>,
     forward: T,
@@ -292,8 +310,7 @@ pub fn bergomi_2f_implied_vol_bg<T: Real>(
     expiry: T,
 ) -> T {
     let (a, s, c) = bergomi_2f_smile_moments_bg(p, expiry);
-    let k = (strike / forward).ln();
-    (a + s * k + c * k * k * 0.5).max_val(T::from_f64(1e-8))
+    bergomi_bg_strike_vol(a, s, c, forward, strike, T::from_f64(1e-8))
 }
 
 /// Evaluates the Bergomi-Guyon 2-factor implied volatility expansion across a strip of
@@ -312,10 +329,7 @@ pub fn bergomi_2f_implied_vol_strip_bg<T: Real>(
     let floor = T::from_f64(1e-8);
     strikes
         .iter()
-        .map(|&strike| {
-            let k = (strike / forward).ln();
-            (a + s * k + c * k * k * 0.5).max_val(floor)
-        })
+        .map(|&strike| bergomi_bg_strike_vol(a, s, c, forward, strike, floor))
         .collect()
 }
 #[allow(clippy::too_many_arguments)]

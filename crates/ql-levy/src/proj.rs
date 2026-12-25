@@ -16,6 +16,7 @@
 //!   matrix exponentials).
 
 use crate::fft::radix2_fft_in_place;
+use crate::time_changed_and_sato::Cx;
 use crate::{KouJumpDiffusion, LevyModel, MertonJumpDiffusion};
 use ql_ad::Real;
 use ql_instruments::OptionType;
@@ -400,63 +401,26 @@ impl<T: Real> CtmcSvHestonBatesParams<T> {
 }
 
 // ============================================================================
-// Self-contained generic complex arithmetic, radix-2 FFT, LU & Padé [6/6] expm
+// Self-contained generic complex matrix ops, LU & Padé [6/6] expm (over Cx<T>)
 // ============================================================================
 
-#[inline]
-fn c_add<T: Real>(a: (T, T), b: (T, T)) -> (T, T) {
-    (a.0 + b.0, a.1 + b.1)
-}
-
-#[inline]
-fn c_sub<T: Real>(a: (T, T), b: (T, T)) -> (T, T) {
-    (a.0 - b.0, a.1 - b.1)
-}
-
-#[inline]
-fn c_mul<T: Real>(a: (T, T), b: (T, T)) -> (T, T) {
-    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
-}
-
-#[inline]
-fn c_scale<T: Real>(a: (T, T), s: T) -> (T, T) {
-    (a.0 * s, a.1 * s)
-}
-
-#[inline]
-fn c_div<T: Real>(a: (T, T), b: (T, T)) -> (T, T) {
-    // Smith's algorithm avoids intermediate overflow/underflow in b.0^2 + b.1^2.
-    if b.0.val().abs() >= b.1.val().abs() {
-        let r = b.1 / b.0;
-        let denom = b.0 + b.1 * r;
-        ((a.0 + a.1 * r) / denom, (a.1 - a.0 * r) / denom)
-    } else {
-        let r = b.0 / b.1;
-        let denom = b.1 + b.0 * r;
-        ((a.0 * r + a.1) / denom, (a.1 * r - a.0) / denom)
-    }
-}
-
-fn cplx_mat_mul<T: Real>(a: &[(T, T)], b: &[(T, T)], m: usize) -> Vec<(T, T)> {
-    let zero = (T::zero(), T::zero());
-    let mut out = vec![zero; m * m];
+fn cplx_mat_mul<T: Real>(a: &[Cx<T>], b: &[Cx<T>], m: usize) -> Vec<Cx<T>> {
+    let mut out = vec![Cx::zero(); m * m];
     for i in 0..m {
         let row_i = i * m;
         for k in 0..m {
             let aik = a[row_i + k];
-            if aik.0.val() == 0.0
-                && aik.1.val() == 0.0
-                && !aik.0.has_nonzero_derivative_lanes()
-                && !aik.1.has_nonzero_derivative_lanes()
+            if aik.re.val() == 0.0
+                && aik.im.val() == 0.0
+                && !aik.re.has_nonzero_derivative_lanes()
+                && !aik.im.has_nonzero_derivative_lanes()
             {
                 continue;
             }
             let row_k = k * m;
             for j in 0..m {
                 let bkj = b[row_k + j];
-                let slot = &mut out[row_i + j];
-                slot.0 += aik.0 * bkj.0 - aik.1 * bkj.1;
-                slot.1 += aik.0 * bkj.1 + aik.1 * bkj.0;
+                out[row_i + j] = out[row_i + j].add(aik.mul(bkj));
             }
         }
     }
@@ -465,17 +429,17 @@ fn cplx_mat_mul<T: Real>(a: &[(T, T)], b: &[(T, T)], m: usize) -> Vec<(T, T)> {
 
 /// Solve $Q X = P$ for $m \times m$ complex matrices using Gaussian elimination with partial pivoting.
 fn cplx_solve_multi_rhs<T: Real>(
-    q_in: &[(T, T)],
-    p_in: &[(T, T)],
+    q_in: &[Cx<T>],
+    p_in: &[Cx<T>],
     m: usize,
-) -> Result<Vec<(T, T)>, LevyProjError> {
+) -> Result<Vec<Cx<T>>, LevyProjError> {
     let mut a = q_in.to_vec();
     let mut x = p_in.to_vec();
     for col in 0..m {
         let mut pivot_row = col;
-        let mut best_mag = a[col * m + col].0.val().hypot(a[col * m + col].1.val());
+        let mut best_mag = a[col * m + col].abs_val();
         for r in (col + 1)..m {
-            let mag = a[r * m + col].0.val().hypot(a[r * m + col].1.val());
+            let mag = a[r * m + col].abs_val();
             if mag > best_mag {
                 best_mag = mag;
                 pivot_row = r;
@@ -494,22 +458,22 @@ fn cplx_solve_multi_rhs<T: Real>(
         }
         let piv = a[col * m + col];
         for r in (col + 1)..m {
-            let factor = c_div(a[r * m + col], piv);
-            a[r * m + col] = (T::zero(), T::zero());
-            if factor.0.val() == 0.0
-                && factor.1.val() == 0.0
-                && !factor.0.has_nonzero_derivative_lanes()
-                && !factor.1.has_nonzero_derivative_lanes()
+            let factor = a[r * m + col].div(piv);
+            a[r * m + col] = Cx::zero();
+            if factor.re.val() == 0.0
+                && factor.im.val() == 0.0
+                && !factor.re.has_nonzero_derivative_lanes()
+                && !factor.im.has_nonzero_derivative_lanes()
             {
                 continue;
             }
             for j in (col + 1)..m {
-                let prod = c_mul(factor, a[col * m + j]);
-                a[r * m + j] = c_sub(a[r * m + j], prod);
+                let prod = factor.mul(a[col * m + j]);
+                a[r * m + j] = a[r * m + j].sub(prod);
             }
             for j in 0..m {
-                let prod = c_mul(factor, x[col * m + j]);
-                x[r * m + j] = c_sub(x[r * m + j], prod);
+                let prod = factor.mul(x[col * m + j]);
+                x[r * m + j] = x[r * m + j].sub(prod);
             }
         }
     }
@@ -517,38 +481,38 @@ fn cplx_solve_multi_rhs<T: Real>(
         let piv = a[col * m + col];
         for k in (col + 1)..m {
             let aik = a[col * m + k];
-            if aik.0.val() == 0.0
-                && aik.1.val() == 0.0
-                && !aik.0.has_nonzero_derivative_lanes()
-                && !aik.1.has_nonzero_derivative_lanes()
+            if aik.re.val() == 0.0
+                && aik.im.val() == 0.0
+                && !aik.re.has_nonzero_derivative_lanes()
+                && !aik.im.has_nonzero_derivative_lanes()
             {
                 continue;
             }
             for j in 0..m {
-                let prod = c_mul(aik, x[k * m + j]);
-                x[col * m + j] = c_sub(x[col * m + j], prod);
+                let prod = aik.mul(x[k * m + j]);
+                x[col * m + j] = x[col * m + j].sub(prod);
             }
         }
         for j in 0..m {
-            x[col * m + j] = c_div(x[col * m + j], piv);
+            x[col * m + j] = x[col * m + j].div(piv);
         }
     }
     Ok(x)
 }
 
-/// Scaling-and-squaring diagonal `[6/6]` Padé matrix exponential $\exp(A)$ over `(T, T)`.
-pub(crate) fn cplx_mat_exp<T: Real>(a: &[(T, T)], m: usize) -> Result<Vec<(T, T)>, LevyProjError> {
+/// Scaling-and-squaring diagonal `[6/6]` Padé matrix exponential $\exp(A)$ over `Cx<T>`.
+pub(crate) fn cplx_mat_exp<T: Real>(a: &[Cx<T>], m: usize) -> Result<Vec<Cx<T>>, LevyProjError> {
     let mut norm1 = 0.0_f64;
     for j in 0..m {
         let mut col_sum = 0.0_f64;
         for i in 0..m {
             let entry = a[i * m + j];
-            if !entry.0.all_lanes_finite() || !entry.1.all_lanes_finite() {
+            if !entry.all_lanes_finite() {
                 return Err(LevyProjError::NumericalFailure(
                     "non-finite entry in CTMC matrix exponential",
                 ));
             }
-            let mag = entry.0.val().hypot(entry.1.val());
+            let mag = entry.abs_val();
             if !mag.is_finite() {
                 return Err(LevyProjError::NumericalFailure(
                     "non-finite entry in CTMC matrix exponential",
@@ -569,7 +533,10 @@ pub(crate) fn cplx_mat_exp<T: Real>(a: &[(T, T)], m: usize) -> Result<Vec<(T, T)
         ));
     }
     let scale = 0.5_f64.powi(s as i32);
-    let c: Vec<(T, T)> = a.iter().map(|&(r, im)| (r * scale, im * scale)).collect();
+    let c: Vec<Cx<T>> = a
+        .iter()
+        .map(|z| Cx::new(z.re * scale, z.im * scale))
+        .collect();
     let c2 = cplx_mat_mul(&c, &c, m);
     let c4 = cplx_mat_mul(&c2, &c2, m);
     let c6 = cplx_mat_mul(&c4, &c2, m);
@@ -583,29 +550,28 @@ pub(crate) fn cplx_mat_exp<T: Real>(a: &[(T, T)], m: usize) -> Result<Vec<(T, T)
         1.0 / 15_840.0,
         1.0 / 665_280.0,
     ];
-    let zero = (T::zero(), T::zero());
-    let mut u_even = vec![zero; m * m];
-    let mut inner_odd = vec![zero; m * m];
+    let mut u_even = vec![Cx::zero(); m * m];
+    let mut inner_odd = vec![Cx::zero(); m * m];
     for idx in 0..(m * m) {
-        u_even[idx] = (
-            c2[idx].0 * B[2] + c4[idx].0 * B[4] + c6[idx].0 * B[6],
-            c2[idx].1 * B[2] + c4[idx].1 * B[4] + c6[idx].1 * B[6],
+        u_even[idx] = Cx::new(
+            c2[idx].re * B[2] + c4[idx].re * B[4] + c6[idx].re * B[6],
+            c2[idx].im * B[2] + c4[idx].im * B[4] + c6[idx].im * B[6],
         );
-        inner_odd[idx] = (
-            c2[idx].0 * B[3] + c4[idx].0 * B[5],
-            c2[idx].1 * B[3] + c4[idx].1 * B[5],
+        inner_odd[idx] = Cx::new(
+            c2[idx].re * B[3] + c4[idx].re * B[5],
+            c2[idx].im * B[3] + c4[idx].im * B[5],
         );
     }
     for d in 0..m {
-        u_even[d * m + d].0 += T::from_f64(B[0]);
-        inner_odd[d * m + d].0 += T::from_f64(B[1]);
+        u_even[d * m + d].re += T::from_f64(B[0]);
+        inner_odd[d * m + d].re += T::from_f64(B[1]);
     }
     let u_odd = cplx_mat_mul(&c, &inner_odd, m);
-    let mut p6 = vec![zero; m * m];
-    let mut q6 = vec![zero; m * m];
+    let mut p6 = vec![Cx::zero(); m * m];
+    let mut q6 = vec![Cx::zero(); m * m];
     for idx in 0..(m * m) {
-        p6[idx] = c_add(u_even[idx], u_odd[idx]);
-        q6[idx] = c_sub(u_even[idx], u_odd[idx]);
+        p6[idx] = u_even[idx].add(u_odd[idx]);
+        q6[idx] = u_even[idx].sub(u_odd[idx]);
     }
     let mut r = cplx_solve_multi_rhs(&q6, &p6, m)?;
     for _ in 0..s {
@@ -800,10 +766,6 @@ pub(crate) fn cumulant_half_width<T: Real>(c1: T, c2: T, c4: T) -> Result<T, Lev
     })
 }
 
-fn cumulant_half_width_f64(c1: f64, c2: f64, c4: f64) -> Result<f64, LevyProjError> {
-    cumulant_half_width(c1, c2, c4)
-}
-
 /// Project characteristic-function samples $\phi_X(\omega_k)$ ($k = 0, \dots, 2K-1$) onto $K$ B-spline
 /// knots $x_j = x_{\min} + j \Delta x$.
 pub(crate) fn project_from_cf_samples<T: Real>(
@@ -889,13 +851,13 @@ pub fn project_levy_transition_density<T: Real, M: LevyModel<T>>(
         if !c1.all_lanes_finite() || !c2.all_lanes_finite() || !c4.all_lanes_finite() {
             return Err(LevyProjError::InvalidModel("invalid Levy cumulants"));
         }
-        let alpha = cumulant_half_width_f64(c1.val(), c2.val(), c4.val())?;
+        let alpha = cumulant_half_width(c1, c2, c4)?;
         if c2.val() <= 1e-18 {
             return Err(LevyProjError::InvalidModel(
                 "transition density requires strictly positive variance over dt",
             ));
         }
-        let dx = T::from_f64((2.0 * alpha) / k_basis as f64);
+        let dx = (alpha * 2.0) / k_basis as f64;
         let x_min = c1 - dx * (k_basis as f64 * 0.5);
         let n_fft = 2 * k_basis;
         let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
@@ -1171,7 +1133,8 @@ pub fn apply_proj_toeplitz_fft<T: Real>(circulant_hat: &[(T, T)], theta: &[T]) -
     }
     radix2_fft_in_place(&mut buf, false);
     for (b, &h) in buf.iter_mut().zip(circulant_hat.iter()) {
-        *b = c_mul(*b, h);
+        let p = Cx::new(b.0, b.1).mul(Cx::new(h.0, h.1));
+        *b = (p.re, p.im);
     }
     radix2_fft_in_place(&mut buf, true);
     buf.into_iter().take(k_basis).map(|(re, _)| re).collect()
@@ -1257,34 +1220,36 @@ fn price_proj_occupation_impl<T: Real, M: LevyModel<T>>(
                 "BPROJ requires strictly positive variance per step",
             ));
         }
-        let width_t =
-            cumulant_half_width_f64(c1_t.val(), c2_t.val(), c4_t.val())? + c1_t.val().abs();
-        let width_dt =
-            cumulant_half_width_f64(c1_dt.val(), c2_dt.val(), c4_dt.val())? + c1_dt.val().abs();
+        let abs_t = |x: T| if x.val() >= 0.0 { x } else { -x };
+        let width_t = cumulant_half_width(c1_t, c2_t, c4_t)? + abs_t(c1_t);
+        let width_dt = cumulant_half_width(c1_dt, c2_dt, c4_dt)? + abs_t(c1_dt);
         let h = (spec.barrier / spec.spot).ln();
         let log_k = (spec.strike / spec.spot).ln();
         let phys_alpha = width_t
-            .max(width_dt)
-            .max(2.2 * h.val().abs())
-            .max(2.2 * log_k.val().abs())
-            .max(0.6);
-        let req_alpha = 1.15 * phys_alpha;
-        let dx0 = (2.0 * req_alpha) / k_basis as f64;
+            .max_val(width_dt)
+            .max_val(abs_t(h) * 2.2)
+            .max_val(abs_t(log_k) * 2.2)
+            .max_val(T::from_f64(0.6));
+        let req_alpha = phys_alpha * 1.15;
+        let dx0 = (req_alpha * 2.0) / k_basis as f64;
+        let dx0_val = dx0.val();
 
         let n0 = k_basis / 2;
         let abs_h_val = h.val().abs();
-        let (dx, n_h_opt): (T, Option<usize>) = if abs_h_val >= dx0
-            || (abs_h_val > 1e-12 && (n0 as f64) * abs_h_val >= 0.85 * phys_alpha)
+        let (dx, n_h_opt): (T, Option<usize>) = if abs_h_val >= dx0_val
+            || (abs_h_val > 1e-12 && (n0 as f64) * abs_h_val >= 0.85 * phys_alpha.val())
         {
-            let m_h = ((abs_h_val / dx0).floor() as usize).max(1).min(k_basis / 3);
-            let abs_h = if h.val() >= 0.0 { h } else { -h };
+            let m_h = ((abs_h_val / dx0_val).floor() as usize)
+                .max(1)
+                .min(k_basis / 3);
+            let abs_h = abs_t(h);
             let n_h = if h.val() >= 0.0 { n0 + m_h } else { n0 - m_h };
             (abs_h / m_h as f64, Some(n_h))
         } else {
             // Small or zero |h| where stretching to m_h=1 would collapse outer tails:
-            // keep dx0 and split terminal/continuation quadrature at exact sub-grid h so
-            // AD barrier/spot sensitivities remain intact even when spot == barrier.
-            (T::from_f64(dx0), None)
+            // keep generic dx0 and split terminal/continuation quadrature at exact sub-grid h so
+            // AD barrier/spot/vol/expiry/strike sensitivities remain intact even when spot == barrier.
+            (dx0, None)
         };
 
         // Cap extreme outer-wing nodes beyond 75% of the half-grid using a pure grid-index radius
@@ -1608,10 +1573,10 @@ pub(crate) fn gl5_cubic_basis_weights() -> [[f64; 4]; 5] {
 
 /// Evaluate 5-point Gauss-Legendre cell-quadrature masses $\rho_p = \Delta x \, v_q \tilde{f}(z_{n, q})$
 /// and quadrature coordinates $z_{n, q}$ across the full support $n \in -2..=K$ ($5(K + 3)$ nodes).
-fn build_gl5_spline_quadrature_nodes_and_masses<T: Real>(
+pub(crate) fn build_gl5_spline_quadrature_nodes_and_masses<T: Real, B: AsRef<[T]>>(
     x_min: T,
     dx: T,
-    state_betas: &[Vec<T>],
+    state_betas: &[B],
     k_basis: usize,
 ) -> (Vec<T>, Vec<Vec<T>>) {
     let gl_phi = gl5_cubic_basis_weights();
@@ -1627,7 +1592,8 @@ fn build_gl5_spline_quadrature_nodes_and_masses<T: Real>(
     }
     let r_offsets = [-1isize, 0, 1, 2];
     let mut masses = vec![vec![T::zero(); total_pts]; state_betas.len()];
-    for (s_idx, betas) in state_betas.iter().enumerate() {
+    for (s_idx, betas_ref) in state_betas.iter().enumerate() {
+        let betas = betas_ref.as_ref();
         let row = &mut masses[s_idx];
         for cell_idx in 0..n_cells {
             let n_signed = cell_idx as isize - 2;
@@ -1876,9 +1842,11 @@ pub fn price_aproj_arithmetic_asian<T: Real, M: LevyModel<T>>(
                 evaluate_shifted_logsum_cf(&z_pts, &masses, next_x_min, d_omega, n_fft);
             let mut fft_buf = vec![(T::zero(), T::zero()); n_fft];
             for ell in 0..n_fft {
-                let prod = c_mul(phi_dx[ell], phi_y_shifted[0][ell]);
+                let prod = Cx::new(phi_dx[ell].0, phi_dx[ell].1)
+                    .mul(Cx::new(phi_y_shifted[0][ell].0, phi_y_shifted[0][ell].1))
+                    .scale(zeta_weights[ell]);
                 // Note phi_y_shifted already includes exp(-i * omega * next_x_min).
-                fft_buf[ell] = c_scale(prod, zeta_weights[ell]);
+                fft_buf[ell] = (prod.re, prod.im);
             }
             radix2_fft_in_place(&mut fft_buf, false);
             betas = fft_buf
@@ -1970,8 +1938,8 @@ pub fn price_proj_geometric_asian<T: Real, M: LevyModel<T>>(
         let c1_g = c1_dt * w1_sum;
         let c2_g = c2_dt * w2_sum;
         let c4_g = c4_dt * w4_sum;
-        let alpha = cumulant_half_width_f64(c1_g.val(), c2_g.val(), c4_g.val())?.max(0.4);
-        let dx = T::from_f64((2.0 * alpha) / k_basis as f64);
+        let alpha = cumulant_half_width(c1_g, c2_g, c4_g)?.max_val(T::from_f64(0.4));
+        let dx = (alpha * 2.0) / k_basis as f64;
         let x_min = c1_g - dx * (k_basis as f64 * 0.5);
         let n_fft = 2 * k_basis;
         let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
@@ -2139,45 +2107,61 @@ fn sv_jump_char_exponent<T: Real>(jumps: &SvJumpLevy<T>, u: T) -> (T, T) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CirCtmcFloorMode {
+    /// Smooth quadratic variance floor `(sig2 + sqrt(sig2^2 + 4*(pm^2 + mm^2) + 1e-20)) / 2`.
+    SmoothQuadratic,
+    /// Smooth double-max variance floor `max(sig2, hp*mu, -hm*mu)` with local Péclet scale.
+    SmoothMax,
+}
+
 /// Construct Kirkby's non-uniform `sinh` CIR variance grid snapped so `v_grid[s0] == v0`
-/// identically in `T: Real`, together with the conservative Lo-Skindilias $M$-matrix $\mathbf{Q}$.
-fn build_cir_sinh_ctmc_generator<T: Real>(
-    sv: &CtmcSvHestonBatesParams<T>,
+/// identically in `T: Real`, together with the conservative Lo-Skindilias $M$-matrix $\mathbf{Q}$
+/// and zero-row-sum cross-derivative stencil `corr_dv` scaled by `corr_scale`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_cir_sinh_ctmc_operators<T: Real>(
+    v0: T,
+    kappa: T,
+    theta: T,
+    xi: T,
+    corr_scale: T,
     expiry: T,
-) -> (Vec<T>, usize, Vec<T>) {
-    let m0 = sv.variance_states;
-    let v_mid = (sv.v0 + sv.theta) * 0.5;
-    let dv = sv.v0 - sv.theta;
+    variance_states: usize,
+    floor_mode: CirCtmcFloorMode,
+) -> (Vec<T>, usize, Vec<T>, Vec<T>) {
+    let m0 = variance_states;
+    let v_mid = (v0 + theta) * 0.5;
+    let dv = v0 - theta;
     // Globally C^infinity analytic gap & floor with O(v_mid) analyticity radius:
     let reg_gap = (dv * dv + v_mid * v_mid).sqrt();
     let v_hi_ref = v_mid + reg_gap * 0.25;
-    let spread = sv.xi * (v_hi_ref * expiry).sqrt() + reg_gap * 0.5;
-    let floor_v = (sv.v0 * sv.theta / v_mid) * 0.02;
+    let spread = xi * (v_hi_ref * expiry).sqrt() + reg_gap * 0.5;
+    let floor_v = (v0 * theta / v_mid) * 0.02;
     let cand_min = v_mid - spread * 3.0;
     let min_diff = cand_min - floor_v;
     let v_min = (cand_min + floor_v + (min_diff * min_diff + floor_v * floor_v).sqrt()) * 0.5;
     let v_max = v_hi_ref + spread * 4.0;
     let c_sinh = (v_max - v_min) * 0.35;
-    let d1 = asinh_smooth((v_min - sv.v0) / c_sinh);
-    let d2 = asinh_smooth((v_max - sv.v0) / c_sinh);
+    let d1 = asinh_smooth((v_min - v0) / c_sinh);
+    let d2 = asinh_smooth((v_max - v0) / c_sinh);
     let s0 = (m0 / 2).clamp(1, m0 - 2);
 
     let mut v_grid = Vec::with_capacity(m0);
     for s in 0..m0 {
         if s == s0 {
-            v_grid.push(sv.v0);
+            v_grid.push(v0);
         } else if s < s0 {
             let u = d1 * ((s0 - s) as f64 / s0 as f64);
-            v_grid.push(sv.v0 + c_sinh * u.sinh());
+            v_grid.push(v0 + c_sinh * u.sinh());
         } else {
             let u = d2 * ((s - s0) as f64 / (m0 - 1 - s0) as f64);
-            v_grid.push(sv.v0 + c_sinh * u.sinh());
+            v_grid.push(v0 + c_sinh * u.sinh());
         }
     }
 
     let mut q = vec![T::zero(); m0 * m0];
     // Left boundary s = 0 (reflecting/upwind inward drift mu_0 = kappa * (theta - v_0) > 0):
-    let mu_0 = sv.kappa * (sv.theta - v_grid[0]);
+    let mu_0 = kappa * (theta - v_grid[0]);
     if mu_0.val() > 0.0 {
         let q01 = mu_0 / (v_grid[1] - v_grid[0]);
         q[1] = q01;
@@ -2185,7 +2169,7 @@ fn build_cir_sinh_ctmc_generator<T: Real>(
     }
     // Right boundary s = m0 - 1 (inward drift mu_{m0-1} = kappa * (theta - v_{m0-1}) < 0):
     let last = m0 - 1;
-    let mu_last = sv.kappa * (sv.theta - v_grid[last]);
+    let mu_last = kappa * (theta - v_grid[last]);
     if mu_last.val() < 0.0 {
         let q_in = (-mu_last) / (v_grid[last] - v_grid[last - 1]);
         q[last * m0 + last - 1] = q_in;
@@ -2193,24 +2177,53 @@ fn build_cir_sinh_ctmc_generator<T: Real>(
     }
     // Interior C^infinity smooth Lo-Skindilias conservative rows: exact CIR first moment at every
     // state, strictly nonnegative off-diagonals, and zero Péclet-regime switching kinks for Dual2.
-    let xi2 = sv.xi * sv.xi;
+    let xi2 = xi * xi;
     for s in 1..last {
         let h_minus = v_grid[s] - v_grid[s - 1];
         let h_plus = v_grid[s + 1] - v_grid[s];
         let h_sum = h_minus + h_plus;
-        let mu = sv.kappa * (sv.theta - v_grid[s]);
+        let mu = kappa * (theta - v_grid[s]);
         let sig2 = xi2 * v_grid[s];
         let pm = h_plus * mu;
         let mm = h_minus * mu;
-        let sig2_eff =
-            (sig2 + (sig2 * sig2 + (pm * pm + mm * mm) * 4.0 + T::from_f64(1e-20)).sqrt()) * 0.5;
+        let sig2_eff = match floor_mode {
+            CirCtmcFloorMode::SmoothQuadratic => {
+                (sig2 + (sig2 * sig2 + (pm * pm + mm * mm) * 4.0 + T::from_f64(1e-20)).sqrt()) * 0.5
+            }
+            CirCtmcFloorMode::SmoothMax => {
+                let eps = (sig2 + v_mid * v_mid * 1e-4) * 1e-3 + T::from_f64(1e-14);
+                let d_req = pm + mm;
+                let req = (pm - mm + (d_req * d_req + eps * eps).sqrt()) * 0.5;
+                let d_eff = sig2 - req;
+                (sig2 + req + (d_eff * d_eff + eps * eps).sqrt()) * 0.5
+            }
+        };
         let q_down = (sig2_eff - pm) / (h_minus * h_sum);
         let q_up = (sig2_eff + mm) / (h_plus * h_sum);
         q[s * m0 + (s - 1)] = q_down;
         q[s * m0 + (s + 1)] = q_up;
         q[s * m0 + s] = -(q_down + q_up);
     }
-    (v_grid, s0, q)
+
+    let mut corr_dv = vec![T::zero(); m0 * m0];
+    let c0 = corr_scale * v_grid[0] / (v_grid[1] - v_grid[0]);
+    corr_dv[0] = -c0;
+    corr_dv[1] = c0;
+    let c_last = corr_scale * v_grid[last] / (v_grid[last] - v_grid[last - 1]);
+    corr_dv[last * m0 + last - 1] = -c_last;
+    corr_dv[last * m0 + last] = c_last;
+    for s in 1..last {
+        let hm = v_grid[s] - v_grid[s - 1];
+        let hp = v_grid[s + 1] - v_grid[s];
+        let hsum = hm + hp;
+        let scale = corr_scale * v_grid[s];
+        let d_lo = -scale * hp / (hm * hsum);
+        let d_hi = scale * hm / (hp * hsum);
+        corr_dv[s * m0 + (s - 1)] = d_lo;
+        corr_dv[s * m0 + (s + 1)] = d_hi;
+        corr_dv[s * m0 + s] = -(d_lo + d_hi);
+    }
+    (v_grid, s0, q, corr_dv)
 }
 
 /// Price a discretely monitored arithmetic Asian option under Heston or Bates jump-stochastic
@@ -2253,7 +2266,16 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
         let dx = (alpha * 2.0) / k_basis as f64;
         let half_span = dx * (k_basis as f64 * 0.5);
 
-        let (v_grid, s0, q_mat) = build_cir_sinh_ctmc_generator(sv, spec.expiry);
+        let (v_grid, s0, q_mat, corr_dv) = build_cir_sinh_ctmc_operators(
+            sv.v0,
+            sv.kappa,
+            sv.theta,
+            sv.xi,
+            sv.rho * sv.xi,
+            spec.expiry,
+            sv.variance_states,
+            CirCtmcFloorMode::SmoothQuadratic,
+        );
         let m0 = sv.variance_states;
         let one_minus_rho2 = T::one() - sv.rho * sv.rho;
 
@@ -2268,33 +2290,6 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
             let v_orth = one_minus_rho2 * v_s;
             let v_corr = (sv.rho * sv.rho) * v_s;
             v2_total.push(v_orth + v_corr);
-        }
-
-        let mut corr_dv = vec![T::zero(); m0 * m0];
-        let rho_xi = sv.rho * sv.xi;
-        {
-            let h0 = v_grid[1] - v_grid[0];
-            let c0 = rho_xi * v_grid[0] / h0;
-            corr_dv[0] = -c0;
-            corr_dv[1] = c0;
-
-            let last = m0 - 1;
-            let h_last = v_grid[last] - v_grid[last - 1];
-            let c_last = rho_xi * v_grid[last] / h_last;
-            corr_dv[last * m0 + last - 1] = -c_last;
-            corr_dv[last * m0 + last] = c_last;
-
-            for s in 1..last {
-                let hm = v_grid[s] - v_grid[s - 1];
-                let hp = v_grid[s + 1] - v_grid[s];
-                let hsum = hm + hp;
-                let scale = rho_xi * v_grid[s];
-                let d_lo = -scale * hp / (hm * hsum);
-                let d_hi = scale * hm / (hp * hsum);
-                corr_dv[s * m0 + (s - 1)] = d_lo;
-                corr_dv[s * m0 + (s + 1)] = d_hi;
-                corr_dv[s * m0 + s] = -(d_lo + d_hi);
-            }
         }
 
         // Precompute m0 x m0 complex transition characteristic matrices P(omega_ell) = exp(dt * G(omega_ell)).
@@ -2313,22 +2308,21 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
             // G_tilde remains strictly dissipative (v_grid[r] >= v_grid[0]) with damped high-omega roundoff.
             let mu0_re = (-v2_total[0] * omega2 * 0.5 + re_j) * dt;
             let mu0_im = (omega * v1[0] + im_j) * dt;
-            let exp_mu0_amp = mu0_re.exp();
-            let exp_mu0 = (exp_mu0_amp * mu0_im.cos(), exp_mu0_amp * mu0_im.sin());
-            let mut gen_dt = vec![(T::zero(), T::zero()); m0 * m0];
+            let exp_mu0 = Cx::new(mu0_re, mu0_im).exp();
+            let mut gen_dt = vec![Cx::zero(); m0 * m0];
             for r in 0..m0 {
                 for c in 0..m0 {
-                    gen_dt[r * m0 + c].0 = q_mat[r * m0 + c] * dt;
-                    gen_dt[r * m0 + c].1 = corr_dv[r * m0 + c] * (omega * dt);
+                    gen_dt[r * m0 + c] =
+                        Cx::new(q_mat[r * m0 + c] * dt, corr_dv[r * m0 + c] * (omega * dt));
                 }
                 let d_lam_re = -(v2_total[r] - v2_total[0]) * omega2 * 0.5;
                 let d_lam_im = omega * (v1[r] - v1[0]);
-                gen_dt[r * m0 + r].0 += d_lam_re * dt;
-                gen_dt[r * m0 + r].1 += d_lam_im * dt;
+                gen_dt[r * m0 + r].re += d_lam_re * dt;
+                gen_dt[r * m0 + r].im += d_lam_im * dt;
             }
             let mut p_ell = cplx_mat_exp(&gen_dt, m0)?;
             for entry in &mut p_ell {
-                *entry = c_mul(*entry, exp_mu0);
+                *entry = entry.mul(exp_mu0);
             }
             p_mats.push(p_ell);
         }
@@ -2343,11 +2337,11 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
             // Only initial variance state s0 is needed!
             let mut cf_s0 = Vec::with_capacity(n_fft);
             for p_ell in &p_mats {
-                let mut row_sum = (T::zero(), T::zero());
+                let mut row_sum = Cx::zero();
                 for c in 0..m0 {
-                    row_sum = c_add(row_sum, p_ell[s0 * m0 + c]);
+                    row_sum = row_sum.add(p_ell[s0 * m0 + c]);
                 }
-                cf_s0.push(row_sum);
+                cf_s0.push((row_sum.re, row_sum.im));
             }
             let expected_sum_1 = ((spec.rate - spec.div_yield) * dt).exp();
             let (betas_s0, diagnostics) =
@@ -2365,14 +2359,15 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
             let mut fft_buf = vec![(T::zero(), T::zero()); n_fft];
             for ell in 0..n_fft {
                 let p_ell = &p_mats[ell];
-                let mut row_sum = (T::zero(), T::zero());
+                let mut row_sum = Cx::zero();
                 for c in 0..m0 {
-                    row_sum = c_add(row_sum, p_ell[s * m0 + c]);
+                    row_sum = row_sum.add(p_ell[s * m0 + c]);
                 }
                 let omega = d_omega * ell as f64;
                 let ph = -x_min * omega;
-                let shift = (ph.cos(), ph.sin());
-                fft_buf[ell] = c_scale(c_mul(row_sum, shift), zeta_weights[ell]);
+                let shift = Cx::new(ph.cos(), ph.sin());
+                let val = row_sum.mul(shift).scale(zeta_weights[ell]);
+                fft_buf[ell] = (val.re, val.im);
             }
             radix2_fft_in_place(&mut fft_buf, false);
             state_betas.push(
@@ -2397,11 +2392,13 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
                 let mut fft_buf = vec![(T::zero(), T::zero()); n_fft];
                 for ell in 0..n_fft {
                     let p_ell = &p_mats[ell];
-                    let mut acc = (T::zero(), T::zero());
+                    let mut acc = Cx::zero();
                     for c in 0..m0 {
-                        acc = c_add(acc, c_mul(p_ell[s0 * m0 + c], phi_y_shifted[c][ell]));
+                        let py = phi_y_shifted[c][ell];
+                        acc = acc.add(p_ell[s0 * m0 + c].mul(Cx::new(py.0, py.1)));
                     }
-                    fft_buf[ell] = c_scale(acc, zeta_weights[ell]);
+                    let val = acc.scale(zeta_weights[ell]);
+                    fft_buf[ell] = (val.re, val.im);
                 }
                 radix2_fft_in_place(&mut fft_buf, false);
                 final_betas_s0 = fft_buf
@@ -2415,11 +2412,13 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
                     let mut fft_buf = vec![(T::zero(), T::zero()); n_fft];
                     for ell in 0..n_fft {
                         let p_ell = &p_mats[ell];
-                        let mut acc = (T::zero(), T::zero());
+                        let mut acc = Cx::zero();
                         for c in 0..m0 {
-                            acc = c_add(acc, c_mul(p_ell[s * m0 + c], phi_y_shifted[c][ell]));
+                            let py = phi_y_shifted[c][ell];
+                            acc = acc.add(p_ell[s * m0 + c].mul(Cx::new(py.0, py.1)));
                         }
-                        fft_buf[ell] = c_scale(acc, zeta_weights[ell]);
+                        let val = acc.scale(zeta_weights[ell]);
+                        fft_buf[ell] = (val.re, val.im);
                     }
                     radix2_fft_in_place(&mut fft_buf, false);
                     next_state_betas.push(

@@ -931,29 +931,99 @@ fn dual2_simd_parity_across_dimensions() {
     check_dual2_parity::<5>();
     check_dual2_parity::<6>();
     check_dual2_parity::<8>();
+}
 
-    // Exact 100%-finite-input overflow repro from audit #218.
-    let overflow_pow = Dual2::<2> {
-        val: 0.01,
-        d1: [-f64::from_bits(1), 1e308],
+#[test]
+fn dual2_pow_sibling_overflow_isolation_and_signed_zero_canonicalization() {
+    // 100%-finite inputs where lane 1 overflows d2[1][1] must not corrupt clean lane 0.
+    let x = Dual2::<2> {
+        val: 1e-200,
+        d1: [1.0, 1e200],
         d2: [[0.0; 2]; 2],
-    }
-    .powf(1.5);
-    let single_pow = Dual2::<1> {
-        val: 0.01,
-        d1: [-f64::from_bits(1)],
+    };
+    let p = Dual2::<2> {
+        val: 2.0,
+        d1: [0.0, 1e200],
+        d2: [[0.0; 2]; 2],
+    };
+    let got = x.pow(p);
+    let ref1 = Dual2::<1> {
+        val: 1e-200,
+        d1: [1.0],
         d2: [[0.0]],
     }
-    .powf(1.5);
-    assert_bits_eq(overflow_pow.val, single_pow.val, "d2 audit repro val");
-    assert_bits_eq(overflow_pow.d1[0], single_pow.d1[0], "d2 audit repro d1[0]");
-    assert_bits_eq(overflow_pow.d1[0], 0.0, "d2 audit repro d1[0] +0.0");
-    assert_bits_eq(
-        overflow_pow.d2[0][0],
-        single_pow.d2[0][0],
-        "d2 audit repro d2[0][0]",
-    );
-    assert_bits_eq(overflow_pow.d2[0][0], 0.0, "d2 audit repro d2[0][0] +0.0");
+    .pow(Dual2::<1>::from_value(2.0));
+    assert_bits_eq(got.val, ref1.val, "d2 pow sibling val");
+    assert_bits_eq(got.d1[0], ref1.d1[0], "d2 pow sibling d1[0]");
+    assert_bits_eq(got.d2[0][0], ref1.d2[0][0], "d2 pow sibling d2[0][0]");
+    assert_bits_eq(got.d2[0][0], 2.0, "d2 pow sibling exact d2[0][0]");
+
+    // Underflowing primal g = (1e-200)^2 = 0.0 canonicalizes fp = 0.0 (not -0.0) and d1/d2 to +0.0.
+    let z = Dual2::<1> {
+        val: 1e-200,
+        d1: [0.0],
+        d2: [[0.0]],
+    }
+    .pow(Dual2::<1>::variable(2.0, 0));
+    assert_bits_eq(z.val, 0.0, "d2 pow underflow val");
+    assert_bits_eq(z.d1[0], 0.0, "d2 pow underflow d1 +0.0");
+    assert_bits_eq(z.d2[0][0], 0.0, "d2 pow underflow d2 +0.0");
+
+    // Genuine overflow in an active entry still gets rescued via (p * ln(x)).exp().
+    let x_big = Dual2::<2> {
+        val: 1e50,
+        d1: [1e-250, 0.0],
+        d2: [[0.0; 2]; 2],
+    };
+    let p_big = Dual2::<2> {
+        val: 7.0,
+        d1: [0.0, 1e-250],
+        d2: [[0.0; 2]; 2],
+    };
+    let rescued = x_big.pow(p_big);
+    assert!(rescued.d1[0].is_finite() && rescued.d1[0] > 0.0);
+    assert!(rescued.d1[1].is_finite() && rescued.d1[1] > 0.0);
+    assert!((rescued.d1[0] / 7e50 - 1.0).abs() < 1e-12);
+    let expected_d1_1 = 1e100 * (1e50_f64).ln();
+    assert!((rescued.d1[1] / expected_d1_1 - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn dual_exp_and_exp_m1_extreme_negative_nan_lane_consistency() {
+    for val in [f64::NEG_INFINITY, -1e150, -5000.0, -800.0, -500.0] {
+        let x = Dual::<3> {
+            val,
+            d: [f64::NAN, 0.0, 1.0],
+        };
+        let e = x.exp();
+        let em1 = x.exp_m1();
+        assert!(e.d[0].is_nan(), "exp must preserve NaN lane at val={val:e}");
+        assert!(
+            em1.d[0].is_nan(),
+            "exp_m1 must preserve NaN lane at val={val:e}"
+        );
+        assert_bits_eq(e.d[1], 0.0, "exp inactive lane");
+        assert_bits_eq(em1.d[1], 0.0, "exp_m1 inactive lane");
+        assert_bits_eq(e.d[2], em1.d[2], "exp vs exp_m1 finite lane");
+    }
+
+    // Non-finite primals (+Inf, -Inf, NaN) produce identical derivative lanes for exp and exp_m1.
+    for val in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+        for seed in [
+            0.0,
+            -0.0,
+            1.0,
+            -2.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            let x = Dual::<1> { val, d: [seed] };
+            let e = x.exp();
+            let em1 = x.exp_m1();
+            assert_bits_eq(e.d[0], em1.d[0], "exp vs exp_m1 nonfinite primal");
+        }
+    }
 }
 
 fn black_scholes_call<T: Real>(s: T, k: T, r: T, t: T, vol: T) -> T {

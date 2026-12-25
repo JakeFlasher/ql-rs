@@ -224,7 +224,7 @@ pub(crate) fn cplx_log1p_over_x<T: Real>(w: Cplx<T>) -> Cplx<T> {
 
 /// Evaluates `ln(1 + x) / x` smoothly across `x = 0` for real AD scalars.
 #[inline]
-fn real_log1p_over_x<T: Real>(x: T) -> T {
+pub(crate) fn real_log1p_over_x<T: Real>(x: T) -> T {
     if x.val().abs() <= 0.01 {
         let mut p = T::from_f64(-1.0 / 16.0);
         for k in (1..16).rev() {
@@ -244,7 +244,13 @@ fn real_log1p_over_x<T: Real>(x: T) -> T {
 /// Smoothly evaluates the undisplaced/displaced-Black payer (`E[(S - K)_+]`) or receiver
 /// (`E[(K - S)_+]`) option for `dS = sigma * (1 + alpha * (S - S0)) dW` with total normal
 /// standard deviation `sig_tot` across ALL `alpha in R`, avoiding deep-OTM put-call cancellation.
-fn displaced_black_option<T: Real>(s0: T, strike: T, sig_tot: T, alpha: T, is_payer: bool) -> T {
+pub(crate) fn displaced_black_option<T: Real>(
+    s0: T,
+    strike: T,
+    sig_tot: T,
+    alpha: T,
+    is_payer: bool,
+) -> T {
     let diff = s0 - strike;
     if sig_tot.val() <= 1e-15 {
         return if is_payer {
@@ -320,7 +326,7 @@ fn displaced_black_option<T: Real>(s0: T, strike: T, sig_tot: T, alpha: T, is_pa
 /// Evaluates `(1 - exp(-x)) / x` via direct Horner arithmetic in `T: Real` so nested
 /// jets (`Jet1<Dual2>`) retain exact higher-order derivatives across `x = 0`.
 #[inline]
-fn real_decay_ratio<T: Real>(x: T) -> T {
+pub(crate) fn real_decay_ratio<T: Real>(x: T) -> T {
     if x.val().abs() <= 0.5 {
         let mut p = T::one();
         for n in (2..=25).rev() {
@@ -334,7 +340,7 @@ fn real_decay_ratio<T: Real>(x: T) -> T {
 
 /// Evaluates `(x - 1 + exp(-x)) / x^2` via direct Horner arithmetic in `T: Real`.
 #[inline]
-fn real_decay_moment2<T: Real>(x: T) -> T {
+pub(crate) fn real_decay_moment2<T: Real>(x: T) -> T {
     if x.val().abs() <= 0.5 {
         let mut p = T::one();
         for n in (3..=26).rev() {
@@ -356,12 +362,12 @@ fn cheyette_g<T: Real>(kappa: T, tau: f64) -> T {
 }
 
 /// Wrapper lifting a primal `f64` yield curve into any constant AD scalar `S: Real`.
-struct PrimalCurveRef<'a, C: YieldTermStructure<T>, T: Real> {
-    curve: &'a C,
-    _marker: std::marker::PhantomData<T>,
+pub(crate) struct PrimalCurveRef<'a, C: YieldTermStructure<T> + ?Sized, T: Real> {
+    pub(crate) curve: &'a C,
+    pub(crate) _marker: std::marker::PhantomData<T>,
 }
 
-impl<S: Real, T: Real, C: YieldTermStructure<T>> YieldTermStructure<S>
+impl<S: Real, T: Real, C: YieldTermStructure<T> + ?Sized> YieldTermStructure<S>
     for PrimalCurveRef<'_, C, T>
 {
     fn reference_date(&self) -> ql_time::Date {
@@ -380,12 +386,14 @@ impl<S: Real, T: Real, C: YieldTermStructure<T>> YieldTermStructure<S>
 
 /// Curve adapter lifting a `<T: Real>` yield curve into constant `Jet1<T>` discount factors
 /// while keeping all outer `<T: Real>` derivative lanes live.
-struct JetCurve<'a, T: Real, C: YieldTermStructure<T>> {
-    inner: &'a C,
-    _marker: std::marker::PhantomData<T>,
+pub(crate) struct JetCurve<'a, T: Real, C: YieldTermStructure<T> + ?Sized> {
+    pub(crate) inner: &'a C,
+    pub(crate) _marker: std::marker::PhantomData<T>,
 }
 
-impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<Jet1<T>> for JetCurve<'_, T, C> {
+impl<T: Real, C: YieldTermStructure<T> + ?Sized> YieldTermStructure<Jet1<T>>
+    for JetCurve<'_, T, C>
+{
     fn reference_date(&self) -> ql_time::Date {
         self.inner.reference_date()
     }
@@ -1979,7 +1987,7 @@ fn eval_grouped_model_prices<S: Real, C: YieldTermStructure<S>>(
 /// Equilibrated SVD-guarded matrix inverse returning `(A^{-1}, cond_number)` using
 /// diagonal scaling (`A = D_r * A_tilde * D_c`) so multi-scale parameter Jacobians
 /// (e.g., `sigma ~ 1e-2` alongside `skew_b ~ 1e1`) maintain O(1) column/row norms.
-fn svd_guarded_inverse(mat: &DMatrix<f64>) -> Result<(DMatrix<f64>, f64), RatesError> {
+pub(crate) fn svd_guarded_inverse(mat: &DMatrix<f64>) -> Result<(DMatrix<f64>, f64), RatesError> {
     let n = mat.nrows();
     if n == 0 || mat.ncols() != n || mat.iter().any(|v| !v.is_finite()) {
         return Err(RatesError::InvalidInput(

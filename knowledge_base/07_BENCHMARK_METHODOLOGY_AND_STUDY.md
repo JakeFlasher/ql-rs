@@ -1,6 +1,6 @@
 # Benchmark methodology
 
-The [catalogue](../crates/ql-benches/src/catalog.rs) defines 210 ordered
+The [catalogue](../crates/ql-benches/src/catalog/registry.rs) defines 210 ordered
 workloads. The [scorecard](../crates/ql-benches/BENCHMARK_RESULTS.md) records
 the results of the last published `--scale 5` run, with speedup ratios across
 all 210 distinct-implementation comparisons.
@@ -31,7 +31,7 @@ derivatives (`196`), converged `WDRO`/`EVaR` conic KKT IFT (`195`,
 Basel Endgame Pillar-1 scanning against certified interval Branch-and-Bound
 with `Dual2<8>` winner sensitivity (`199`). The published scorecard reflects
 the last explicit `--write-report` run; pass `--extended` to the CLI to execute
-the extended SOTA parity workloads.
+the 36 extended parity workloads.
 
 ## Numerical parity
 

@@ -238,10 +238,10 @@ impl<T: Real> FxTrianglePayoff<T> {
         Ok(())
     }
 
-    /// Evaluate pointwise terminal cashflow in domestic currency $C_0$ at $(X_T, Y_T)$
+    /// Evaluate pointwise terminal cashflow in domestic currency $C_0$ at $(X_T, Y_T, Z_T)$
     /// (excluding barrier status for knock-outs, handled separately).
     #[inline]
-    pub(crate) fn terminal_cashflow_c0(&self, x_spot: T, y_spot: T, y0: T) -> T {
+    pub(crate) fn terminal_cashflow_c0(&self, x_spot: T, y_spot: T, z_spot: T, y0: T) -> T {
         let zero = T::zero();
         match self {
             Self::LegXVanilla { strike, is_call } => {
@@ -314,7 +314,6 @@ impl<T: Real> FxTrianglePayoff<T> {
                 quanto_fx_rate,
                 notional,
             } => {
-                let z_spot = x_spot / y_spot;
                 let b = *weight_z * z_spot + *weight_y * (y_spot / y0);
                 let intr = if *is_call {
                     (b - *strike).max_val(zero)
@@ -370,15 +369,15 @@ impl<T: Real> FxTrianglePayoff<T> {
         )
     }
 
-    /// Convert to primal `f64` payoff (for SIMD Monte Carlo).
-    pub fn to_primal(&self) -> FxTrianglePayoff<f64> {
+    /// Map every scalar parameter of this payoff from `<T: Real>` to `<U: Real>`.
+    pub fn map_real<U: Real>(&self, mut f: impl FnMut(T) -> U) -> FxTrianglePayoff<U> {
         match self {
             Self::LegXVanilla { strike, is_call } => FxTrianglePayoff::LegXVanilla {
-                strike: strike.val(),
+                strike: f(*strike),
                 is_call: *is_call,
             },
             Self::LegYVanilla { strike, is_call } => FxTrianglePayoff::LegYVanilla {
-                strike: strike.val(),
+                strike: f(*strike),
                 is_call: *is_call,
             },
             Self::CrossPairVanilla {
@@ -386,13 +385,13 @@ impl<T: Real> FxTrianglePayoff<T> {
                 is_call,
                 settle_in_pivot_c2,
             } => FxTrianglePayoff::CrossPairVanilla {
-                strike_z: strike_z.val(),
+                strike_z: f(*strike_z),
                 is_call: *is_call,
                 settle_in_pivot_c2: *settle_in_pivot_c2,
             },
             Self::MargrabeExchange { weight_x, weight_y } => FxTrianglePayoff::MargrabeExchange {
-                weight_x: weight_x.val(),
-                weight_y: weight_y.val(),
+                weight_x: f(*weight_x),
+                weight_y: f(*weight_y),
             },
             Self::DualCurrencyRainbow {
                 kind,
@@ -404,10 +403,10 @@ impl<T: Real> FxTrianglePayoff<T> {
             } => FxTrianglePayoff::DualCurrencyRainbow {
                 kind: *kind,
                 is_call: *is_call,
-                scale_x: scale_x.val(),
-                scale_y: scale_y.val(),
-                strike: strike.val(),
-                notional: notional.val(),
+                scale_x: f(*scale_x),
+                scale_y: f(*scale_y),
+                strike: f(*strike),
+                notional: f(*notional),
             },
             Self::CompositeFxBasket {
                 weight_x,
@@ -416,11 +415,11 @@ impl<T: Real> FxTrianglePayoff<T> {
                 is_call,
                 notional,
             } => FxTrianglePayoff::CompositeFxBasket {
-                weight_x: weight_x.val(),
-                weight_y: weight_y.val(),
-                strike: strike.val(),
+                weight_x: f(*weight_x),
+                weight_y: f(*weight_y),
+                strike: f(*strike),
                 is_call: *is_call,
-                notional: notional.val(),
+                notional: f(*notional),
             },
             Self::QuantoCrossBasket {
                 weight_z,
@@ -430,12 +429,12 @@ impl<T: Real> FxTrianglePayoff<T> {
                 quanto_fx_rate,
                 notional,
             } => FxTrianglePayoff::QuantoCrossBasket {
-                weight_z: weight_z.val(),
-                weight_y: weight_y.val(),
-                strike: strike.val(),
+                weight_z: f(*weight_z),
+                weight_y: f(*weight_y),
+                strike: f(*strike),
                 is_call: *is_call,
-                quanto_fx_rate: quanto_fx_rate.val(),
-                notional: notional.val(),
+                quanto_fx_rate: f(*quanto_fx_rate),
+                notional: f(*notional),
             },
             Self::CrossPairKnockOut {
                 strike_z,
@@ -446,13 +445,13 @@ impl<T: Real> FxTrianglePayoff<T> {
                 settle_in_pivot_c2,
                 notional,
             } => FxTrianglePayoff::CrossPairKnockOut {
-                strike_z: strike_z.val(),
+                strike_z: f(*strike_z),
                 is_call: *is_call,
-                barrier_y: barrier_y.val(),
+                barrier_y: f(*barrier_y),
                 barrier_dir: *barrier_dir,
                 monitoring: monitoring.clone(),
                 settle_in_pivot_c2: *settle_in_pivot_c2,
-                notional: notional.val(),
+                notional: f(*notional),
             },
             Self::DualCurrencyCorridorDigital {
                 lower_x,
@@ -461,13 +460,18 @@ impl<T: Real> FxTrianglePayoff<T> {
                 upper_y,
                 notional,
             } => FxTrianglePayoff::DualCurrencyCorridorDigital {
-                lower_x: lower_x.val(),
-                upper_x: upper_x.val(),
-                lower_y: lower_y.val(),
-                upper_y: upper_y.val(),
-                notional: notional.val(),
+                lower_x: f(*lower_x),
+                upper_x: f(*upper_x),
+                lower_y: f(*lower_y),
+                upper_y: f(*upper_y),
+                notional: f(*notional),
             },
         }
+    }
+
+    /// Convert to primal `f64` payoff (for SIMD Monte Carlo).
+    pub fn to_primal(&self) -> FxTrianglePayoff<f64> {
+        self.map_real(|x| x.val())
     }
 }
 
@@ -906,6 +910,7 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
         let df_c0 = cal.market.df_c0(expiry);
         let fwd_x_t = cal.market.forward_x(expiry);
         let fwd_y_t = cal.market.forward_y(expiry);
+        let fwd_z_t = cal.market.forward_z(expiry);
         let y0 = cal.market.spot_y;
 
         let half_x = (-cal.x_grid[0]).max(*cal.x_grid.last().unwrap());
@@ -984,16 +989,41 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
                 }
             }
             _ => {
+                let is_quanto = matches!(payoff, FxTrianglePayoff::QuantoCrossBasket { .. });
                 for (i, &xi) in x_grid.iter().enumerate() {
                     let x_spot = fwd_x_t * xi.exp();
                     let row = i * ny;
                     for (j, &yj) in y_grid.iter().enumerate() {
-                        let y_spot = if let Some((barrier_y, _)) = cont_barrier {
-                            barrier_y * yj.exp()
+                        let (y_spot, z_spot) = if let Some((barrier_y, _)) = cont_barrier {
+                            (
+                                barrier_y * yj.exp(),
+                                if is_quanto {
+                                    (fwd_x_t / barrier_y) * (xi - yj).exp()
+                                } else {
+                                    T::zero()
+                                },
+                            )
                         } else {
-                            fwd_y_t * yj.exp()
+                            (
+                                fwd_y_t * yj.exp(),
+                                if is_quanto {
+                                    fwd_z_t * (xi - yj).exp()
+                                } else {
+                                    T::zero()
+                                },
+                            )
                         };
-                        u[row + j] = payoff.terminal_cashflow_c0(x_spot, y_spot, y0);
+                        if !x_spot.all_lanes_finite()
+                            || !y_spot.all_lanes_finite()
+                            || (is_quanto && !z_spot.all_lanes_finite())
+                        {
+                            return Err(FxTriangleError::NonFiniteOutput);
+                        }
+                        let val = payoff.terminal_cashflow_c0(x_spot, y_spot, z_spot, y0);
+                        if !val.all_lanes_finite() {
+                            return Err(FxTriangleError::NonFiniteOutput);
+                        }
+                        u[row + j] = val;
                     }
                 }
             }
@@ -1117,7 +1147,7 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
                 col_out: &mut col_out,
                 c_sc: &mut c_sc,
             };
-            adi.step_in_place(&mut u, h, FX_TRIANGLE_HV_THETA, is_rann, &mut ops);
+            adi.step_in_place_with_theta(&mut u, h, FX_TRIANGLE_HV_THETA, is_rann, &mut ops);
 
             // Re-enforce exact continuous barrier boundary & far-field forward carry on j_bar and j_far.
             if let Some((barrier_y, dir)) = cont_barrier {
@@ -1129,8 +1159,15 @@ pub fn try_price_fx_triangle_exotic_adi<T: Real>(
                 for (i, &xi) in x_grid.iter().enumerate() {
                     let x_spot = fwd_x_t * xi.exp();
                     let y_far = barrier_y * fwd_ratio_y * y_grid[j_far].exp();
+                    if !x_spot.all_lanes_finite() || !y_far.all_lanes_finite() {
+                        return Err(FxTriangleError::NonFiniteOutput);
+                    }
+                    let far_val = payoff.terminal_cashflow_c0(x_spot, y_far, T::zero(), y0);
+                    if !far_val.all_lanes_finite() {
+                        return Err(FxTriangleError::NonFiniteOutput);
+                    }
                     u[i * ny + j_bar] = T::zero();
-                    u[i * ny + j_far] = payoff.terminal_cashflow_c0(x_spot, y_far, y0);
+                    u[i * ny + j_far] = far_val;
                 }
             }
 

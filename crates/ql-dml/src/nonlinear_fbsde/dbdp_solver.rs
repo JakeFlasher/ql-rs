@@ -470,6 +470,7 @@ struct SliceNewtonCtx<'a> {
 struct SliceNewtonSolution {
     theta: Vec<f64>,
     jac: DMatrix<f64>,
+    fobj: f64,
     res_inf: f64,
     converged: bool,
     iters: usize,
@@ -616,6 +617,7 @@ fn solve_dbdp_slice_newton(
     Ok(SliceNewtonSolution {
         theta,
         jac: fj,
+        fobj,
         res_inf,
         converged,
         iters,
@@ -663,6 +665,26 @@ pub(crate) fn solve_dbdp_on_paths(
     let mut jacs = Vec::with_capacity(if capture_jacs { n_steps } else { 0 });
     let (mut max_res, mut total_iters, mut df_dz, mut z_p) =
         (0.0_f64, 0usize, vec![0.0; d], vec![0.0; d]);
+    let smooth_c2 = problem.driver.is_smooth_c2();
+    let check_slice_convergence =
+        |slice_idx: usize, sol: &SliceNewtonSolution| -> Result<(), NonlinearFbsdeError> {
+            if (capture_jacs || smooth_c2) && !sol.converged {
+                return Err(NonlinearFbsdeError::ConvergenceFailure(format!(
+                    "DBDP slice {slice_idx} Newton stationarity unconverged (res={:.3e})",
+                    sol.res_inf
+                )));
+            }
+            if !smooth_c2
+                && sol.iters == config.max_newton_iters
+                && sol.res_inf > config.newton_tol.max(1e-2) * (1.0 + sol.fobj.sqrt())
+            {
+                return Err(NonlinearFbsdeError::ConvergenceFailure(format!(
+                    "DBDP slice {slice_idx} nonsmooth Newton diverged (res={:.3e})",
+                    sol.res_inf
+                )));
+            }
+            Ok(())
+        };
 
     for k in (1..n_steps).rev() {
         let basis = SliceBasis::fit_from_coords(config.basis, &paths.coords[k], k)?;
@@ -678,18 +700,16 @@ pub(crate) fn solve_dbdp_on_paths(
             tol: config.newton_tol,
             max_iters: config.max_newton_iters,
         };
+        let slice_sol =
+            solve_dbdp_slice_newton(&nctx, &v_curr, &phi_all, &psi_all, &paths.dw[k], b_dim)?;
+        check_slice_convergence(k, &slice_sol)?;
         let SliceNewtonSolution {
             theta,
             jac,
             res_inf,
-            converged,
             iters,
-        } = solve_dbdp_slice_newton(&nctx, &v_curr, &phi_all, &psi_all, &paths.dw[k], b_dim)?;
-        if capture_jacs && !converged {
-            return Err(NonlinearFbsdeError::ConvergenceFailure(format!(
-                "DBDP IFT slice {k} Newton stationarity unconverged (res={res_inf:.3e})"
-            )));
-        }
+            ..
+        } = slice_sol;
         max_res = max_res.max(res_inf);
         total_iters += iters;
         if capture_jacs {
@@ -779,18 +799,15 @@ pub(crate) fn solve_dbdp_on_paths(
         tol: config.newton_tol,
         max_iters: config.max_newton_iters,
     };
+    let slice_sol0 = solve_dbdp_slice_newton(&nctx0, &v_curr, &phi0, &psi0, &paths.dw[0], 1 + d)?;
+    check_slice_convergence(0, &slice_sol0)?;
     let SliceNewtonSolution {
         theta: theta0,
         jac: jac0,
         res_inf: res0,
-        converged: converged0,
         iters: iters0,
-    } = solve_dbdp_slice_newton(&nctx0, &v_curr, &phi0, &psi0, &paths.dw[0], 1 + d)?;
-    if capture_jacs && !converged0 {
-        return Err(NonlinearFbsdeError::ConvergenceFailure(format!(
-            "DBDP IFT slice 0 Newton stationarity unconverged (res={res0:.3e})"
-        )));
-    }
+        ..
+    } = slice_sol0;
     if capture_jacs {
         jacs.push(jac0);
         jacs.reverse();

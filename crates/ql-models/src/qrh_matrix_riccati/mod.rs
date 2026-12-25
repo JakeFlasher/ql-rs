@@ -1,4 +1,4 @@
-//! Genuine Gatheral–Jusselin–Rosenbaum (2020) Markovian Lifted Quadratic Rough Heston (`QRH`)
+//! Gatheral–Jusselin–Rosenbaum (2020) Markovian Lifted Quadratic Rough Heston (`QRH`)
 //! Matrix-Riccati Engine.
 //!
 //! Solves the $n$-factor Markovian lifted quadratic volatility system in generic `<T: Real>`:
@@ -750,6 +750,7 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for QrhMatrixRiccatiModel<T> {
                 out.push(T::from_f64(f64::NAN));
                 continue;
             }
+            let mut all_finite = true;
             for (slot, &tag) in real_grads.iter_mut().zip(&active_tags) {
                 let g = match tag {
                     0 => grads_out.bar_a,
@@ -766,7 +767,16 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for QrhMatrixRiccatiModel<T> {
                     }
                     t => grads_out.bar_y0[(t as usize) - 8 - 2 * MAX_FACTORS],
                 };
-                *slot = rot_re * g.re - rot_im * g.im;
+                let val_g = rot_re * g.re - rot_im * g.im;
+                if !val_g.is_finite() {
+                    all_finite = false;
+                    break;
+                }
+                *slot = val_g;
+            }
+            if !all_finite {
+                out.push(T::from_f64(f64::NAN));
+                continue;
             }
             let a_k = T::lift_jet2_fn(
                 &active_inputs,

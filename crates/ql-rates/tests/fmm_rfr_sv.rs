@@ -1989,7 +1989,7 @@ fn edge_cases_zero_vov_ad_rank_deficient_psd_negative_forwards_and_curve_ift() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Adversarial Edge Regressions (Findings 1-7)
+// 9. Numerical Edge-Case Regressions
 // ---------------------------------------------------------------------------
 
 #[test]

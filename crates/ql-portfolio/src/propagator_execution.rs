@@ -609,7 +609,7 @@ fn solve_linear_system_ift<T: Real>(
 }
 
 // ============================================================================
-// Deliverable 1.2: Multi-Asset Cross-Impact Volterra Propagator (arXiv:2403.10273)
+// Multi-Asset Cross-Impact Volterra Propagator (arXiv:2403.10273)
 // ============================================================================
 
 fn kernel_dimension_and_validate<T: Real>(
@@ -1293,7 +1293,7 @@ fn solve_multi_asset_propagator_execution_inner<T: Real>(
 }
 
 // ============================================================================
-// Deliverable 1.3: Closed-Form Non-Diagonal Multi-Asset Obizhaeva-Wang (arXiv:2503.05594)
+// Closed-Form Non-Diagonal Multi-Asset Obizhaeva-Wang (arXiv:2503.05594)
 // ============================================================================
 
 /// Solves the Ackermann, Kruse & Urusov (`arXiv:2503.05594`, Cor. 3.11 & Ex. 3.12)
@@ -1569,7 +1569,7 @@ fn solve_closed_form_multi_asset_ow_inner<T: Real>(
 }
 
 // ============================================================================
-// Deliverable 1.4: Spectral Guéant-Lehalle-Fernandez-Tapia Market Making (arXiv:1105.3115)
+// Spectral Guéant-Lehalle-Fernandez-Tapia Market Making (arXiv:1105.3115)
 // ============================================================================
 
 /// Implicit Wilkinson-shift QL eigensolver (`tql2`) for a real symmetric tridiagonal

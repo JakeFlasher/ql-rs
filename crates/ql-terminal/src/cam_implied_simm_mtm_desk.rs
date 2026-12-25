@@ -1,19 +1,18 @@
 //! Cross-Asset Implied Term Structures, Dynamic SIMM v2.8 & SMRC, Option Stripper & APO-Basis,
 //! MtM-Reset XCCY & FX KIKO, LGM Risky Callable Bond & Knock-Out Swap, and Worst-Of & FVA Desk.
 //!
-//! Synthesizes all six Stage-2 institutional pipelines into a deterministic,
+//! Synthesizes all six institutional pipelines into a deterministic,
 //! scenario-sensitive, headless-printable workstation ([`CamImpliedSimmMtmDesk`] /
 //! [`CamImpliedSimmMtmSnapshot`]) powering Tab `#153`.
 
+use crate::desk_frame::{DEFAULT_REF_DATE, DeskBoxFrame};
 use crate::prelude::*;
 use crate::{ScenarioKind, finite_clamp};
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::sync::Arc;
 
-/// Default valuation date `2026-02-02` (infallible epoch day count).
-const DEFAULT_REF_DATE: Date = Date::from_days(20_486);
 const RESET_ORDER_TOL: f64 = 1e-6;
 
 /// Error type for [`CamImpliedSimmMtmDesk`] and [`CamImpliedSimmMtmSnapshot`].
@@ -341,23 +340,8 @@ impl CamImpliedSimmMtmSnapshot {
     /// Render a deterministic, box-aligned, strictly plain-ASCII institutional workstation frame.
     pub fn render_frame(&self) -> Result<String, CamImpliedSimmMtmError> {
         self.validate()?;
-        const W: usize = 96;
-        let (mut out, mut buf) = (String::with_capacity(3400), String::with_capacity(W));
-        fn sep(out: &mut String, ch: char) {
-            out.push('+');
-            out.extend(std::iter::repeat_n(ch, W - 2));
-            out.push_str("+\n");
-        }
-        fn put(out: &mut String, buf: &mut String, args: fmt::Arguments<'_>) {
-            buf.clear();
-            let _ = buf.write_fmt(args);
-            let s: String = buf.chars().take(W - 4).collect();
-            out.push_str("| ");
-            out.push_str(&s);
-            out.extend(std::iter::repeat_n(' ', (W - 4).saturating_sub(s.len())));
-            out.push_str(" |\n");
-        }
-        macro_rules! r { ($f:literal $(; $a:expr)* $(;)?) => { put(&mut out, &mut buf, format_args!($f $(, $a)*)); }; }
+        let mut frame = DeskBoxFrame::with_capacity(3400);
+        macro_rules! r { ($f:literal $(; $a:expr)* $(;)?) => { frame.put(format_args!($f $(, $a)*)); }; }
         let (y, m, d) = self.ref_date.ymd();
         let p1 = &self.cam_implied_lgm_eq_dejd;
         let p2 = &self.dyn_simm_smrc_multistate;
@@ -365,10 +349,10 @@ impl CamImpliedSimmMtmSnapshot {
         let p4 = &self.mtm_xccy_kiko_vol;
         let p5 = &self.lgm_callable_ko_digital;
         let p6 = &self.worstof_reset_fva_hedge;
-        sep(&mut out, '=');
+        frame.sep('=');
         r!("CAM-IMPLIED-TS / DYN-SIMM-SMRC / OPT-APO / MTM-XCCY-KIKO / LGM-CALL / WORSTOF | {:04}-{:02}-{:02}"; y; m; d);
         r!("SCENARIO: {:<22} |  TAB #153 LIVE METRIC: {:>+12.4}"; self.scenario.label(); self.composite_live_metric);
-        sep(&mut out, '=');
+        frame.sep('=');
         r!("[1] CAM IMPLIED TERM STRUCTURES / ANALYTIC LGM-EQ (NAT/COMP/QNT) / DEJD SKEW");
         r!("  Implied TS      | Par2Y:{:>6.3}% SwpN:{:>6.2}bp Fx1Y:{:>5.2}% Eq1Y:{:>5.2}% DfErr:{:>7.1e}";
             p1.t0_swap_par_rate_2y * 100.0; p1.swaption_normal_vol_1y2y * 1e4; p1.cam_implied_fx_vol_1y * 100.0;
@@ -376,7 +360,7 @@ impl CamImpliedSimmMtmSnapshot {
         r!("  LGM-EQ & DEJD   | Nat:{:>6.2} Cmp:{:>6.2} Qnt:{:>6.2} | Surv:{:>5.2}% Skew:{:>+5.2}%";
             p1.lgm_eq_native.price; p1.lgm_eq_composite.price; p1.lgm_eq_quanto.price;
             p1.dejd_survival_1y * 100.0; p1.dejd_credit_equity_skew * 100.0);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[2] PATHWISE DYNAMIC SIMM v2.8 / CRIF SA-CVA / SMRC CAPITAL / MULTI-STATE NPV");
         r!("  Dyn SIMM v2.8   | CallPk:{:>6.2}M MVA:{:>6.1}k | PostMVA:{:>6.1}k SACVA:{:>6.1}k ({} rec)";
             p2.simm_call.peak_expected_im * 1e-6; p2.simm_call.mva * 1e-3; p2.simm_post.mva * 1e-3;
@@ -385,7 +369,7 @@ impl CamImpliedSimmMtmSnapshot {
             p2.smrc_report.total_capital * 1e-6; p2.smrc_report.total_rwa * 1e-6;
             p2.multistate_uncoll.sum_netting_set_expected_shortfall * 1e-3;
             p2.multistate_csa.sum_netting_set_expected_shortfall * 1e-3; p2.multistate_euler_max_error);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[3] OPTION SURFACE STRIPPER / COMMODITY APO VOL SURFACE / BASIS CURVES");
         r!("  Strip -> APO    | StripIV:{:>5.2}% APOIV:{:>5.2}% ({:>4.2}x) Call:{:>6.2} N1Err:{:>7.1e}";
             p3.stripped_atm_vol_1y * 100.0; p3.apo_atm_vol_1y * 100.0; p3.apo_vol_reduction_ratio;
@@ -393,7 +377,7 @@ impl CamImpliedSimmMtmSnapshot {
         r!("  Basis Curves 1Y | BaseFwd:{:>6.2} PtBas:{:>+5.2} Outr:{:>6.2} AvgOutr:{:>6.2} Err:{:>7.1e}";
             p3.base_forward_1y; p3.basis_point_spread_1y; p3.basis_outright_price_1y;
             p3.avg_basis_outright_price_1y; p3.avg_basis_max_reprice_error);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[4] MTM-RESET XCCY BASIS / FX KIKO-KOKI DUALITY / TIME-WEIGHTED FX VOL");
         r!("  MtM-XCCY ({}p)   | DF2Y:{:>7.5} NPV:{:>+9.1} FairSpd:{:>+6.2}bp Res:{:>7.1e}";
             p4.bootstrapped_pillars; p4.foreign_xccy_df_2y; p4.mtm_swap.npv_domestic;
@@ -401,7 +385,7 @@ impl CamImpliedSimmMtmSnapshot {
         r!("  KIKO & VolWgt   | Ind:{:>6.4} Seq:{:>6.4} Dual:{:>7.1e} | Fri/Sun:{:>4.1}%/{:>4.1}% Ev:{:.1}x";
             p4.kiko_independent.price; p4.kiko_seq_ki_ko.price; p4.kiko_koki_duality_error;
             p4.fx_vol_friday * 100.0; p4.fx_vol_sunday * 100.0; p4.fx_event_variance_ratio);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[5] LGM RISKY CALLABLE BOND / BOND BASKET / KNOCK-OUT SWAP / RATE DIGITALS");
         r!("  LGM Call/Basket | Pln:{:>6.2} Cal:{:>6.2} OAS:{:>5.1}bp | Bsk:{:>7.1}k JTD:{:>7.1}k";
             p5.plain_bond.dirty_npv; p5.callable_bond.dirty_npv; p5.callable_implied_spread * 1e4;
@@ -410,7 +394,7 @@ impl CamImpliedSimmMtmSnapshot {
             p5.knockout_swap_bermudan.npv; p5.knockout_swap_bermudan.survival_probability * 100.0;
             p5.rate_digital_ibor_call.npv * 1e-3; p5.rate_digital_ibor_call.skew_adjustment_npv * 1e-3;
             p5.rate_digital_call_spread_diff);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[6] WORST-OF AUTOCALL SWAP / STRIKE-RESETTABLE / FVA / AUTO-DELTA-HEDGE");
         r!("  WorstOf & Reset | WoF:{:>+8.1}k Put:{:>6.1}k AC:{:>4.1}% | Rst1:{:>6.2} Rst3:{:>6.2}";
             p6.worstof_swap.swap_npv * 1e-3; p6.worstof_swap.downside_put_npv * 1e-3;
@@ -418,12 +402,8 @@ impl CamImpliedSimmMtmSnapshot {
         r!("  FVA & AutoHedge | FwdVol:{:>5.2}% CvxVol:{:>5.2}% | HedgePnL:{:>+7.2} ExpPnL:{:>+7.2}";
             p6.fva_straddle.fair_forward_vol * 100.0; p6.fva_vol_diff.fair_forward_vol * 100.0;
             p6.auto_hedge.terminal_pnl; p6.auto_hedge_expected_pnl);
-        sep(&mut out, '=');
-        ensure(
-            out.is_ascii(),
-            "rendered frame must be strictly plain ASCII",
-        )?;
-        Ok(out)
+        frame.sep('=');
+        frame.finish()
     }
 }
 
@@ -481,7 +461,7 @@ impl DeskEvalConfig {
     }
 }
 
-/// Headless & interactive Stage-2 CAM-Implied / Dynamic-SIMM-SMRC / MtM-XCCY-KIKO / LGM-Callable /
+/// Headless & interactive CAM-Implied / Dynamic-SIMM-SMRC / MtM-XCCY-KIKO / LGM-Callable /
 /// Worst-Of-FVA institutional workstation (Tab `#153`).
 pub struct CamImpliedSimmMtmDesk {
     dag: MultiCurvePortfolioDag,
@@ -557,7 +537,7 @@ impl CamImpliedSimmMtmDesk {
         Ok(snap)
     }
 
-    /// Evaluate an explicit [`MultiCurveMarketSnapshot`] through all six Stage-2 pipelines.
+    /// Evaluate an explicit [`MultiCurveMarketSnapshot`] through all six desk pipelines.
     pub fn evaluate_market(
         &mut self,
         market: &MultiCurveMarketSnapshot,

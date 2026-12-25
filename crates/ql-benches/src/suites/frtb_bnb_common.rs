@@ -1,4 +1,4 @@
-//! Shared MAR21/CRE54 fixtures and Category-8 interval BnB entrypoints.
+//! Shared MAR21/CRE54 fixtures and certified interval BnB entrypoints.
 
 use ql_portfolio::QccpClearingQuoteCoordinate;
 use ql_xva::{

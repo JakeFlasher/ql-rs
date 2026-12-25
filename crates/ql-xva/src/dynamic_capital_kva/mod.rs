@@ -73,7 +73,6 @@ use crate::saccr::{
 };
 use ql_ad::{Real, TapeScope};
 use ql_curves::{YieldTermStructure, ZeroCurve};
-use ql_math::inv_norm_cdf;
 use ql_models::{CrossAssetError, CrossAssetModel};
 use thiserror::Error;
 
@@ -566,12 +565,17 @@ impl<T: Real> DynamicCapitalKvaSpec<T> {
                     recovery_rate,
                     reference_rw,
                     ba_cva_hedge_correlation,
-                    ..
+                    tenor,
                 } => {
                     if !notional.all_lanes_finite() || !reference_rw.all_lanes_finite() {
                         return Err(DynamicCapitalKvaError::NonFinite(
                             "SingleNameCdsFixed".into(),
                         ));
+                    }
+                    if !MAR50_CR_TENORS.iter().any(|(tn, _)| tn == tenor) {
+                        return Err(DynamicCapitalKvaError::InvalidConfig(format!(
+                            "SingleNameCdsFixed tenor {tenor:?} must be a MAR50 credit tenor (M6, Y1, Y3, Y5, Y10)"
+                        )));
                     }
                     if notional.val() < 0.0
                         || reference_rw.val() < 0.0

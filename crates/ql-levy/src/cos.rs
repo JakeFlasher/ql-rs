@@ -2,7 +2,7 @@ use crate::{LevyModel, QlError};
 use ql_ad::Real;
 use ql_instruments::OptionType;
 
-fn coeff_put<T: Real>(a: T, b: T, n: usize, om: T) -> T {
+pub(crate) fn coeff_put<T: Real>(a: T, b: T, n: usize, om: T) -> T {
     let c = a;
     let d = b.min_val(T::zero());
     if d.val() <= c.val() {

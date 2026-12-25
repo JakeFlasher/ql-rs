@@ -4,7 +4,7 @@
 use super::*;
 
 // ===========================================================================
-// 4. Dynamic Pathwise CRE52 SA-CCR, MAR50 SA-CVA / BA-CVA, Output Floor & LEV30
+// 1. Dynamic Pathwise CRE52 SA-CCR & LEV30 Leverage Exposure Measure
 // ===========================================================================
 
 #[inline]
@@ -55,10 +55,23 @@ pub(crate) enum DynSaccrOptionMeta {
     BermudanSwaption {
         opt_idx: usize,
         berm_idx: usize,
+        first_exercise_time: f64,
         strike: f64,
         shift: f64,
         is_payer: bool,
     },
+}
+
+/// Pathwise Bermudan exercise state passed to [`eval_pathwise_cre52_saccr`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DynBermSaccrState {
+    /// Unexercised option: supervisory delta uses `next_ex_time`, while CRE52.34 IR duration
+    /// uses `swap_start` (underlying swap start time).
+    ActiveOption { next_ex_time: f64, swap_start: f64 },
+    /// Physically exercised into a vanilla swap starting at `swap_start`.
+    PhysicalSwap { swap_start: f64 },
+    /// Cash-settled or expired past final exercise date.
+    Dead,
 }
 
 #[derive(Clone, Debug)]
@@ -204,11 +217,12 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
             }
             CgXvaTradeSpec::BermudanSwaption(b) => {
                 let end = b.payment_times.last().copied().unwrap_or(0.0);
+                let first_ex = b.exercise_times.first().copied().unwrap_or(0.0);
                 let start = b
                     .swap_start_times
                     .as_ref()
                     .and_then(|v| v.first().copied())
-                    .unwrap_or_else(|| b.exercise_times.first().copied().unwrap_or(0.0));
+                    .unwrap_or(first_ex);
                 let opt_idx = n_opt_obs;
                 n_opt_obs += 1;
                 let berm_idx = berm_counter;
@@ -227,6 +241,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                     option: DynSaccrOptionMeta::BermudanSwaption {
                         opt_idx,
                         berm_idx,
+                        first_exercise_time: first_ex,
                         strike: b.fixed_rate,
                         shift: options.capital.saccr_ir_option_shift,
                         is_payer: b.is_payer,
@@ -310,7 +325,9 @@ pub(crate) fn black76_saccr_delta<T: Real>(
     let phi = if is_call { 1.0 } else { -1.0 };
     let omega = if is_bought { 1.0 } else { -1.0 };
     let st = sup_vol * expiry.max(0.0).sqrt();
-    let f = (fwd + T::from_f64(shift)).max_val(T::from_f64(1e-10));
+    let shifted = fwd + T::from_f64(shift);
+    let clamped = shifted.val() <= 1e-10;
+    let f = shifted.max_val(T::from_f64(1e-10));
     let k = (strike + shift).max(1e-10);
     if st <= 1e-15 {
         let p = if (f.val() > k) == is_call { 1.0 } else { 0.0 };
@@ -325,7 +342,11 @@ pub(crate) fn black76_saccr_delta<T: Real>(
     let d = (log_ratio + T::from_f64(0.5 * st * st)) / T::from_f64(st);
     let sd = T::from_f64(phi) * d;
     let delta = T::from_f64(omega * phi) * sd.norm_cdf();
-    let ddelta_dfwd = T::from_f64(omega / st) * sd.norm_pdf() / f;
+    let ddelta_dfwd = if clamped {
+        T::zero()
+    } else {
+        T::from_f64(omega / st) * sd.norm_pdf() / f
+    };
     (delta, ddelta_dfwd)
 }
 
@@ -361,7 +382,7 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
     exp_net: T,
     fx_spots: &[T],
     opt_fwds: &[T],
-    berm_exercised: &[Option<(usize, f64)>],
+    berm_exercised: &[Option<DynBermSaccrState>],
     need_euler: bool,
 ) -> PathwiseSaCcrEval<T> {
     let is_margined = csa.is_some() || simple_csa_threshold.is_some();
@@ -446,42 +467,23 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
             DynSaccrOptionMeta::BermudanSwaption {
                 opt_idx,
                 berm_idx,
+                first_exercise_time,
                 strike,
                 shift,
                 is_payer,
-            } => {
-                if let Some((is_ex, next_ex_or_start)) =
-                    berm_exercised.get(berm_idx).copied().flatten()
-                {
-                    if is_ex == 1 {
-                        // Already physically exercised -> live vanilla swap.
-                        (
-                            if is_payer { T::one() } else { -T::one() },
-                            T::zero(),
-                            usize::MAX,
-                            Some(0.0),
-                        )
-                    } else if is_ex == 2 {
-                        // Cash-settled or expired -> dead.
-                        continue;
-                    } else {
-                        let rem_ex = (next_ex_or_start - t_m).max(0.0);
-                        let (d, dd) = black76_saccr_delta(
-                            opt_fwds[opt_idx],
-                            strike,
-                            rem_ex,
-                            0.50,
-                            shift,
-                            is_payer,
-                            true,
-                        );
-                        (d, dd, opt_idx, Some(rem_ex))
-                    }
-                } else {
-                    let rem_ex = match tm.class {
-                        DynSaccrClassMeta::Ir { start_time, .. } => (start_time - t_m).max(0.0),
-                        _ => 0.0,
-                    };
+            } => match berm_exercised.get(berm_idx).copied().flatten() {
+                Some(DynBermSaccrState::PhysicalSwap { swap_start }) => (
+                    if is_payer { T::one() } else { -T::one() },
+                    T::zero(),
+                    usize::MAX,
+                    Some((swap_start - t_m).max(0.0)),
+                ),
+                Some(DynBermSaccrState::Dead) => continue,
+                Some(DynBermSaccrState::ActiveOption {
+                    next_ex_time,
+                    swap_start,
+                }) => {
+                    let rem_ex = (next_ex_time - t_m).max(0.0);
                     let (d, dd) = black76_saccr_delta(
                         opt_fwds[opt_idx],
                         strike,
@@ -491,9 +493,22 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
                         is_payer,
                         true,
                     );
-                    (d, dd, opt_idx, Some(rem_ex))
+                    (d, dd, opt_idx, Some((swap_start - t_m).max(0.0)))
                 }
-            }
+                None => {
+                    let rem_ex = (first_exercise_time - t_m).max(0.0);
+                    let (d, dd) = black76_saccr_delta(
+                        opt_fwds[opt_idx],
+                        strike,
+                        rem_ex,
+                        0.50,
+                        shift,
+                        is_payer,
+                        true,
+                    );
+                    (d, dd, opt_idx, None)
+                }
+            },
         };
 
         let base_scaled = tm.base_notional * T::from_f64(mf) * fx_s;
@@ -599,7 +614,8 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
         } else {
             T::one()
         };
-        (m_v, T::zero(), T::zero())
+        let d_agg = if agg.val() > 0.0 { m_v } else { T::zero() };
+        (m_v, T::zero(), d_agg)
     } else {
         let arg = exp_net / (agg * T::from_f64(1.9));
         if arg.val() > 20.0 {
@@ -945,7 +961,7 @@ pub(crate) fn clamp_threshold<T: Real>(v: T, h: T) -> T {
 }
 
 // ===========================================================================
-// 5. MAR50 SA-CVA Layout, Mapping, Evaluation, VJP & BA-CVA
+// 2. MAR50 SA-CVA Layout, Mapping, Evaluation, VJP & BA-CVA
 // ===========================================================================
 
 #[derive(Clone, Debug)]
@@ -1459,25 +1475,9 @@ pub fn build_t0_ba_cva_spec<T: Real>(
 }
 
 /// Basel CRE31/32 Vasicek ASRF IRB risk weight (`12.5 * K_IRB(pd, lgd, m_eff)`).
+#[inline]
 pub(crate) fn irb_vasicek_risk_weight<T: Real>(pd: T, lgd: T, m_eff: f64) -> T {
-    let pd_c = pd
-        .max_val(T::from_f64(1e-10))
-        .min_val(T::from_f64(1.0 - 1e-10));
-    let zpd = inv_norm_cdf(pd_c);
-    let w_rho =
-        (T::one() - (-pd_c * T::from_f64(50.0)).exp()) / T::from_f64(1.0 - (-50.0_f64).exp());
-    let rho = T::from_f64(0.12) * w_rho + T::from_f64(0.24) * (T::one() - w_rho);
-    let b_root = T::from_f64(0.11852) - pd_c.ln() * T::from_f64(0.05478);
-    let b = b_root * b_root;
-    let q_cdf_minus_pd = ((zpd + rho.sqrt() * T::from_f64(3.090232306))
-        / (T::one() - rho).max_val(T::from_f64(1e-8)).sqrt())
-    .norm_cdf()
-        - pd_c;
-    let mm = T::from_f64(m_eff.clamp(1.0, 5.0));
-    let denom = (T::one() - b * T::from_f64(1.5)).max_val(T::from_f64(1e-8));
-    let k_irb =
-        lgd * q_cdf_minus_pd * (T::one() + (mm - T::from_f64(2.5)) * b) / denom * T::from_f64(1.06);
-    k_irb * T::from_f64(12.5)
+    crate::saccr::cre31_vasicek_k_irb(pd, lgd, m_eff) * T::from_f64(12.5)
 }
 
 /// Precomputed deterministic state-to-factor IR tenor weights & LGM1F rate Jacobians, plus

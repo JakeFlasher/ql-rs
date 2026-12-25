@@ -39,6 +39,7 @@ pub mod pricing_simd;
 pub use calibration::*;
 pub use pricing_simd::*;
 
+use pricing_simd::{LscAdNum, RealAd};
 use ql_ad::{IftSystemSensitivity, Real, TapeScope};
 use ql_instruments::OptionType;
 use ql_math::PhiloxRng;
@@ -337,8 +338,7 @@ pub struct C2PchipSlice<T: Real = f64> {
 }
 
 impl<T: Real> C2PchipSlice<T> {
-    /// Construct a $C^2$ PCHIP slice from strictly increasing `x` and aligned values `y`.
-    pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, LscExoticError> {
+    fn validate_inputs(x: &[f64], y: &[T]) -> Result<(), LscExoticError> {
         let n = x.len();
         if n == 0 {
             return Err(LscExoticError::InvalidInput(
@@ -361,6 +361,12 @@ impl<T: Real> C2PchipSlice<T> {
                 "C2PchipSlice x nodes must be strictly increasing".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Construct a $C^2$ PCHIP slice from strictly increasing `x` and aligned values `y`.
+    pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, LscExoticError> {
+        Self::validate_inputs(&x, &y)?;
         let (slopes, curvatures) = compute_c2_pchip_derivatives(&x, &y);
         Ok(Self {
             x,
@@ -370,73 +376,116 @@ impl<T: Real> C2PchipSlice<T> {
         })
     }
 
-    /// Evaluate $(Q(z), Q'(z), Q''(z))$ at `z`.
-    pub fn eval_value_derivs(&self, z: T) -> (T, T, T) {
-        let n = self.x.len();
+    #[inline]
+    fn eval_interval_core(
+        x: &[f64],
+        y: &[T],
+        slopes: &[T],
+        curvatures: &[T],
+        z: T,
+        need_derivs: bool,
+    ) -> (T, T, T) {
+        let n = x.len();
         if n == 1 {
-            return (self.y[0], T::zero(), T::zero());
+            return (y[0], T::zero(), T::zero());
         }
         let zv = z.val();
-        if zv <= self.x[0] {
-            return (self.y[0], T::zero(), T::zero());
+        if zv <= x[0] {
+            return (y[0], T::zero(), T::zero());
         }
-        if zv >= self.x[n - 1] {
-            return (self.y[n - 1], T::zero(), T::zero());
+        if zv >= x[n - 1] {
+            return (y[n - 1], T::zero(), T::zero());
         }
-        let i = self
-            .x
+        let i = x
             .partition_point(|&xk| xk <= zv)
             .saturating_sub(1)
             .min(n - 2);
-        eval_quintic_hermite_interval(
+        let (val, d1, d2) = eval_quintic_hermite_ad(
+            RealAd(z),
+            x[i],
+            x[i + 1],
+            RealAd(y[i]),
+            RealAd(y[i + 1]),
+            RealAd(slopes[i]),
+            RealAd(slopes[i + 1]),
+            RealAd(curvatures[i]),
+            RealAd(curvatures[i + 1]),
+            need_derivs,
+        );
+        (val.0, d1.0, d2.0)
+    }
+
+    /// Validate and evaluate $(Q(z), Q'(z), Q''(z))$ directly on borrowed slices without cloning `x` or `y`.
+    pub(crate) fn eval_borrowed(
+        x: &[f64],
+        y: &[T],
+        z: T,
+        need_derivs: bool,
+    ) -> Result<(T, T, T), LscExoticError> {
+        Self::validate_inputs(x, y)?;
+        let n = x.len();
+        let zv = z.val();
+        if n == 1 || zv <= x[0] {
+            return Ok((y[0], T::zero(), T::zero()));
+        }
+        if zv >= x[n - 1] {
+            return Ok((y[n - 1], T::zero(), T::zero()));
+        }
+        let (slopes, curvatures) = compute_c2_pchip_derivatives(x, y);
+        Ok(Self::eval_interval_core(
+            x,
+            y,
+            &slopes,
+            &curvatures,
             z,
-            self.x[i],
-            self.x[i + 1],
-            self.y[i],
-            self.y[i + 1],
-            self.slopes[i],
-            self.slopes[i + 1],
-            self.curvatures[i],
-            self.curvatures[i + 1],
-        )
+            need_derivs,
+        ))
+    }
+
+    /// Evaluate $(Q(z), Q'(z), Q''(z))$ at `z`.
+    pub fn eval_value_derivs(&self, z: T) -> (T, T, T) {
+        Self::eval_interval_core(&self.x, &self.y, &self.slopes, &self.curvatures, z, true)
     }
 
     /// Evaluate $Q(z)$.
     #[inline]
     pub fn eval(&self, z: T) -> T {
-        self.eval_value_derivs(z).0
+        Self::eval_interval_core(&self.x, &self.y, &self.slopes, &self.curvatures, z, false).0
     }
 }
 
 /// Computes Fritsch–Carlson PCHIP slopes and bounded continuous $C^2$ knot curvatures
 /// with zero endpoint slope and curvature so flat extrapolation is globally $C^2$.
-pub(crate) fn compute_c2_pchip_derivatives<T: Real>(x: &[f64], y: &[T]) -> (Vec<T>, Vec<T>) {
+/// Shared across `<T: Real>`, `F64x8`, and `TapeVar8` via [`LscAdNum`].
+pub(crate) fn compute_c2_pchip_derivatives_ad<V: LscAdNum>(
+    x: &[f64],
+    y_at: impl Fn(usize) -> V,
+) -> (Vec<V>, Vec<V>) {
     let n = x.len();
     if n <= 1 {
-        return (vec![T::zero(); n], vec![T::zero(); n]);
+        return (vec![V::zero(); n], vec![V::zero(); n]);
     }
     let mut h = Vec::with_capacity(n - 1);
     let mut sec = Vec::with_capacity(n - 1);
     for i in 0..n - 1 {
         let hi = x[i + 1] - x[i];
         h.push(hi);
-        sec.push((y[i + 1] - y[i]) / hi);
+        sec.push((y_at(i + 1) - y_at(i)).mul_f64(1.0 / hi));
     }
-    let mut slopes = vec![T::zero(); n];
+    let mut slopes = vec![V::zero(); n];
     // Interior Fritsch-Carlson weighted harmonic mean slopes; endpoints zero for global C^2 flat tails.
     for i in 1..n - 1 {
-        let s_l = sec[i - 1];
-        let s_r = sec[i];
-        if s_l.val() * s_r.val() > 0.0 {
+        let (s_l, s_r) = (sec[i - 1], sec[i]);
+        let (sl0, sr0) = (s_l.val_lanes()[0], s_r.val_lanes()[0]);
+        if sl0 * sr0 > 0.0 {
             let w1 = 2.0 * h[i] + h[i - 1];
             let w2 = h[i] + 2.0 * h[i - 1];
-            let denom = s_r * w1 + s_l * w2;
-            if denom.val().abs() > 1e-30 {
-                let raw = (s_l * s_r * (w1 + w2)) / denom;
+            let denom = s_r.mul_f64(w1) + s_l.mul_f64(w2);
+            if denom.val_lanes()[0].abs() > 1e-30 {
+                let raw = (s_l * s_r).mul_f64(w1 + w2) / denom;
                 // Cap slope magnitude at 2.4 * min(|s_l|, |s_r|) for quintic monotonicity.
-                let lim_l = s_l * 2.4;
-                let lim_r = s_r * 2.4;
-                slopes[i] = if s_l.val() > 0.0 {
+                let (lim_l, lim_r) = (s_l.mul_f64(2.4), s_r.mul_f64(2.4));
+                slopes[i] = if sl0 > 0.0 {
                     raw.min_val(lim_l).min_val(lim_r)
                 } else {
                     raw.max_val(lim_l).max_val(lim_r)
@@ -448,82 +497,100 @@ pub(crate) fn compute_c2_pchip_derivatives<T: Real>(x: &[f64], y: &[T]) -> (Vec<
     // derivative coefficients stay non-negative on every monotone interval.
     for i in 0..n - 1 {
         let s = sec[i];
-        if s.val().abs() > 1e-30 {
+        if s.val_lanes()[0].abs() > 1e-30 {
             let sum_alpha = (slopes[i] + slopes[i + 1]) / s;
-            if sum_alpha.val() > 2.4 {
-                let scale = T::from_f64(2.4) / sum_alpha;
+            if sum_alpha.val_lanes()[0] > 2.4 {
+                let scale = V::from_f64(2.4) / sum_alpha;
                 slopes[i] *= scale;
                 slopes[i + 1] *= scale;
             }
         }
     }
-    let mut curvatures = vec![T::zero(); n];
+    let mut curvatures = vec![V::zero(); n];
     for i in 1..n - 1 {
         // Only assign interior curvature when both neighboring intervals share strict monotonicity.
-        if sec[i - 1].val() * sec[i].val() > 0.0 {
-            let d_l = (slopes[i] - slopes[i - 1]) / h[i - 1];
-            let d_r = (slopes[i + 1] - slopes[i]) / h[i];
-            let raw_c = (d_l * h[i] + d_r * h[i - 1]) / (h[i - 1] + h[i]);
-            let h_max = h[i - 1].max(h[i]);
+        if sec[i - 1].val_lanes()[0] * sec[i].val_lanes()[0] > 0.0 {
+            let d_l = (slopes[i] - slopes[i - 1]).mul_f64(1.0 / h[i - 1]);
+            let d_r = (slopes[i + 1] - slopes[i]).mul_f64(1.0 / h[i]);
+            let raw_c =
+                (d_l.mul_f64(h[i]) + d_r.mul_f64(h[i - 1])).mul_f64(1.0 / (h[i - 1] + h[i]));
             let abs_s_min = sec[i - 1].abs().min_val(sec[i].abs());
-            let c_cap = (abs_s_min * 0.4).min_val(slopes[i].abs() * 4.0) / h_max;
+            let c_cap = abs_s_min
+                .mul_f64(0.4)
+                .min_val(slopes[i].abs().mul_f64(4.0))
+                .mul_f64(1.0 / h[i - 1].max(h[i]));
             curvatures[i] = raw_c.max_val(-c_cap).min_val(c_cap);
         }
     }
     (slopes, curvatures)
 }
 
-/// Evaluates the $C^2$ quintic Hermite polynomial and its first two derivatives on $[x_0, x_1]$.
+pub(crate) fn compute_c2_pchip_derivatives<T: Real>(x: &[f64], y: &[T]) -> (Vec<T>, Vec<T>) {
+    let (slopes, curvatures) = compute_c2_pchip_derivatives_ad(x, |i| RealAd(y[i]));
+    (
+        slopes.into_iter().map(|v| v.0).collect(),
+        curvatures.into_iter().map(|v| v.0).collect(),
+    )
+}
+
+/// Evaluates the $C^2$ quintic Hermite polynomial (and optionally its first two derivatives)
+/// on $[x_0, x_1]$. Shared across `<T: Real>`, `F64x8`, and `TapeVar8` via [`LscAdNum`].
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn eval_quintic_hermite_interval<T: Real>(
-    z: T,
+pub(crate) fn eval_quintic_hermite_ad<V: LscAdNum>(
+    z: V,
     x0: f64,
     x1: f64,
-    y0: T,
-    y1: T,
-    m0: T,
-    m1: T,
-    c0: T,
-    c1: T,
-) -> (T, T, T) {
+    y0: V,
+    y1: V,
+    m0: V,
+    m1: V,
+    c0: V,
+    c1: V,
+    need_derivs: bool,
+) -> (V, V, V) {
     let h = x1 - x0;
     let inv_h = 1.0 / h;
-    let u = (z - T::from_f64(x0)) * inv_h;
+    let u = z.sub_f64(x0).mul_f64(inv_h);
     let u2 = u * u;
     let u3 = u2 * u;
     let u4 = u3 * u;
     let u5 = u4 * u;
 
-    let h01 = u3 * 10.0 - u4 * 15.0 + u5 * 6.0;
-    let h00 = T::one() - h01;
-    let h10 = u - u3 * 6.0 + u4 * 8.0 - u5 * 3.0;
-    let h11 = -u3 * 4.0 + u4 * 7.0 - u5 * 3.0;
-    let h20 = (u2 - u3 * 3.0 + u4 * 3.0 - u5) * 0.5;
-    let h21 = (u3 - u4 * 2.0 + u5) * 0.5;
+    let hm0 = m0.mul_f64(h);
+    let hm1 = m1.mul_f64(h);
+    let h2c0 = c0.mul_f64(h * h);
+    let h2c1 = c1.mul_f64(h * h);
 
-    let hm0 = m0 * h;
-    let hm1 = m1 * h;
-    let h2c0 = c0 * (h * h);
-    let h2c1 = c1 * (h * h);
-    let val = h00 * y0 + h01 * y1 + h10 * hm0 + h11 * hm1 + h20 * h2c0 + h21 * h2c1;
+    let h01 = u3.mul_f64(10.0) - u4.mul_f64(15.0) + u5.mul_f64(6.0);
+    let val = (V::one() - h01) * y0
+        + h01 * y1
+        + (u - u3.mul_f64(6.0) + u4.mul_f64(8.0) - u5.mul_f64(3.0)) * hm0
+        + (-u3.mul_f64(4.0) + u4.mul_f64(7.0) - u5.mul_f64(3.0)) * hm1
+        + (u2 - u3.mul_f64(3.0) + u4.mul_f64(3.0) - u5).mul_f64(0.5) * h2c0
+        + (u3 - u4.mul_f64(2.0) + u5).mul_f64(0.5) * h2c1;
+    if !need_derivs {
+        return (val, V::zero(), V::zero());
+    }
 
-    let dh01 = u2 * 30.0 - u3 * 60.0 + u4 * 30.0;
-    let dh00 = -dh01;
-    let dh10 = T::one() - u2 * 18.0 + u3 * 32.0 - u4 * 15.0;
-    let dh11 = -u2 * 12.0 + u3 * 28.0 - u4 * 15.0;
-    let dh20 = (u * 2.0 - u2 * 9.0 + u3 * 12.0 - u4 * 5.0) * 0.5;
-    let dh21 = (u2 * 3.0 - u3 * 8.0 + u4 * 5.0) * 0.5;
-    let d1 = (dh00 * y0 + dh01 * y1 + dh10 * hm0 + dh11 * hm1 + dh20 * h2c0 + dh21 * h2c1) * inv_h;
+    let dh01 = u2.mul_f64(30.0) - u3.mul_f64(60.0) + u4.mul_f64(30.0);
+    let d1 = (-dh01 * y0
+        + dh01 * y1
+        + (V::one() - u2.mul_f64(18.0) + u3.mul_f64(32.0) - u4.mul_f64(15.0)) * hm0
+        + (-u2.mul_f64(12.0) + u3.mul_f64(28.0) - u4.mul_f64(15.0)) * hm1
+        + (u.mul_f64(2.0) - u2.mul_f64(9.0) + u3.mul_f64(12.0) - u4.mul_f64(5.0)).mul_f64(0.5)
+            * h2c0
+        + (u2.mul_f64(3.0) - u3.mul_f64(8.0) + u4.mul_f64(5.0)).mul_f64(0.5) * h2c1)
+        .mul_f64(inv_h);
 
-    let d2h01 = u * 60.0 - u2 * 180.0 + u3 * 120.0;
-    let d2h00 = -d2h01;
-    let d2h10 = -u * 36.0 + u2 * 96.0 - u3 * 60.0;
-    let d2h11 = -u * 24.0 + u2 * 84.0 - u3 * 60.0;
-    let d2h20 = T::one() - u * 9.0 + u2 * 18.0 - u3 * 10.0;
-    let d2h21 = u * 3.0 - u2 * 12.0 + u3 * 10.0;
-    let d2 = (d2h00 * y0 + d2h01 * y1 + d2h10 * hm0 + d2h11 * hm1 + d2h20 * h2c0 + d2h21 * h2c1)
-        * (inv_h * inv_h);
+    let d2h01 = u.mul_f64(60.0) - u2.mul_f64(180.0) + u3.mul_f64(120.0);
+    let d2 = (-d2h01 * y0
+        + d2h01 * y1
+        + (-u.mul_f64(36.0) + u2.mul_f64(96.0) - u3.mul_f64(60.0)) * hm0
+        + (-u.mul_f64(24.0) + u2.mul_f64(84.0) - u3.mul_f64(60.0)) * hm1
+        + (V::one() - u.mul_f64(9.0) + u2.mul_f64(18.0) - u3.mul_f64(10.0)) * h2c0
+        + (u.mul_f64(3.0) - u2.mul_f64(12.0) + u3.mul_f64(10.0)) * h2c1)
+        .mul_f64(inv_h * inv_h);
 
     (val, d1, d2)
 }
@@ -604,6 +671,42 @@ impl<T: Real> LscSmileSurface<T> {
                         check_u(u_star)?;
                     }
                 }
+                // Static butterfly no-arbitrage check: Gatheral density factor g(t, y) > 0
+                // across diagnostic tenors and log-moneyness probes (evaluated in primal f64
+                // so validation records zero AD tape operations).
+                let (atm0, sk0, cv0, ws0) =
+                    (atm_vol.val(), skew.val(), convexity.val(), wing_scale.val());
+                let inv_w = 1.0 / ws0;
+                let check_g = |t: f64, y: f64| -> Result<(), LscExoticError> {
+                    let u = (y * inv_w).tanh();
+                    let sech2 = 1.0 - u * u;
+                    let sig = atm0 + sk0 * u + 0.5 * cv0 * u * u;
+                    let sc = sk0 + cv0 * u;
+                    let sig_y = sech2 * inv_w * sc;
+                    let sig_yy = sech2 * (inv_w * inv_w) * (cv0 * sech2 - 2.0 * u * sc);
+                    let one_m = 1.0 - y * sig_y / sig;
+                    let g = one_m * one_m + t * sig * sig_yy
+                        - 0.25 * t * t * (sig * sig_y) * (sig * sig_y);
+                    if !g.is_finite() || g <= 0.0 {
+                        return Err(LscExoticError::NoArbitrageViolation(format!(
+                            "butterfly arbitrage in ParametricSmile at t={t}, y={y}: g={g} <= 0"
+                        )));
+                    }
+                    Ok(())
+                };
+                const WING_PROBES: [f64; 13] = [
+                    -2.5, -2.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 2.5,
+                ];
+                const STD_PROBES: [f64; 8] = [-2.5, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5, 2.5];
+                for t in [0.25_f64, 1.0, 2.0] {
+                    for p in WING_PROBES {
+                        check_g(t, p * ws0)?;
+                    }
+                    let st = atm0 * t.sqrt();
+                    for p in STD_PROBES {
+                        check_g(t, p * st)?;
+                    }
+                }
             }
             Self::QuotedGrid {
                 expiries,
@@ -640,25 +743,92 @@ impl<T: Real> LscSmileSurface<T> {
                         "QuotedGrid log_moneyness must be finite and strictly increasing".into(),
                     ));
                 }
+                const SUB_FRACS: [f64; 7] = [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0];
                 for (m, row) in implied_vols.iter().enumerate() {
                     check_dim(
                         log_moneyness.len(),
                         row.len(),
                         "QuotedGrid implied_vols row",
                     )?;
+                    let tm = expiries[m];
+                    let mut w_vals = Vec::with_capacity(row.len());
                     for (g, &v) in row.iter().enumerate() {
                         if !v.all_lanes_finite() || v.val() <= 0.0 || v.val() > MAX_VOL_CAP {
                             return Err(LscExoticError::InvalidInput(format!(
                                 "QuotedGrid vol at ({m},{g}) must be finite and in (0, {MAX_VOL_CAP}]"
                             )));
                         }
+                        let w_curr = tm * v.val().powi(2);
                         if m > 0 {
                             let w_prev = expiries[m - 1] * implied_vols[m - 1][g].val().powi(2);
-                            let w_curr = expiries[m] * v.val().powi(2);
                             if w_curr <= w_prev {
                                 return Err(LscExoticError::NoArbitrageViolation(format!(
                                     "calendar variance arbitrage at expiry {m}, moneyness {g}: {w_curr} <= {w_prev}"
                                 )));
+                            }
+                        }
+                        w_vals.push(w_curr);
+                    }
+                    // Static butterfly no-arbitrage check (primal f64 only -> zero AD tape ops):
+                    // 1) Discrete Gatheral density factor g(t_m, y_g) > 0 at every quote knot
+                    //    using exact nonuniform 2nd-order finite differences (avoids the artificial
+                    //    zero-slope flat-tail clamping knee on the outermost PCHIP segments).
+                    let n_k = log_moneyness.len();
+                    for g in 0..n_k {
+                        let y = log_moneyness[g];
+                        let w = w_vals[g];
+                        let (w_y, w_yy) = if g == 0 {
+                            let h_p = log_moneyness[1] - log_moneyness[0];
+                            ((w_vals[1] - w_vals[0]) / h_p, 0.0)
+                        } else if g + 1 == n_k {
+                            let h_m = log_moneyness[n_k - 1] - log_moneyness[n_k - 2];
+                            ((w_vals[n_k - 1] - w_vals[n_k - 2]) / h_m, 0.0)
+                        } else {
+                            let h_m = log_moneyness[g] - log_moneyness[g - 1];
+                            let h_p = log_moneyness[g + 1] - log_moneyness[g];
+                            let s_m = (w_vals[g] - w_vals[g - 1]) / h_m;
+                            let s_p = (w_vals[g + 1] - w_vals[g]) / h_p;
+                            (
+                                (h_p * s_m + h_m * s_p) / (h_m + h_p),
+                                2.0 * (s_p - s_m) / (h_m + h_p),
+                            )
+                        };
+                        let g_knot = LscSmileSurface::<f64>::gatheral_dupire_denom(y, w, w_y, w_yy);
+                        if !g_knot.is_finite() || g_knot <= 0.0 {
+                            return Err(LscExoticError::NoArbitrageViolation(format!(
+                                "butterfly arbitrage in QuotedGrid at expiry {tm}, y={y}: g={g_knot} <= 0"
+                            )));
+                        }
+                    }
+                    // 2) Continuous PCHIP Gatheral density check across all interior intervals
+                    //    (excluding the two flat-tail boundary transition intervals).
+                    if n_k >= 4 {
+                        let (slopes, curvatures) =
+                            compute_c2_pchip_derivatives(log_moneyness, &w_vals);
+                        for g in 1..n_k - 2 {
+                            let (y0, y1) = (log_moneyness[g], log_moneyness[g + 1]);
+                            for frac in SUB_FRACS {
+                                let y = y0 + frac * (y1 - y0);
+                                let (w, w_y, w_yy) = eval_quintic_hermite_ad(
+                                    RealAd(y),
+                                    y0,
+                                    y1,
+                                    RealAd(w_vals[g]),
+                                    RealAd(w_vals[g + 1]),
+                                    RealAd(slopes[g]),
+                                    RealAd(slopes[g + 1]),
+                                    RealAd(curvatures[g]),
+                                    RealAd(curvatures[g + 1]),
+                                    true,
+                                );
+                                let g_val = LscSmileSurface::<f64>::gatheral_dupire_denom(
+                                    y, w.0, w_y.0, w_yy.0,
+                                );
+                                if !g_val.is_finite() || g_val <= 0.0 {
+                                    return Err(LscExoticError::NoArbitrageViolation(format!(
+                                        "butterfly arbitrage in QuotedGrid at expiry {tm}, y={y}: g={g_val} <= 0"
+                                    )));
+                                }
                             }
                         }
                     }
@@ -810,9 +980,15 @@ impl<T: Real> LscSmileSurface<T> {
                     }
                     if t <= expiries[0] {
                         let t0 = expiries[0];
-                        let s0 = Self::quoted_w_slice(expiries, log_moneyness, implied_vols, 0)?;
-                        let v0 =
-                            (s0.eval(y) / t0).max_val(T::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
+                        let (w0, _, _) = Self::eval_quoted_w_slice(
+                            expiries,
+                            log_moneyness,
+                            implied_vols,
+                            0,
+                            y,
+                            false,
+                        )?;
+                        let v0 = (w0 / t0).max_val(T::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
                         return Ok(v0.sqrt());
                     }
                     let (w, _, _, _) = self.quoted_total_variance_jet(t, y)?;
@@ -865,12 +1041,14 @@ impl<T: Real> LscSmileSurface<T> {
         })
     }
 
-    fn quoted_w_slice(
+    fn eval_quoted_w_slice(
         expiries: &[f64],
         log_moneyness: &[f64],
         implied_vols: &[Vec<T>],
         idx: usize,
-    ) -> Result<C2PchipSlice<T>, LscExoticError> {
+        y: T,
+        need_derivs: bool,
+    ) -> Result<(T, T, T), LscExoticError> {
         if expiries.len() != implied_vols.len() || idx >= expiries.len() {
             return Err(LscExoticError::InvalidInput(
                 "QuotedGrid expiries and implied_vols must be non-empty and aligned".into(),
@@ -883,7 +1061,7 @@ impl<T: Real> LscSmileSurface<T> {
             ));
         }
         let w_vals: Vec<T> = implied_vols[idx].iter().map(|&v| v * v * ti).collect();
-        C2PchipSlice::try_new(log_moneyness.to_vec(), w_vals)
+        C2PchipSlice::eval_borrowed(log_moneyness, &w_vals, y, need_derivs)
     }
 
     fn quoted_total_variance_jet(&self, t: f64, y: T) -> Result<(T, T, T, T), LscExoticError> {
@@ -902,15 +1080,21 @@ impl<T: Real> LscSmileSurface<T> {
             ));
         }
         if m_len == 1 || t <= expiries[0] {
-            let s0 = Self::quoted_w_slice(expiries, log_moneyness, implied_vols, 0)?;
-            let (w0, w0_y, w0_yy) = s0.eval_value_derivs(y);
+            let (w0, w0_y, w0_yy) =
+                Self::eval_quoted_w_slice(expiries, log_moneyness, implied_vols, 0, y, true)?;
             let scale = t / expiries[0];
             let w_t = w0 / expiries[0];
             return Ok((w0 * scale, w_t, w0_y * scale, w0_yy * scale));
         }
         if t >= expiries[m_len - 1] {
-            let s_last = Self::quoted_w_slice(expiries, log_moneyness, implied_vols, m_len - 1)?;
-            let (wl, wl_y, wl_yy) = s_last.eval_value_derivs(y);
+            let (wl, wl_y, wl_yy) = Self::eval_quoted_w_slice(
+                expiries,
+                log_moneyness,
+                implied_vols,
+                m_len - 1,
+                y,
+                true,
+            )?;
             let t_last = expiries[m_len - 1];
             let scale = t / t_last;
             return Ok((wl * scale, wl / t_last, wl_y * scale, wl_yy * scale));
@@ -925,10 +1109,10 @@ impl<T: Real> LscSmileSurface<T> {
             ));
         }
         let alpha = (t - t0) / dt;
-        let s0 = Self::quoted_w_slice(expiries, log_moneyness, implied_vols, idx)?;
-        let s1 = Self::quoted_w_slice(expiries, log_moneyness, implied_vols, idx + 1)?;
-        let (w0, w0_y, w0_yy) = s0.eval_value_derivs(y);
-        let (w1, w1_y, w1_yy) = s1.eval_value_derivs(y);
+        let (w0, w0_y, w0_yy) =
+            Self::eval_quoted_w_slice(expiries, log_moneyness, implied_vols, idx, y, true)?;
+        let (w1, w1_y, w1_yy) =
+            Self::eval_quoted_w_slice(expiries, log_moneyness, implied_vols, idx + 1, y, true)?;
         let w = w0 * (1.0 - alpha) + w1 * alpha;
         let w_t = (w1 - w0) / dt;
         let w_y = w0_y * (1.0 - alpha) + w1_y * alpha;
@@ -1015,8 +1199,14 @@ impl<T: Real> LscSmileSurface<T> {
                     if t <= expiries[0] {
                         // For t <= T_0, w(t, y) = t * v_0(y) with v_0 = PCHIP(T_0 * sigma_0^2) / T_0:
                         // exact t-cancelled variance-jet Dupire denominator.
-                        let s0 = Self::quoted_w_slice(expiries, log_moneyness, implied_vols, 0)?;
-                        let (w0, w0_y, w0_yy) = s0.eval_value_derivs(y);
+                        let (w0, w0_y, w0_yy) = Self::eval_quoted_w_slice(
+                            expiries,
+                            log_moneyness,
+                            implied_vols,
+                            0,
+                            y,
+                            true,
+                        )?;
                         let inv_t0 = 1.0 / expiries[0];
                         let v0 = (w0 * inv_t0).max_val(T::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
                         let v0_y = w0_y * inv_t0;
@@ -1313,9 +1503,13 @@ impl<T: Real> LscLocalCorrelationGrid<T> {
                 .partition_point(|&tk| tk <= t)
                 .saturating_sub(1)
                 .min(self.times.len() - 1);
-            let slice =
-                C2PchipSlice::try_new(self.strikes[idx].clone(), self.lambdas[idx].clone())?;
-            Ok(slice.eval(index_level) + self.lambda_shift)
+            let (val, _, _) = C2PchipSlice::eval_borrowed(
+                &self.strikes[idx],
+                &self.lambdas[idx],
+                index_level,
+                false,
+            )?;
+            Ok(val + self.lambda_shift)
         })
     }
 

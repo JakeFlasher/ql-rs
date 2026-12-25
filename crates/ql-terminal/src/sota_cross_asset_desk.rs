@@ -10,14 +10,12 @@
 //! headless-printable workstation ([`SotaCrossAssetDesk`] / [`SotaCrossAssetSnapshot`])
 //! powering Tab `#154` and `--desk sota-cross-asset`.
 
+use crate::ScenarioKind;
+use crate::desk_frame::{CrossAssetDeskInputs, DEFAULT_REF_DATE, DeskBoxFrame, ensure};
 use crate::prelude::*;
-use crate::{ScenarioKind, finite_clamp};
 use std::error::Error;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::sync::Arc;
-
-/// Default valuation date `2026-02-02`.
-const DEFAULT_REF_DATE: Date = Date::from_days(20_486);
 
 /// Error type for [`SotaCrossAssetDesk`] and [`SotaCrossAssetSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,10 +54,6 @@ impl_sota_from_err!(
 );
 
 type DeskResult<T> = Result<T, SotaCrossAssetDeskError>;
-
-fn ensure(ok: bool, msg: &'static str) -> DeskResult<()> {
-    if ok { Ok(()) } else { Err(msg.into()) }
-}
 
 /// Pipeline 1: Multi-currency CAM Heston SV (`FxHestonComponent` & `EqHestonComponent`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -213,29 +207,8 @@ impl SotaCrossAssetSnapshot {
     /// Render a deterministic, box-aligned, strictly plain-ASCII institutional desk frame.
     pub fn render_frame(&self) -> DeskResult<String> {
         self.validate()?;
-        const W: usize = 96;
-        let (mut out, mut buf) = (String::with_capacity(2200), String::with_capacity(W));
-        fn sep(out: &mut String, ch: char) {
-            out.push('+');
-            out.extend(std::iter::repeat_n(ch, W - 2));
-            out.push_str("+\n");
-        }
-        fn put(out: &mut String, buf: &mut String, args: fmt::Arguments<'_>) {
-            buf.clear();
-            let _ = buf.write_fmt(args);
-            debug_assert!(
-                buf.len() <= W - 4,
-                "desk row exceeded {} inner columns ({} chars): {buf}",
-                W - 4,
-                buf.len()
-            );
-            let s: String = buf.chars().take(W - 4).collect();
-            out.push_str("| ");
-            out.push_str(&s);
-            out.extend(std::iter::repeat_n(' ', (W - 4).saturating_sub(s.len())));
-            out.push_str(" |\n");
-        }
-        macro_rules! r { ($f:literal $(; $a:expr)* $(;)?) => { put(&mut out, &mut buf, format_args!($f $(, $a)*)); }; }
+        let mut frame = DeskBoxFrame::with_capacity(2200);
+        macro_rules! r { ($f:literal $(; $a:expr)* $(;)?) => { frame.put(format_args!($f $(, $a)*)); }; }
         let (y, m, d) = self.ref_date.ymd();
         let p1 = self.cam_heston_sv;
         let p2 = self.svj_pide;
@@ -244,91 +217,40 @@ impl SotaCrossAssetSnapshot {
         let p5 = self.storage_swing_2f;
         let p6 = self.xva_csa_wwr_predeal;
 
-        sep(&mut out, '=');
+        frame.sep('=');
         r!("SOTA CROSS-ASSET DESK: CAM-SV / SVJ-PIDE / 3F-PRDC / SSRD-FMM / 2F-GAS / XVA | {:04}-{:02}-{:02}"; y; m; d);
         r!("SCENARIO: {:<22} |  TAB #154 LIVE METRIC: {:>+12.4}"; self.scenario.label(); self.composite_live_metric);
-        sep(&mut out, '=');
+        frame.sep('=');
         r!("[1] MULTI-CURRENCY CAM HESTON SV (GO AFFINE-RICCATI + CERTIFIED COS)");
         r!("  FX & EQ Heston  | Fx1Y:{:>7.4} (IV:{:>5.2}%) | Nat:{:>6.2} Cmp:{:>6.2} Qnt:{:>6.2} QAdj:{:>6.4}";
             p1.fx_heston_call_1y; p1.fx_heston_iv_atm_1y * 100.0; p1.eq_native_call_1y;
             p1.eq_composite_call_1y; p1.eq_quanto_call_1y; p1.eq_quanto_adj);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[2] 2D BATES/KOU SVJ ADI-PIDE (SALMI-TOIVANEN LCP & JUMP-OVERSHOOT BARRIERS)");
         r!("  Bates & Kou SVJ | EuroPut:{:>6.3} AmerPut:{:>6.3} EEP:{:>6.3} | KouDOCall:{:>6.3}";
             p2.bates_euro_put; p2.bates_amer_put; p2.early_exercise_premium; p2.kou_down_out_call);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[3] 3F HYBRID XCCY CALLABLE PRDC / XCCY BERMUDAN / 3D FX HESTON-SLV TARF");
         r!("  3F Hybrid & SLV | PRDC:{:>7.3} XccyBerm:{:>7.3} | SlvTarf:{:>+7.4} FpMassErr:{:>7.1e}";
             p3.prdc_3f_adi_npv; p3.xccy_bermudan_npv; p3.fx_slv_tarf_npv; p3.fx_slv_mass_err);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[4] 2F SSRD CALLABLE BOND (IFT OAS) / MULTI-CURVE FMM RFR SV / DATED JY 3F LPI");
         r!("  SSRD Bond & OAS | Dirty:{:>7.3} CallVal:{:>6.3} OAS:{:>+6.1}bp OAD:{:>5.2}";
             p4.ssrd_callable_dirty; p4.ssrd_call_option_val; p4.ssrd_oas_bps; p4.ssrd_oad);
         r!("  FMM SV & JY 3F  | RfrCap:{:>6.3} RfrSwp:{:>6.3} | Jy3fLpiNpv:{:>+7.3}";
             p4.fmm_rfr_caplet; p4.fmm_rfr_swaption; p4.jy3f_lpi_npv);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[5] 2F SEASONAL SCHWARTZ-SMITH GAS STORAGE & MULTI-EXERCISE SWING HV-ADI");
         r!("  2F Gas & Swing  | Storage:{:>6.3} (Extrinsic:{:>6.3}) | SwingCall:{:>6.3}";
             p5.storage_2f_total; p5.storage_2f_extrinsic; p5.swing_2f_total);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[6] MPoR-CSA ColVA / CrLGM1F WWR / SA-CCR KVA / PRE-DEAL XVA & KKT COMPRESSION");
         r!("  XVA & Pre-Deal  | TotXVA:{:>+7.3} CVA:{:>6.3} ColVA:{:>+6.3} KVA:{:>6.3} dXVA:{:>+6.3}";
             p6.total_xva; p6.cva_wwr; p6.colva; p6.kva_saccr; p6.predeal_delta_xva);
         r!("  Euler & KKT-IFT | KktSave:{:>6.3} | EulerConsErr:{:>7.1e}";
             p6.kkt_compression_savings; p6.euler_conservation_err);
-        sep(&mut out, '=');
-        Ok(out)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct DeskInputs {
-    ref_date: Date,
-    r_dom: f64,
-    r_for: f64,
-    eq_spot: f64,
-    eq_vol: f64,
-    fx_spot: f64,
-    fx_vol: f64,
-    credit_hazard: f64,
-    infl_rate: f64,
-    gas_level: f64,
-    fast_mode: bool,
-}
-
-impl DeskInputs {
-    fn from_scenario(ref_date: Date, scenario: ScenarioKind, fast_mode: bool) -> Self {
-        let (dr, df, eq_s, eq_v, fx_s, fx_v, haz, inf, gas) = match scenario {
-            ScenarioKind::Normal => (0.042, 0.022, 100.0, 0.20, 1.15, 0.12, 0.018, 0.024, 3.20),
-            ScenarioKind::RatesPlus50Bp => {
-                (0.047, 0.025, 99.0, 0.21, 1.16, 0.125, 0.019, 0.026, 3.25)
-            }
-            ScenarioKind::CurveInversion => {
-                (0.052, 0.030, 96.0, 0.23, 1.13, 0.135, 0.024, 0.021, 3.05)
-            }
-            ScenarioKind::EquityCrashMinus15Pct => {
-                (0.038, 0.020, 85.0, 0.32, 1.09, 0.165, 0.030, 0.020, 2.95)
-            }
-            ScenarioKind::CreditWideningPlus100Bp => {
-                (0.041, 0.021, 93.0, 0.26, 1.12, 0.145, 0.032, 0.023, 3.10)
-            }
-            ScenarioKind::StagflationPlus150Bp => {
-                (0.057, 0.031, 90.0, 0.28, 1.18, 0.155, 0.027, 0.039, 3.85)
-            }
-        };
-        Self {
-            ref_date,
-            r_dom: dr,
-            r_for: df,
-            eq_spot: eq_s,
-            eq_vol: eq_v,
-            fx_spot: fx_s,
-            fx_vol: fx_v,
-            credit_hazard: haz,
-            infl_rate: inf,
-            gas_level: gas,
-            fast_mode,
-        }
+        frame.sep('=');
+        frame.finish()
     }
 }
 
@@ -375,7 +297,7 @@ impl SotaCrossAssetDesk {
     }
 
     pub fn evaluate(&self) -> DeskResult<SotaCrossAssetSnapshot> {
-        let inp = DeskInputs::from_scenario(self.ref_date, self.scenario, false);
+        let inp = CrossAssetDeskInputs::from_scenario(self.ref_date, self.scenario, false);
         eval_sota_desk(self.scenario, &inp)
     }
 
@@ -384,7 +306,10 @@ impl SotaCrossAssetDesk {
     }
 }
 
-fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCrossAssetSnapshot> {
+fn eval_sota_desk(
+    scenario: ScenarioKind,
+    inp: &CrossAssetDeskInputs,
+) -> DeskResult<SotaCrossAssetSnapshot> {
     let as_of = inp.ref_date;
     let dc = DayCounter::Act365Fixed;
     let cal = Arc::new(BitsetCalendar::null_calendar());
@@ -1106,46 +1031,12 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
 
 /// Fast, deterministic live-metric evaluator for Workstation Tab `#154`.
 pub fn sota_cross_asset_desk_live_metric(market: &MarketSnapshot, credit_bump: f64) -> f64 {
-    let fc = finite_clamp;
-    let ref_date = match (Date::from_ymd(1975, 1, 1), Date::from_ymd(2140, 1, 1)) {
-        (Ok(lo), Ok(hi)) if (lo..=hi).contains(&market.ref_date) => market.ref_date,
-        _ => DEFAULT_REF_DATE,
-    };
-    let ois0 = fc(market.ois_quotes[0], 0.005, 0.18, 0.020);
-    let ois1 = fc(market.ois_quotes[1], 0.005, 0.18, 0.021);
-    let ois2 = fc(market.ois_quotes[2], 0.005, 0.18, 0.022);
-    let fwd0 = fc(market.fwd_quotes[0], 0.005, 0.18, 0.025);
-    let r_dom = (0.45 * ois0 + 0.35 * ois1 + 0.20 * ois2).clamp(0.005, 0.18);
-    let curve_slope = ois2 - ois0;
-    let basis = (fwd0 - ois0).clamp(-0.02, 0.05);
-    let r_for = (0.60 * r_dom + 0.35 * curve_slope - 0.25 * basis).clamp(0.003, 0.15);
-    let eq_spot = fc(market.eq_spot, 20.0, 5_000.0, 100.0);
-    let eq_vol_spot = fc(market.eq_vol, 0.06, 0.80, 0.20);
-    let heston_vol = fc(
-        market.heston_params.v0,
-        1e-4,
-        0.64,
-        eq_vol_spot * eq_vol_spot,
-    )
-    .sqrt();
-    let eq_vol = (0.5 * eq_vol_spot + 0.5 * heston_vol).clamp(0.06, 0.80);
-    let cb = fc(credit_bump, -0.010, 0.15, 0.0);
-    let infl_rate = market
-        .inflation_quotes
-        .first()
-        .map_or(0.024, |&(_, q)| fc(q, 0.004, 0.10, 0.024));
-    let inp = DeskInputs {
-        ref_date,
-        r_dom,
-        r_for,
-        eq_spot,
-        eq_vol,
-        fx_spot: (1.15 + 0.001 * (eq_spot - 100.0)).clamp(0.6, 2.2),
-        fx_vol: (0.12 + 0.15 * (eq_vol - 0.20) + 0.30 * cb.max(0.0)).clamp(0.05, 0.45),
-        credit_hazard: (0.018 + cb).clamp(0.003, 0.18),
-        infl_rate,
-        gas_level: (3.20 * (1.0 + 8.0 * (infl_rate - 0.024))).clamp(1.5, 8.0),
-        fast_mode: true,
-    };
+    let inp = CrossAssetDeskInputs::from_live_market(
+        market,
+        credit_bump,
+        [0.020, 0.021, 0.022, 0.025],
+        false,
+        true,
+    );
     eval_sota_desk(ScenarioKind::Normal, &inp).map_or(0.0, |s| s.composite_live_metric)
 }

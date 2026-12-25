@@ -241,8 +241,7 @@ impl ForwardSdeSpec {
         if !ok {
             return Err(fbsde_invalid("invalid forward SDE parameters"));
         }
-        let chol = cholesky_lower_typed(self.corr())
-            .map_err(|_| NonlinearFbsdeError::NotPositiveDefinite("forward SDE corr"))?;
+        let chol = validate_and_factor_corr_f64(self.corr(), d, "forward SDE corr")?;
         let vols = self.vols();
         let mut sigma0 = vec![vec![0.0_f64; d]; d];
         for i in 0..d {
@@ -281,6 +280,52 @@ impl ForwardSdeSpec {
     }
 }
 
+pub(crate) fn validate_and_factor_corr_f64(
+    corr: &[Vec<f64>],
+    d: usize,
+    ctx: &'static str,
+) -> Result<Vec<Vec<f64>>, NonlinearFbsdeError> {
+    if corr.len() != d || corr.iter().any(|row| row.len() != d) {
+        return Err(fbsde_invalid(format!("{ctx}: correlation must be square")));
+    }
+    for i in 0..d {
+        let diag = corr[i][i];
+        if !diag.is_finite() || (diag - 1.0).abs() > 1e-12 {
+            return Err(fbsde_invalid(format!(
+                "{ctx}: correlation diagonal must be finite and equal to 1"
+            )));
+        }
+        for j in (i + 1)..d {
+            let cij = corr[i][j];
+            let cji = corr[j][i];
+            if !cij.is_finite() || !cji.is_finite() || (cij - cji).abs() > 1e-10 {
+                return Err(fbsde_invalid(format!(
+                    "{ctx}: correlation entries must be finite and symmetric"
+                )));
+            }
+        }
+    }
+    let mut sym = vec![vec![1.0_f64; d]; d];
+    for i in 0..d {
+        for j in (i + 1)..d {
+            let avg = 0.5 * (corr[i][j] + corr[j][i]);
+            sym[i][j] = avg;
+            sym[j][i] = avg;
+        }
+    }
+    cholesky_lower_typed(&sym).map_err(|_| NonlinearFbsdeError::NotPositiveDefinite(ctx))
+}
+
+#[inline]
+pub(crate) fn ou_diffusion_scale(kappa: f64, dt: f64) -> f64 {
+    let t = 2.0 * kappa * dt;
+    if t <= 1e-12 {
+        1.0
+    } else {
+        (-(-t).exp_m1() / t).sqrt()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_forward_state_f64(
     sde: &ForwardSdeSpec,
@@ -310,12 +355,7 @@ pub(crate) fn step_forward_state_f64(
                 long_run_mean: m,
                 ..
             } => {
-                let t = 2.0 * k[i] * dt;
-                let ds = if t <= 1e-12 {
-                    1.0
-                } else {
-                    (-(-t).exp_m1() / t).sqrt()
-                };
+                let ds = ou_diffusion_scale(k[i], dt);
                 s_n[i] = m[i] + (s_c[i] - m[i]) * (-k[i] * dt).exp() + ds * diff;
                 x_n[i] = s_n[i] - anc[i];
             }

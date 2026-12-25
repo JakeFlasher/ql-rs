@@ -15,7 +15,8 @@ pub use super::tclp_cir::{
 use super::{
     CgmyCir, CgmySato, CirClockParams, Cx, KouCir, MomentCertifiedCosConfig, NigCir, NigSato,
     NormalInverseGaussian, SatoProcess, TimeChangedLevy, TimeChangedSatoError, VgCir, VgSato,
-    cholesky_solve, cos_price_strip_from_cf, lu_factor, lu_solve_transpose_vec, lu_solve_vec,
+    cholesky_factor_scaled_spd, cholesky_solve, cholesky_solve_from_factor,
+    cos_price_strip_from_cf, lu_factor, lu_solve_transpose_vec, lu_solve_vec,
     try_cos_sato_price_strip_simd, try_cos_tclp_price_strip_simd,
 };
 use crate::{BlackScholesLevy, CgmyProcess, KouJumpDiffusion, LevyModel, VarianceGamma};
@@ -61,7 +62,7 @@ impl Default for SurfaceCalibrationConfig {
             },
             max_lm_iters: 100,
             max_newton_polish_iters: 12,
-            grad_tol: 1.0e-11,
+            grad_tol: 1.0e-8,
             step_tol: 1.0e-12,
             vega_floor: 1.0e-4,
             use_vega_weighting: true,
@@ -528,11 +529,12 @@ where
     };
 
     let mut newton_iters = 0usize;
+    let polish_tol = cfg.grad_tol.min(1e-11);
     let (mut cur_obj, mut cur_prices, mut grad, mut hess, mut jac_f_sigma) =
         assemble_dual2(&theta)?;
     for iter in 0..cfg.max_newton_polish_iters {
         let g_inf = grad.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
-        if g_inf <= cfg.grad_tol {
+        if g_inf <= polish_tol {
             break;
         }
         newton_iters = iter + 1;
@@ -582,13 +584,29 @@ where
     }
 
     let grad_norm_inf = grad.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
-    let (lu, piv) = lu_factor(&hess, P)?;
+    let chol_opt = cholesky_factor_scaled_spd(&hess, P, 1e-8);
+    let hess_spd = chol_opt.is_some();
     let mut dtheta_dsigma = vec![0.0_f64; P * m_total];
-    for m in 0..m_total {
-        let rhs: Vec<f64> = (0..P).map(|i| -jac_f_sigma[i * m_total + m]).collect();
-        let col = lu_solve_vec(&lu, &piv, &rhs, P);
-        for i in 0..P {
-            dtheta_dsigma[i * m_total + m] = col[i];
+    if let Some(chol_l) = &chol_opt {
+        for m in 0..m_total {
+            let rhs: Vec<f64> = (0..P).map(|i| -jac_f_sigma[i * m_total + m]).collect();
+            let col = cholesky_solve_from_factor(chol_l, &rhs, P).ok_or(
+                TimeChangedSatoError::CalibrationFailed(
+                    "non-finite Cholesky IFT sensitivity solve",
+                ),
+            )?;
+            for i in 0..P {
+                dtheta_dsigma[i * m_total + m] = col[i];
+            }
+        }
+    } else {
+        let (lu, piv) = lu_factor(&hess, P)?;
+        for m in 0..m_total {
+            let rhs: Vec<f64> = (0..P).map(|i| -jac_f_sigma[i * m_total + m]).collect();
+            let col = lu_solve_vec(&lu, &piv, &rhs, P);
+            for i in 0..P {
+                dtheta_dsigma[i * m_total + m] = col[i];
+            }
         }
     }
 
@@ -623,7 +641,7 @@ where
         grad_norm_inf,
         lm_iters,
         newton_iters,
-        converged: grad_norm_inf <= cfg.grad_tol.max(1e-7),
+        converged: hess_spd && grad_norm_inf <= cfg.grad_tol,
         model_prices: cur_prices,
         ift: SurfaceCalibrationIftSensitivity {
             param_names: param_names.to_vec(),

@@ -1188,7 +1188,7 @@ fn overnight_rfr_timing_convexity_compounded_and_arithmetic_vs_exact_gaussian_or
         curve_clock: &dc,
     };
 
-    // Sub-period dates matching board #8 geometry: t_s ~ 0.5, t_e ~ 0.75, T_pay ~ 1.25.
+    // Sub-period dates with delayed payment: t_s ~ 0.5, t_e ~ 0.75, T_pay ~ 1.25.
     let s = ymd(2025, 7, 17);
     let e = ymd(2025, 10, 16);
     let pay = ymd(2026, 4, 17);
@@ -1548,7 +1548,7 @@ fn flexi_swap_non_separable_can_prepay_replication_and_forward_measure_rebind() 
     let gsr = DatedGsrModel::constant(as_of, dc.clone(), 0.03, 0.014, 10.0).unwrap();
     let gsr_det = DatedGsrModel::constant(as_of, dc.clone(), 0.03, 0.0, 10.0).unwrap();
 
-    // 1) Exact non-separable counterexample from board #8:
+    // 1) Non-separable schedule where prepayment rights occur mid-schedule:
     //    `max_n = [958.1, 868.1, 772.8, 477.1], min_n = [523.2, 315.6, 69.6, 15.3],
     //     can_prepay = [false, false, true, false]`
     //    plus mixed coupled+separable schedules.

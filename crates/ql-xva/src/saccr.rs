@@ -137,6 +137,32 @@ fn try_compute_green_saccr_lifetime_kva_mva_inner<T: Real>(
     }
     Ok(report)
 }
+/// Basel CRE31/32 Vasicek ASRF IRB correlation and maturity-adjustment parameters `(q_cdf - pd, b, denom_b)`.
+pub(crate) fn cre31_vasicek_params<T: Real>(pd: T) -> (T, T, T) {
+    let pd_c = pd
+        .max_val(T::from_f64(1e-10))
+        .min_val(T::from_f64(1.0 - 1e-10));
+    let zpd = inv_norm_cdf(pd_c);
+    let w_rho = (T::one() - (-pd_c * 50.0).exp()) / T::from_f64(1.0 - (-50.0f64).exp());
+    let rho = T::from_f64(0.12) * w_rho + T::from_f64(0.24) * (T::one() - w_rho);
+    let b_root = T::from_f64(0.11852) - pd_c.ln() * 0.05478;
+    let b = b_root * b_root;
+    let q_cdf_minus_pd = ((zpd + rho.sqrt() * T::from_f64(3.090232306))
+        / ((T::one() - rho).max_val(T::from_f64(1e-8)).sqrt()))
+    .norm_cdf()
+        - pd_c;
+    let denom_b = (T::one() - b * 1.5).max_val(T::from_f64(1e-8));
+    (q_cdf_minus_pd, b, denom_b)
+}
+
+/// Basel CRE31/32 Vasicek ASRF IRB capital requirement `K_IRB(pd, lgd, m_eff)`.
+#[inline]
+pub(crate) fn cre31_vasicek_k_irb<T: Real>(pd: T, lgd: T, m_eff: f64) -> T {
+    let (q_cdf_minus_pd, b, denom_b) = cre31_vasicek_params(pd);
+    let mm = T::from_f64(m_eff.clamp(1.0, 5.0));
+    lgd * q_cdf_minus_pd * (T::one() + (mm - 2.5) * b) / denom_b * 1.06
+}
+
 pub fn compute_green_saccr_lifetime_kva_mva<T: Real>(
     s: &GreenSaCcrLifetimeKvaMvaSpec<T>,
 ) -> GreenSaCcrLifetimeKvaMvaReport<T> {
@@ -159,16 +185,7 @@ pub fn compute_green_saccr_lifetime_kva_mva<T: Real>(
         .min_val(T::from_f64(1.0 - 1e-10));
     let lgd = s.counterparty_lgd.max_val(T::from_f64(1e-8));
     let lambda = -(T::one() - pd.min_val(T::from_f64(0.999))).ln();
-    let zpd = inv_norm_cdf(pd);
-    let w_rho = (T::one() - (-pd * 50.0).exp()) / T::from_f64(1.0 - (-50.0f64).exp());
-    let rho = T::from_f64(0.12) * w_rho + T::from_f64(0.24) * (T::one() - w_rho);
-    let b_root = T::from_f64(0.11852) - pd.ln() * 0.05478;
-    let b = b_root * b_root;
-    let q_cdf_minus_pd = ((zpd + rho.sqrt() * T::from_f64(3.090232306))
-        / ((T::one() - rho).max_val(T::from_f64(1e-8)).sqrt()))
-    .norm_cdf()
-        - pd;
-    let denom_b = (T::one() - b * 1.5).max_val(T::from_f64(1e-8));
+    let (q_cdf_minus_pd, b, denom_b) = cre31_vasicek_params(pd);
     let w_pd = lgd * q_cdf_minus_pd;
     for (idx, &t) in s.time_grid.iter().enumerate() {
         if t >= s.trade_maturity {

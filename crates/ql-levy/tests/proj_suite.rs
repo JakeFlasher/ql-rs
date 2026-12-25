@@ -1,4 +1,4 @@
-use ql_ad::{Dual2, Real};
+use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_instruments::OptionType;
 use ql_levy::{
     BlackScholesLevy, CgmyProcess, CtmcSvHestonBatesParams, KouJumpDiffusion, LevyModel,
@@ -1666,4 +1666,401 @@ fn bproj_occupation_preserves_barrier_and_spot_ad_greeks_at_spot_eq_barrier() {
         "2-date BSM FadeIn Dual2 d2V/dH2 vs FD: ad={}, fd={fd_d2h}",
         fade_proj_h.d2[0][0]
     );
+}
+
+#[test]
+fn proj_generic_cumulant_grid_ad_parity_density_occupation_and_geometric_asian() {
+    let h = 1e-5;
+
+    // 1. project_levy_transition_density: Dual, Dual2, and TapeVar vs central FD wrt sigma & dt.
+    {
+        let (r, q, sigma, dt) = (0.04, 0.01, 0.25, 0.5);
+        let eval_f64 = |sig: f64, tau: f64| {
+            project_levy_transition_density(
+                &BlackScholesLevy { sigma: sig },
+                r,
+                q,
+                tau,
+                8,
+                ProjSplineOrder::Cubic,
+            )
+            .unwrap()
+        };
+        let d_res = project_levy_transition_density(
+            &BlackScholesLevy {
+                sigma: Dual::<2>::variable(sigma, 0),
+            },
+            Dual::from_value(r),
+            Dual::from_value(q),
+            Dual::variable(dt, 1),
+            8,
+            ProjSplineOrder::Cubic,
+        )
+        .unwrap();
+        let d2_res = project_levy_transition_density(
+            &BlackScholesLevy {
+                sigma: Dual2::<1>::variable(sigma, 0),
+            },
+            Dual2::from_value(r),
+            Dual2::from_value(q),
+            Dual2::from_value(dt),
+            8,
+            ProjSplineOrder::Cubic,
+        )
+        .unwrap();
+        let p_sp = eval_f64(sigma + h, dt);
+        let p_sm = eval_f64(sigma - h, dt);
+        let p_tp = eval_f64(sigma, dt + h);
+        let p_tm = eval_f64(sigma, dt - h);
+        let p_0 = eval_f64(sigma, dt);
+
+        let fd_dx_sig = (p_sp.diagnostics.grid_spacing - p_sm.diagnostics.grid_spacing) / (2.0 * h);
+        let fd_dx_dt = (p_tp.diagnostics.grid_spacing - p_tm.diagnostics.grid_spacing) / (2.0 * h);
+        let fd_xmin_sig = (p_sp.x_min - p_sm.x_min) / (2.0 * h);
+        let fd_xmin_dt = (p_tp.x_min - p_tm.x_min) / (2.0 * h);
+        let mid = p_0.dual_coeffs.len() / 2;
+        let fd_beta_sig = (p_sp.dual_coeffs[mid] - p_sm.dual_coeffs[mid]) / (2.0 * h);
+        let fd_beta_dt = (p_tp.dual_coeffs[mid] - p_tm.dual_coeffs[mid]) / (2.0 * h);
+        let h2 = 1e-4;
+        let p_sp2 = eval_f64(sigma + h2, dt);
+        let p_sm2 = eval_f64(sigma - h2, dt);
+        let fd_beta_sig2 = (p_sp2.dual_coeffs[mid] - 2.0 * p_0.dual_coeffs[mid]
+            + p_sm2.dual_coeffs[mid])
+            / (h2 * h2);
+
+        assert!(fd_dx_sig.abs() > 1e-3, "grid_spacing must depend on sigma");
+        assert!(
+            (d_res.diagnostics.grid_spacing.d[0] - fd_dx_sig).abs() < 1e-9,
+            "density d(dx)/dsigma mismatch: ad={} vs fd={fd_dx_sig}",
+            d_res.diagnostics.grid_spacing.d[0]
+        );
+        assert!(
+            (d_res.diagnostics.grid_spacing.d[1] - fd_dx_dt).abs() < 1e-9,
+            "density d(dx)/ddt mismatch: ad={} vs fd={fd_dx_dt}",
+            d_res.diagnostics.grid_spacing.d[1]
+        );
+        assert!((d_res.x_min.d[0] - fd_xmin_sig).abs() < 1e-8);
+        assert!((d_res.x_min.d[1] - fd_xmin_dt).abs() < 1e-8);
+        assert!(
+            (d_res.dual_coeffs[mid].d[0] - fd_beta_sig).abs() < 1e-6 * (1.0 + fd_beta_sig.abs()),
+            "density d(beta)/dsigma mismatch: ad={} vs fd={fd_beta_sig}",
+            d_res.dual_coeffs[mid].d[0]
+        );
+        assert!(
+            (d_res.dual_coeffs[mid].d[1] - fd_beta_dt).abs() < 1e-6 * (1.0 + fd_beta_dt.abs()),
+            "density d(beta)/ddt mismatch: ad={} vs fd={fd_beta_dt}",
+            d_res.dual_coeffs[mid].d[1]
+        );
+        assert!(
+            (d2_res.dual_coeffs[mid].d2[0][0] - fd_beta_sig2).abs()
+                < 1e-4 * (1.0 + fd_beta_sig2.abs()),
+            "density Dual2 d2(beta)/dsigma2 mismatch: ad={} vs fd={fd_beta_sig2}",
+            d2_res.dual_coeffs[mid].d2[0][0]
+        );
+
+        let (tval, tgrad) = TapeScope::value_and_gradient(&[sigma, dt], |v| {
+            let rep = project_levy_transition_density(
+                &BlackScholesLevy { sigma: v[0] },
+                TapeVar::from_f64(r),
+                TapeVar::from_f64(q),
+                v[1],
+                8,
+                ProjSplineOrder::Cubic,
+            )
+            .unwrap();
+            rep.dual_coeffs[mid]
+        });
+        assert!((tval - d_res.dual_coeffs[mid].val).abs() < 1e-12);
+        assert!((tgrad[0] - d_res.dual_coeffs[mid].d[0]).abs() < 1e-11);
+        assert!((tgrad[1] - d_res.dual_coeffs[mid].d[1]).abs() < 1e-11);
+    }
+
+    // 2. price_proj_occupation at spot == barrier (sub-grid dx0 branch):
+    //    (a) cumulant-dominated grid wrt sigma & expiry; (b) strike-dominated grid wrt strike & spot.
+    {
+        let (r, q, sigma, expiry) = (0.03, 0.01, 0.25, 1.0);
+        let eval_occ = |spot: f64, strike: f64, barrier: f64, sig: f64, tau: f64| {
+            price_proj_occupation(
+                &BlackScholesLevy { sigma: sig },
+                &ProjOccupationSpec {
+                    spot,
+                    strike,
+                    barrier,
+                    rate: r,
+                    div_yield: q,
+                    expiry: tau,
+                    option_type: OptionType::Call,
+                    barrier_side: ProjBarrierSide::Down,
+                    contract_kind: OccupationContractKind::FadeIn,
+                    knock_in: false,
+                    monitoring_dates: 4,
+                    grid_power: 8,
+                    spline_order: ProjSplineOrder::Cubic,
+                },
+            )
+            .unwrap()
+        };
+        let occ_d = price_proj_occupation(
+            &BlackScholesLevy {
+                sigma: Dual::<3>::variable(sigma, 0),
+            },
+            &ProjOccupationSpec {
+                spot: Dual::from_value(100.0),
+                strike: Dual::variable(100.0, 2),
+                barrier: Dual::from_value(100.0),
+                rate: Dual::from_value(r),
+                div_yield: Dual::from_value(q),
+                expiry: Dual::variable(expiry, 1),
+                option_type: OptionType::Call,
+                barrier_side: ProjBarrierSide::Down,
+                contract_kind: OccupationContractKind::FadeIn,
+                knock_in: false,
+                monitoring_dates: 4,
+                grid_power: 8,
+                spline_order: ProjSplineOrder::Cubic,
+            },
+        )
+        .unwrap();
+        let occ_d2 = price_proj_occupation(
+            &BlackScholesLevy {
+                sigma: Dual2::<1>::variable(sigma, 0),
+            },
+            &ProjOccupationSpec {
+                spot: Dual2::from_value(100.0),
+                strike: Dual2::from_value(100.0),
+                barrier: Dual2::from_value(100.0),
+                rate: Dual2::from_value(r),
+                div_yield: Dual2::from_value(q),
+                expiry: Dual2::from_value(expiry),
+                option_type: OptionType::Call,
+                barrier_side: ProjBarrierSide::Down,
+                contract_kind: OccupationContractKind::FadeIn,
+                knock_in: false,
+                monitoring_dates: 4,
+                grid_power: 8,
+                spline_order: ProjSplineOrder::Cubic,
+            },
+        )
+        .unwrap();
+
+        let fd_sig = (eval_occ(100.0, 100.0, 100.0, sigma + h, expiry).price
+            - eval_occ(100.0, 100.0, 100.0, sigma - h, expiry).price)
+            / (2.0 * h);
+        let fd_tau = (eval_occ(100.0, 100.0, 100.0, sigma, expiry + h).price
+            - eval_occ(100.0, 100.0, 100.0, sigma, expiry - h).price)
+            / (2.0 * h);
+        let fd_k = (eval_occ(100.0, 100.0 + h, 100.0, sigma, expiry).price
+            - eval_occ(100.0, 100.0 - h, 100.0, sigma, expiry).price)
+            / (2.0 * h);
+        let fd_dx_sig = (eval_occ(100.0, 100.0, 100.0, sigma + h, expiry)
+            .diagnostics
+            .grid_spacing
+            - eval_occ(100.0, 100.0, 100.0, sigma - h, expiry)
+                .diagnostics
+                .grid_spacing)
+            / (2.0 * h);
+        let h2 = 1e-4;
+        let fd_sig2 = (eval_occ(100.0, 100.0, 100.0, sigma + h2, expiry).price
+            - 2.0 * eval_occ(100.0, 100.0, 100.0, sigma, expiry).price
+            + eval_occ(100.0, 100.0, 100.0, sigma - h2, expiry).price)
+            / (h2 * h2);
+
+        assert!(fd_dx_sig.abs() > 1e-3);
+        assert!((occ_d.diagnostics.grid_spacing.d[0] - fd_dx_sig).abs() < 1e-9);
+        assert!(
+            (occ_d.price.d[0] - fd_sig).abs() < 1e-6 * (1.0 + fd_sig.abs()),
+            "occupation spot==barrier dV/dsigma mismatch: ad={} vs fd={fd_sig}",
+            occ_d.price.d[0]
+        );
+        assert!(
+            (occ_d.price.d[1] - fd_tau).abs() < 1e-6 * (1.0 + fd_tau.abs()),
+            "occupation spot==barrier dV/dT mismatch: ad={} vs fd={fd_tau}",
+            occ_d.price.d[1]
+        );
+        assert!(
+            (occ_d.price.d[2] - fd_k).abs() < 1e-6 * (1.0 + fd_k.abs()),
+            "occupation spot==barrier dV/dK mismatch: ad={} vs fd={fd_k}",
+            occ_d.price.d[2]
+        );
+        assert!(
+            (occ_d2.price.d2[0][0] - fd_sig2).abs() < 1e-4 * (1.0 + fd_sig2.abs()),
+            "occupation spot==barrier Dual2 d2V/dsigma2 mismatch: ad={} vs fd={fd_sig2}",
+            occ_d2.price.d2[0][0]
+        );
+
+        let (tval, tgrad) = TapeScope::value_and_gradient(&[sigma, expiry, 100.0], |v| {
+            price_proj_occupation(
+                &BlackScholesLevy { sigma: v[0] },
+                &ProjOccupationSpec {
+                    spot: TapeVar::from_f64(100.0),
+                    strike: v[2],
+                    barrier: TapeVar::from_f64(100.0),
+                    rate: TapeVar::from_f64(r),
+                    div_yield: TapeVar::from_f64(q),
+                    expiry: v[1],
+                    option_type: OptionType::Call,
+                    barrier_side: ProjBarrierSide::Down,
+                    contract_kind: OccupationContractKind::FadeIn,
+                    knock_in: false,
+                    monitoring_dates: 4,
+                    grid_power: 8,
+                    spline_order: ProjSplineOrder::Cubic,
+                },
+            )
+            .unwrap()
+            .price
+        });
+        assert!((tval - occ_d.price.val).abs() < 1e-12);
+        for i in 0..3 {
+            assert!((tgrad[i] - occ_d.price.d[i]).abs() < 1e-10);
+        }
+
+        // Strike-dominated sub-grid dx0 regime (2.2*|ln(K/S)| > width_t) at spot == barrier:
+        let occ_kdom = price_proj_occupation(
+            &BlackScholesLevy {
+                sigma: Dual::<2>::from_value(0.05),
+            },
+            &ProjOccupationSpec {
+                spot: Dual::from_value(100.0),
+                strike: Dual::variable(60.0, 0),
+                barrier: Dual::from_value(100.0),
+                rate: Dual::from_value(r),
+                div_yield: Dual::from_value(q),
+                expiry: Dual::variable(0.25, 1),
+                option_type: OptionType::Call,
+                barrier_side: ProjBarrierSide::Down,
+                contract_kind: OccupationContractKind::FadeIn,
+                knock_in: false,
+                monitoring_dates: 4,
+                grid_power: 8,
+                spline_order: ProjSplineOrder::Cubic,
+            },
+        )
+        .unwrap();
+        let fd_dx_k = (eval_occ(100.0, 60.0 + h, 100.0, 0.05, 0.25)
+            .diagnostics
+            .grid_spacing
+            - eval_occ(100.0, 60.0 - h, 100.0, 0.05, 0.25)
+                .diagnostics
+                .grid_spacing)
+            / (2.0 * h);
+        let fd_p_k = (eval_occ(100.0, 60.0 + h, 100.0, 0.05, 0.25).price
+            - eval_occ(100.0, 60.0 - h, 100.0, 0.05, 0.25).price)
+            / (2.0 * h);
+        assert!(fd_dx_k.abs() > 1e-5, "expected strike-dominated dx0");
+        assert!((occ_kdom.diagnostics.grid_spacing.d[0] - fd_dx_k).abs() < 1e-9);
+        assert!(
+            (occ_kdom.price.d[0] - fd_p_k).abs() < 1e-6 * (1.0 + fd_p_k.abs()),
+            "strike-dominated occupation dV/dK mismatch: ad={} vs fd={fd_p_k}",
+            occ_kdom.price.d[0]
+        );
+    }
+
+    // 3. price_proj_geometric_asian: Dual, Dual2, and TapeVar vs central FD wrt sigma & expiry.
+    {
+        let (r, q, sigma, expiry) = (0.04, 0.01, 0.28, 1.0);
+        let eval_ga = |sig: f64, tau: f64| {
+            price_proj_geometric_asian(
+                &BlackScholesLevy { sigma: sig },
+                &ProjAsianSpec {
+                    spot: 100.0,
+                    strike: 98.0,
+                    rate: r,
+                    div_yield: q,
+                    expiry: tau,
+                    option_type: OptionType::Call,
+                    monitoring_dates: 12,
+                    grid_power: 8,
+                    include_spot_in_average: false,
+                },
+            )
+            .unwrap()
+        };
+        let ga_d = price_proj_geometric_asian(
+            &BlackScholesLevy {
+                sigma: Dual::<2>::variable(sigma, 0),
+            },
+            &ProjAsianSpec {
+                spot: Dual::from_value(100.0),
+                strike: Dual::from_value(98.0),
+                rate: Dual::from_value(r),
+                div_yield: Dual::from_value(q),
+                expiry: Dual::variable(expiry, 1),
+                option_type: OptionType::Call,
+                monitoring_dates: 12,
+                grid_power: 8,
+                include_spot_in_average: false,
+            },
+        )
+        .unwrap();
+        let ga_d2 = price_proj_geometric_asian(
+            &BlackScholesLevy {
+                sigma: Dual2::<1>::variable(sigma, 0),
+            },
+            &ProjAsianSpec {
+                spot: Dual2::from_value(100.0),
+                strike: Dual2::from_value(98.0),
+                rate: Dual2::from_value(r),
+                div_yield: Dual2::from_value(q),
+                expiry: Dual2::from_value(expiry),
+                option_type: OptionType::Call,
+                monitoring_dates: 12,
+                grid_power: 8,
+                include_spot_in_average: false,
+            },
+        )
+        .unwrap();
+
+        let fd_dx_sig = (eval_ga(sigma + h, expiry).diagnostics.grid_spacing
+            - eval_ga(sigma - h, expiry).diagnostics.grid_spacing)
+            / (2.0 * h);
+        let fd_sig =
+            (eval_ga(sigma + h, expiry).price - eval_ga(sigma - h, expiry).price) / (2.0 * h);
+        let fd_tau =
+            (eval_ga(sigma, expiry + h).price - eval_ga(sigma, expiry - h).price) / (2.0 * h);
+        let h2 = 1e-4;
+        let fd_sig2 = (eval_ga(sigma + h2, expiry).price - 2.0 * eval_ga(sigma, expiry).price
+            + eval_ga(sigma - h2, expiry).price)
+            / (h2 * h2);
+
+        assert!(fd_dx_sig.abs() > 1e-3);
+        assert!((ga_d.diagnostics.grid_spacing.d[0] - fd_dx_sig).abs() < 1e-9);
+        assert!(
+            (ga_d.price.d[0] - fd_sig).abs() < 1e-6 * (1.0 + fd_sig.abs()),
+            "geometric Asian dV/dsigma mismatch: ad={} vs fd={fd_sig}",
+            ga_d.price.d[0]
+        );
+        assert!(
+            (ga_d.price.d[1] - fd_tau).abs() < 1e-6 * (1.0 + fd_tau.abs()),
+            "geometric Asian dV/dT mismatch: ad={} vs fd={fd_tau}",
+            ga_d.price.d[1]
+        );
+        assert!(
+            (ga_d2.price.d2[0][0] - fd_sig2).abs() < 1e-4 * (1.0 + fd_sig2.abs()),
+            "geometric Asian Dual2 d2V/dsigma2 mismatch: ad={} vs fd={fd_sig2}",
+            ga_d2.price.d2[0][0]
+        );
+
+        let (tval, tgrad) = TapeScope::value_and_gradient(&[sigma, expiry], |v| {
+            price_proj_geometric_asian(
+                &BlackScholesLevy { sigma: v[0] },
+                &ProjAsianSpec {
+                    spot: TapeVar::from_f64(100.0),
+                    strike: TapeVar::from_f64(98.0),
+                    rate: TapeVar::from_f64(r),
+                    div_yield: TapeVar::from_f64(q),
+                    expiry: v[1],
+                    option_type: OptionType::Call,
+                    monitoring_dates: 12,
+                    grid_power: 8,
+                    include_spot_in_average: false,
+                },
+            )
+            .unwrap()
+            .price
+        });
+        assert!((tval - ga_d.price.val).abs() < 1e-12);
+        assert!((tgrad[0] - ga_d.price.d[0]).abs() < 1e-10);
+        assert!((tgrad[1] - ga_d.price.d[1]).abs() < 1e-10);
+    }
 }

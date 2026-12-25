@@ -23,11 +23,11 @@ into `repos/`. It leaves existing directories untouched, including local edits
 and incomplete clones. The other research checkouts, `books/` and `papers/`
 are optional.
 
-To inspect the desk workstation, print one plain-text frame. Replace
+To inspect the 155-tab desk workstation, print one plain-text frame. Replace
 `--dump-frame` with `--snapshot` for six market scenarios, `--frames 10`
 for ten ticks, `--scenario <name>` to select a scenario directly, or
-`--desk <name>` to render a standalone specialized desk. Omit `--plain` for
-ANSI rendering.
+`--desk <name>` to render one of ten standalone specialized desks. Omit
+`--plain` for ANSI rendering.
 The frame flags adjusted inputs, default curves and prior portfolio marks.
 Unavailable tab metrics display as `n/a`.
 
@@ -89,8 +89,8 @@ differences checks the derivative of the implemented formula. See the
 ## Benchmarks
 
 The harness runs 210 ordered distinct-implementation workloads (all 210 included
-in speedup summaries). A separate registry covers extended SOTA numerical-parity
-checks. See the
+in speedup summaries). A separate registry covers 36 extended numerical-parity
+workloads. See the
 [methodology](knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md) and
 [generated scorecard](crates/ql-benches/BENCHMARK_RESULTS.md).
 

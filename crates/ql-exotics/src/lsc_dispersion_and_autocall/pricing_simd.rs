@@ -34,7 +34,7 @@ use std::simd::StdFloat;
 // 1. Unified AD Numeric Abstraction (`TapeVar8`, `F64x8`, `RealAd<T: Real>`)
 // =============================================================================
 
-trait LscAdNum:
+pub(crate) trait LscAdNum:
     Copy
     + Add<Output = Self>
     + Sub<Output = Self>
@@ -78,7 +78,7 @@ trait LscAdNum:
 
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug)]
-struct RealAd<T: Real>(T);
+pub(crate) struct RealAd<T: Real>(pub(crate) T);
 
 macro_rules! impl_real_ad_binop {
     ($($tr:ident::$fn:ident, $op:tt);+ $(;)?) => {$(
@@ -414,67 +414,7 @@ struct AdPchipSlice<V: LscAdNum> {
 
 impl<V: LscAdNum> AdPchipSlice<V> {
     fn from_prefix(x: Vec<f64>, y: Vec<V>) -> Self {
-        let n = x.len();
-        if n <= 1 {
-            return Self {
-                x,
-                y,
-                slopes: vec![V::zero(); n],
-                curvatures: vec![V::zero(); n],
-            };
-        }
-        let mut h = Vec::with_capacity(n - 1);
-        let mut sec = Vec::with_capacity(n - 1);
-        for i in 0..n - 1 {
-            let hi = x[i + 1] - x[i];
-            h.push(hi);
-            sec.push((y[i + 1] - y[i]).mul_f64(1.0 / hi));
-        }
-        let mut slopes = vec![V::zero(); n];
-        for i in 1..n - 1 {
-            let (s_l, s_r) = (sec[i - 1], sec[i]);
-            let (sl0, sr0) = (s_l.val_lanes()[0], s_r.val_lanes()[0]);
-            if sl0 * sr0 > 0.0 {
-                let w1 = 2.0 * h[i] + h[i - 1];
-                let w2 = h[i] + 2.0 * h[i - 1];
-                let denom = s_r.mul_f64(w1) + s_l.mul_f64(w2);
-                if denom.val_lanes()[0].abs() > 1e-30 {
-                    let raw = (s_l * s_r).mul_f64(w1 + w2) / denom;
-                    let (lim_l, lim_r) = (s_l.mul_f64(2.4), s_r.mul_f64(2.4));
-                    slopes[i] = if sl0 > 0.0 {
-                        raw.min_val(lim_l).min_val(lim_r)
-                    } else {
-                        raw.max_val(lim_l).max_val(lim_r)
-                    };
-                }
-            }
-        }
-        for i in 0..n - 1 {
-            let s = sec[i];
-            if s.val_lanes()[0].abs() > 1e-30 {
-                let sum_alpha = (slopes[i] + slopes[i + 1]) / s;
-                if sum_alpha.val_lanes()[0] > 2.4 {
-                    let scale = V::from_f64(2.4) / sum_alpha;
-                    slopes[i] *= scale;
-                    slopes[i + 1] *= scale;
-                }
-            }
-        }
-        let mut curvatures = vec![V::zero(); n];
-        for i in 1..n - 1 {
-            if sec[i - 1].val_lanes()[0] * sec[i].val_lanes()[0] > 0.0 {
-                let d_l = (slopes[i] - slopes[i - 1]).mul_f64(1.0 / h[i - 1]);
-                let d_r = (slopes[i + 1] - slopes[i]).mul_f64(1.0 / h[i]);
-                let raw_c =
-                    (d_l.mul_f64(h[i]) + d_r.mul_f64(h[i - 1])).mul_f64(1.0 / (h[i - 1] + h[i]));
-                let abs_s_min = sec[i - 1].abs().min_val(sec[i].abs());
-                let c_cap = abs_s_min
-                    .mul_f64(0.4)
-                    .min_val(slopes[i].abs().mul_f64(4.0))
-                    .mul_f64(1.0 / h[i - 1].max(h[i]));
-                curvatures[i] = raw_c.max_val(-c_cap).min_val(c_cap);
-            }
-        }
+        let (slopes, curvatures) = super::compute_c2_pchip_derivatives_ad(&x, |i| y[i]);
         Self {
             x,
             y,
@@ -493,47 +433,18 @@ impl<V: LscAdNum> AdPchipSlice<V> {
             return (self.y[n - 1], V::zero(), V::zero());
         }
         let i = code - 1;
-        let h = self.x[i + 1] - self.x[i];
-        let inv_h = 1.0 / h;
-        let u = z.sub_f64(self.x[i]).mul_f64(inv_h);
-        let u2 = u * u;
-        let u3 = u2 * u;
-        let u4 = u3 * u;
-        let u5 = u4 * u;
-        let hm0 = self.slopes[i].mul_f64(h);
-        let hm1 = self.slopes[i + 1].mul_f64(h);
-        let h2c0 = self.curvatures[i].mul_f64(h * h);
-        let h2c1 = self.curvatures[i + 1].mul_f64(h * h);
-
-        let h01 = u3.mul_f64(10.0) - u4.mul_f64(15.0) + u5.mul_f64(6.0);
-        let val = (V::one() - h01) * self.y[i]
-            + h01 * self.y[i + 1]
-            + (u - u3.mul_f64(6.0) + u4.mul_f64(8.0) - u5.mul_f64(3.0)) * hm0
-            + (-u3.mul_f64(4.0) + u4.mul_f64(7.0) - u5.mul_f64(3.0)) * hm1
-            + (u2 - u3.mul_f64(3.0) + u4.mul_f64(3.0) - u5).mul_f64(0.5) * h2c0
-            + (u3 - u4.mul_f64(2.0) + u5).mul_f64(0.5) * h2c1;
-        if !need_derivs {
-            return (val, V::zero(), V::zero());
-        }
-        let dh01 = u2.mul_f64(30.0) - u3.mul_f64(60.0) + u4.mul_f64(30.0);
-        let d1 = (-dh01 * self.y[i]
-            + dh01 * self.y[i + 1]
-            + (V::one() - u2.mul_f64(18.0) + u3.mul_f64(32.0) - u4.mul_f64(15.0)) * hm0
-            + (-u2.mul_f64(12.0) + u3.mul_f64(28.0) - u4.mul_f64(15.0)) * hm1
-            + (u.mul_f64(2.0) - u2.mul_f64(9.0) + u3.mul_f64(12.0) - u4.mul_f64(5.0)).mul_f64(0.5)
-                * h2c0
-            + (u2.mul_f64(3.0) - u3.mul_f64(8.0) + u4.mul_f64(5.0)).mul_f64(0.5) * h2c1)
-            .mul_f64(inv_h);
-
-        let d2h01 = u.mul_f64(60.0) - u2.mul_f64(180.0) + u3.mul_f64(120.0);
-        let d2 = (-d2h01 * self.y[i]
-            + d2h01 * self.y[i + 1]
-            + (-u.mul_f64(36.0) + u2.mul_f64(96.0) - u3.mul_f64(60.0)) * hm0
-            + (-u.mul_f64(24.0) + u2.mul_f64(84.0) - u3.mul_f64(60.0)) * hm1
-            + (V::one() - u.mul_f64(9.0) + u2.mul_f64(18.0) - u3.mul_f64(10.0)) * h2c0
-            + (u.mul_f64(3.0) - u2.mul_f64(12.0) + u3.mul_f64(10.0)) * h2c1)
-            .mul_f64(inv_h * inv_h);
-        (val, d1, d2)
+        super::eval_quintic_hermite_ad(
+            z,
+            self.x[i],
+            self.x[i + 1],
+            self.y[i],
+            self.y[i + 1],
+            self.slopes[i],
+            self.slopes[i + 1],
+            self.curvatures[i],
+            self.curvatures[i + 1],
+            need_derivs,
+        )
     }
 
     #[inline]

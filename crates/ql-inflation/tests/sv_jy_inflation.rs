@@ -144,7 +144,7 @@ fn build_sched(
 }
 
 // ============================================================================
-// Mandatory Test 1: Exact Martingale Identity + 6-State Smooth-QE Bond Conservation
+// Exact Martingale Identity + 6-State Smooth-QE Bond Conservation
 // ============================================================================
 
 #[test]
@@ -234,7 +234,7 @@ fn test_1_exact_martingale_identity_and_mc_bond_conservation() {
 }
 
 // ============================================================================
-// Mandatory Test 2: Exact 3F Gaussian JY Limit (xi_v -> 0, v0 = theta_v = 1)
+// Exact 3F Gaussian JY Limit (xi_v -> 0, v0 = theta_v = 1)
 // Matching DatedJy3fModel Across ZCIIS, YoY, DatedFlooredInflationBond & DatedLpiSwap
 // ============================================================================
 
@@ -506,7 +506,7 @@ fn test_2_gaussian_jy_limit_matches_dated_jy3f_across_all_products() {
 }
 
 // ============================================================================
-// Mandatory Test 3: Put-Call Parity (< 1e-12), Negative rho_IV Deflation-Floor Skew,
+// Put-Call Parity (< 1e-12), Negative rho_IV Deflation-Floor Skew,
 // LPI Collar Monotonicity & (-inf, +inf) Uncollared Limit
 // ============================================================================
 
@@ -664,7 +664,7 @@ fn test_3_put_call_parity_deflation_skew_and_lpi_collar_properties() {
 }
 
 // ============================================================================
-// Mandatory Test 4a: Cross-Solver Parity (COS == Lewis == 6-State QE-MC;
+// Cross-Solver Parity (COS == Lewis == 6-State QE-MC;
 // Single-Date Bermudan ADI == European ZCIIS; Callable <= Bullet <= Putable;
 // HV-ADI vs 2-Pass Out-of-Sample LSMC)
 // ============================================================================
@@ -963,7 +963,7 @@ fn test_4a_cross_solver_parity_fourier_adi_mc_lsmc_and_linker_bounds() {
 }
 
 // ============================================================================
-// Mandatory Test 4b: Equilibrated LM + SVD-Guarded IFT Smile Calibration & AD
+// Equilibrated LM + SVD-Guarded IFT Smile Calibration & AD
 // ============================================================================
 
 #[test]
@@ -1186,7 +1186,7 @@ fn test_4b_equilibrated_lm_smile_calibration_and_ift_sensitivity_vs_fd() {
 }
 
 // ============================================================================
-// Mandatory Test 4c: Dual / Dual2 / TapeVar AD + 1D-IFT OAS/OAD/OAC + Error
+// Dual / Dual2 / TapeVar AD + 1D-IFT OAS/OAD/OAC + Error
 // Contracts & Zero Tape Leaks
 // ============================================================================
 
@@ -2658,4 +2658,746 @@ fn test_9_mc_smooth_xi_v_zero_ad_linker_event_validation_and_finiteness_guards()
         1e-14,
         "TapeScope rollback after MC NumericalFailure",
     );
+}
+
+// ============================================================================
+// Regression Test 10: Real-Strike Callable/Putable Linker 3D ADI vs Exact
+// Closed-Form Real-Bond Option Limit, LSMC Parity, AD/OAS & LSMC Error Guards
+// ============================================================================
+
+#[test]
+fn test_10_real_strike_linker_adi_closed_form_lsmc_ad_and_error_guards() {
+    // 10a. Exact closed-form Gaussian real-bond call/put/collar option limit:
+    //      sigma_n = sigma_I = xi_v = 0, sigma_r = 0.02, kappa_r = 0.03,
+    //      zero-coupon unfloored real linker T_M = 5, exercise t_ex = 2, ATM real-par strike.
+    let (r_n, r_r) = (0.035_f64, 0.012_f64);
+    let t_ex = 2.0_f64;
+    let t_mat = 5.0_f64;
+    let sigma_r = 0.02_f64;
+    let kappa_r = 0.03_f64;
+    let notional = 100.0_f64;
+
+    let zero_corr = SvJyCorrelation {
+        rho_nr: 0.0,
+        rho_ni: 0.0,
+        rho_nv: 0.0,
+        rho_ri: 0.0,
+        rho_rv: 0.0,
+        rho_iv: 0.0,
+    };
+    let pure_real_model = SvJyModel::new(SvJyParams::continuous(
+        0.04,
+        kappa_r,
+        SvJyFactorVol::constant(0.0),
+        SvJyFactorVol::constant(sigma_r),
+        SvJyFactorVol::constant(0.0),
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        zero_corr,
+    ))
+    .unwrap();
+
+    let (df_ex, fwd_ex) = flat_curve_factors(r_n, r_r, t_ex);
+    let (df_m, fwd_m) = flat_curve_factors(r_n, r_r, t_mat);
+    let pr0_ex = df_ex * fwd_ex;
+    let pr0_m = df_m * fwd_m;
+    let fwd_real_bond = notional * (pr0_m / pr0_ex);
+
+    // Exact Black formula for a real zero-coupon bond option with lognormal vol G_r(t_ex, T_M)*sqrt(y_r(t_ex)).
+    let gr = (1.0 - (-kappa_r * (t_mat - t_ex)).exp()) / kappa_r;
+    let yr = sigma_r * sigma_r * (1.0 - (-2.0 * kappa_r * t_ex).exp()) / (2.0 * kappa_r);
+    let sig_p = gr * yr.sqrt();
+    let exact_black_real_bond_opt = |k_real: f64, is_call: bool| -> f64 {
+        let d1 = ((fwd_real_bond / k_real).ln() + 0.5 * sig_p * sig_p) / sig_p;
+        let d2 = d1 - sig_p;
+        if is_call {
+            pr0_ex * (fwd_real_bond * d1.norm_cdf() - k_real * d2.norm_cdf())
+        } else {
+            pr0_ex * (k_real * (-d2).norm_cdf() - fwd_real_bond * (-d1).norm_cdf())
+        }
+    };
+
+    let adi_cfg_real = SvJyAdiConfig {
+        n_x: 5,
+        n_y: 81,
+        n_v: 5,
+        steps_per_year: 24,
+        rannacher_steps: 2,
+        ..SvJyAdiConfig::default()
+    };
+    let lsmc_cfg_real = SvJyLsmcConfig {
+        train_paths: 8_192,
+        eval_paths: 24_576,
+        steps_per_year: 24,
+        seed: 2026_1001,
+        antithetic: true,
+    };
+
+    let exact_bullet = notional * pr0_m;
+    for &(strike_mult, label) in &[(1.0_f64, "ATM"), (0.96, "ITM-call"), (1.04, "OTM-call")] {
+        let k_real = fwd_real_bond * strike_mult;
+        let exact_call_embed = exact_black_real_bond_opt(k_real, true);
+        let exact_put_embed = exact_black_real_bond_opt(k_real, false);
+        let exact_callable = exact_bullet - exact_call_embed;
+        let exact_putable = exact_bullet + exact_put_embed;
+
+        let make_zc_linker = |is_call: bool| SvJyCallableFlooredLinker {
+            notional,
+            maturity_time: t_mat,
+            maturity_discount_factor: df_m,
+            maturity_forward_cpi_ratio: fwd_m,
+            deflation_floor_ratio: 0.0,
+            accrued_at_valuation: 0.0,
+            coupons: Vec::new(),
+            events: vec![SvJyLinkerExerciseEvent {
+                time: t_ex,
+                is_call,
+                strike_type: SvJyLinkerStrikeType::Real,
+                strike_price: k_real,
+                accrued_interest: 0.0,
+                discount_factor: df_ex,
+                forward_cpi_ratio: fwd_ex,
+            }],
+        };
+
+        let call_linker = make_zc_linker(true);
+        let put_linker = make_zc_linker(false);
+        let call_adi =
+            price_callable_floored_linker_adi(&pure_real_model, &call_linker, 0.0, &adi_cfg_real)
+                .unwrap();
+        let put_adi =
+            price_callable_floored_linker_adi(&pure_real_model, &put_linker, 0.0, &adi_cfg_real)
+                .unwrap();
+
+        near(
+            call_adi.dirty_npv,
+            exact_callable,
+            0.015,
+            &format!("Pure-real {label} callable ADI vs exact Black"),
+        );
+        near(
+            -call_adi.embedded_option_value,
+            exact_call_embed,
+            0.015,
+            &format!("Pure-real {label} embedded call ADI vs exact Black"),
+        );
+        near(
+            put_adi.dirty_npv,
+            exact_putable,
+            0.015,
+            &format!("Pure-real {label} putable ADI vs exact Black"),
+        );
+        near(
+            put_adi.embedded_option_value,
+            exact_put_embed,
+            0.015,
+            &format!("Pure-real {label} embedded put ADI vs exact Black"),
+        );
+
+        if (strike_mult - 1.0).abs() < 1e-12 {
+            let call_lsmc = price_callable_floored_linker_lsmc(
+                &pure_real_model,
+                &call_linker,
+                0.0,
+                lsmc_cfg_real,
+            )
+            .unwrap();
+            let put_lsmc = price_callable_floored_linker_lsmc(
+                &pure_real_model,
+                &put_linker,
+                0.0,
+                lsmc_cfg_real,
+            )
+            .unwrap();
+            assert!(
+                (call_lsmc.npv - call_adi.dirty_npv).abs() <= 3.5 * call_lsmc.std_error + 0.05,
+                "Pure-real ATM callable ADI ({:.5}) vs LSMC ({:.5} +/- {:.5}) vs exact ({exact_callable:.5})",
+                call_adi.dirty_npv,
+                call_lsmc.npv,
+                call_lsmc.std_error
+            );
+            assert!(
+                (put_lsmc.npv - put_adi.dirty_npv).abs() <= 3.5 * put_lsmc.std_error + 0.05,
+                "Pure-real ATM putable ADI ({:.5}) vs LSMC ({:.5} +/- {:.5}) vs exact ({exact_putable:.5})",
+                put_adi.dirty_npv,
+                put_lsmc.npv,
+                put_lsmc.std_error
+            );
+        }
+    }
+
+    // Simultaneous Real collar (call at 1.03*F, put at 0.97*F) matches exact Black collar.
+    let k_c = fwd_real_bond * 1.03;
+    let k_p = fwd_real_bond * 0.97;
+    let exact_collar =
+        exact_bullet - exact_black_real_bond_opt(k_c, true) + exact_black_real_bond_opt(k_p, false);
+    let collar_linker = SvJyCallableFlooredLinker {
+        notional,
+        maturity_time: t_mat,
+        maturity_discount_factor: df_m,
+        maturity_forward_cpi_ratio: fwd_m,
+        deflation_floor_ratio: 0.0,
+        accrued_at_valuation: 0.0,
+        coupons: Vec::new(),
+        events: vec![
+            SvJyLinkerExerciseEvent {
+                time: t_ex,
+                is_call: true,
+                strike_type: SvJyLinkerStrikeType::Real,
+                strike_price: k_c,
+                accrued_interest: 0.0,
+                discount_factor: df_ex,
+                forward_cpi_ratio: fwd_ex,
+            },
+            SvJyLinkerExerciseEvent {
+                time: t_ex,
+                is_call: false,
+                strike_type: SvJyLinkerStrikeType::Real,
+                strike_price: k_p,
+                accrued_interest: 0.0,
+                discount_factor: df_ex,
+                forward_cpi_ratio: fwd_ex,
+            },
+        ],
+    };
+    let collar_adi =
+        price_callable_floored_linker_adi(&pure_real_model, &collar_linker, 0.0, &adi_cfg_real)
+            .unwrap();
+    near(
+        collar_adi.dirty_npv,
+        exact_collar,
+        0.015,
+        "Pure-real simultaneous collar ADI vs exact Black",
+    );
+
+    // 10b. Full 4-factor SV-JY model (sigma_r = 0.015 > 0, sigma_n, sigma_I, xi_v > 0, full corr)
+    //      coupon-bearing floored Bermudan Real callable & putable linker: ADI vs LSMC parity!
+    let full_sv_model = SvJyModel::new(SvJyParams::continuous(
+        0.05,
+        0.035,
+        SvJyFactorVol::constant(0.008),
+        SvJyFactorVol::constant(0.015),
+        SvJyFactorVol::constant(0.024),
+        1.15,
+        1.0,
+        0.55,
+        1.0,
+        SvJyCorrelation {
+            rho_nr: 0.50,
+            rho_ni: -0.18,
+            rho_nv: -0.12,
+            rho_ri: 0.22,
+            rho_rv: -0.10,
+            rho_iv: -0.45,
+        },
+    ))
+    .unwrap();
+    let coupons_4y: Vec<SvJyLinkerCoupon<f64>> = (1..=4)
+        .map(|y| {
+            let t = y as f64;
+            let (df, fwd) = flat_curve_factors(0.036, 0.012, t);
+            SvJyLinkerCoupon {
+                payment_time: t,
+                accrual_fraction: 1.0,
+                real_coupon_rate: 0.02,
+                discount_factor: df,
+                forward_cpi_ratio: fwd,
+            }
+        })
+        .collect();
+    let (df4, fwd4) = flat_curve_factors(0.036, 0.012, 4.0);
+    let mut sv_real_call = SvJyCallableFlooredLinker {
+        notional: 100.0,
+        maturity_time: 4.0,
+        maturity_discount_factor: df4,
+        maturity_forward_cpi_ratio: fwd4,
+        deflation_floor_ratio: 1.0,
+        accrued_at_valuation: 0.0,
+        coupons: coupons_4y,
+        events: Vec::new(),
+    };
+    let mut sv_real_put = sv_real_call.clone();
+    for &te in &[1.0, 2.0, 3.0] {
+        let (dfe, fwde) = flat_curve_factors(0.036, 0.012, te);
+        sv_real_call.events.push(SvJyLinkerExerciseEvent {
+            time: te,
+            is_call: true,
+            strike_type: SvJyLinkerStrikeType::Real,
+            strike_price: 101.0,
+            accrued_interest: 0.0,
+            discount_factor: dfe,
+            forward_cpi_ratio: fwde,
+        });
+        sv_real_put.events.push(SvJyLinkerExerciseEvent {
+            time: te,
+            is_call: false,
+            strike_type: SvJyLinkerStrikeType::Real,
+            strike_price: 100.5,
+            accrued_interest: 0.0,
+            discount_factor: dfe,
+            forward_cpi_ratio: fwde,
+        });
+    }
+    let adi_3d_sv = SvJyAdiConfig {
+        n_x: 15,
+        n_y: 35,
+        n_v: 13,
+        steps_per_year: 14,
+        ..SvJyAdiConfig::default()
+    };
+    let lsmc_3d_sv = SvJyLsmcConfig {
+        train_paths: 8_192,
+        eval_paths: 16_384,
+        steps_per_year: 24,
+        seed: 2026_1002,
+        antithetic: true,
+    };
+    let sv_call_adi =
+        price_callable_floored_linker_adi(&full_sv_model, &sv_real_call, 0.0, &adi_3d_sv).unwrap();
+    let sv_put_adi =
+        price_callable_floored_linker_adi(&full_sv_model, &sv_real_put, 0.0, &adi_3d_sv).unwrap();
+    let sv_call_lsmc =
+        price_callable_floored_linker_lsmc(&full_sv_model, &sv_real_call, 0.0, lsmc_3d_sv).unwrap();
+    let sv_put_lsmc =
+        price_callable_floored_linker_lsmc(&full_sv_model, &sv_real_put, 0.0, lsmc_3d_sv).unwrap();
+    // Also check single-exercise (t=2) 4F SV-JY Real callable & putable ADI vs LSMC!
+    let mut sv_real_call_1 = sv_real_call.clone();
+    sv_real_call_1.events = vec![sv_real_call.events[1]];
+    let mut sv_real_put_1 = sv_real_put.clone();
+    sv_real_put_1.events = vec![sv_real_put.events[1]];
+    let sv_call1_adi =
+        price_callable_floored_linker_adi(&full_sv_model, &sv_real_call_1, 0.0, &adi_3d_sv)
+            .unwrap();
+    let sv_put1_adi =
+        price_callable_floored_linker_adi(&full_sv_model, &sv_real_put_1, 0.0, &adi_3d_sv).unwrap();
+    let sv_call1_lsmc =
+        price_callable_floored_linker_lsmc(&full_sv_model, &sv_real_call_1, 0.0, lsmc_3d_sv)
+            .unwrap();
+    let sv_put1_lsmc =
+        price_callable_floored_linker_lsmc(&full_sv_model, &sv_real_put_1, 0.0, lsmc_3d_sv)
+            .unwrap();
+    assert!(
+        (sv_call1_lsmc.npv - sv_call1_adi.dirty_npv).abs() <= 3.5 * sv_call1_lsmc.std_error + 0.05,
+        "4F SV-JY 1-date Real callable ADI ({:.4}) vs LSMC ({:.4} +/- {:.4})",
+        sv_call1_adi.dirty_npv,
+        sv_call1_lsmc.npv,
+        sv_call1_lsmc.std_error
+    );
+    assert!(
+        (sv_put1_lsmc.npv - sv_put1_adi.dirty_npv).abs() <= 3.5 * sv_put1_lsmc.std_error + 0.05,
+        "4F SV-JY 1-date Real putable ADI ({:.4}) vs LSMC ({:.4} +/- {:.4})",
+        sv_put1_adi.dirty_npv,
+        sv_put1_lsmc.npv,
+        sv_put1_lsmc.std_error
+    );
+    assert!(
+        sv_call_adi.dirty_npv < sv_call_adi.bullet_dirty_npv
+            && sv_call_adi.bullet_dirty_npv < sv_put_adi.dirty_npv
+    );
+    assert!(
+        (sv_call_lsmc.npv - sv_call_adi.dirty_npv).abs() <= 4.0 * sv_call_lsmc.std_error + 0.25,
+        "4F SV-JY Bermudan Real callable ADI ({:.4}) vs LSMC ({:.4} +/- {:.4})",
+        sv_call_adi.dirty_npv,
+        sv_call_lsmc.npv,
+        sv_call_lsmc.std_error
+    );
+    assert!(
+        (sv_put_lsmc.npv - sv_put_adi.dirty_npv).abs() <= 4.0 * sv_put_lsmc.std_error + 0.25,
+        "4F SV-JY Bermudan Real putable ADI ({:.4}) vs LSMC ({:.4} +/- {:.4})",
+        sv_put_adi.dirty_npv,
+        sv_put_lsmc.npv,
+        sv_put_lsmc.std_error
+    );
+
+    // 10c. Dual<2> / Dual2<1> / TapeVar AD & 1D-IFT OAS/OAD/OAC parity for Real callable linker with sigma_r > 0.
+    let adi_ad_real = SvJyAdiConfig {
+        n_x: 11,
+        n_y: 25,
+        n_v: 11,
+        steps_per_year: 10,
+        smooth_exercise_eps: 0.0,
+        fixed_domain: Some((0.15, 0.45, 5.0)),
+        ..SvJyAdiConfig::default()
+    };
+    let eval_real_call_f64 = |sr: f64, k: f64| -> f64 {
+        let mut mp = full_sv_model.params().clone();
+        mp.sigma_r = SvJyFactorVol::constant(sr);
+        let m = SvJyModel::new(mp).unwrap();
+        let mut l = sv_real_call.clone();
+        l.events[1].strike_price = k;
+        price_callable_floored_linker_adi(&m, &l, 0.0, &adi_ad_real)
+            .unwrap()
+            .dirty_npv
+    };
+    let mut mp_d2 = full_sv_model.params().map_scalars(Dual::<2>::from_value);
+    mp_d2.sigma_r = SvJyFactorVol::constant(Dual::<2>::variable(0.015, 0));
+    let m_d2 = SvJyModel::new(mp_d2).unwrap();
+    let mut l_d2 = sv_real_call.map_scalars(Dual::<2>::from_value);
+    l_d2.events[1].strike_price = Dual::<2>::variable(101.0, 1);
+    let val_d2 =
+        price_callable_floored_linker_adi(&m_d2, &l_d2, Dual::from_value(0.0), &adi_ad_real)
+            .unwrap()
+            .dirty_npv;
+
+    let h_sr = 1e-7;
+    let h_k = 1e-4;
+    let fd_sr = (eval_real_call_f64(0.015 + h_sr, 101.0) - eval_real_call_f64(0.015 - h_sr, 101.0))
+        / (2.0 * h_sr);
+    let fd_k = (eval_real_call_f64(0.015, 101.0 + h_k) - eval_real_call_f64(0.015, 101.0 - h_k))
+        / (2.0 * h_k);
+    near(
+        val_d2.d[0],
+        fd_sr,
+        1e-5,
+        "Real callable ADI Dual dV/d(sigma_r) vs FD",
+    );
+    near(
+        val_d2.d[1],
+        fd_k,
+        1e-5,
+        "Real callable ADI Dual dV/dK vs FD",
+    );
+
+    let (tv_val, tv_grad) = TapeScope::value_and_gradient(&[0.015, 101.0], |vars| {
+        let mut mp_tv = full_sv_model.params().map_scalars(TapeVar::from_f64);
+        mp_tv.sigma_r = SvJyFactorVol::constant(vars[0]);
+        let m_tv = SvJyModel::new(mp_tv).unwrap();
+        let mut l_tv = sv_real_call.map_scalars(TapeVar::from_f64);
+        l_tv.events[1].strike_price = vars[1];
+        price_callable_floored_linker_adi(&m_tv, &l_tv, TapeVar::from_f64(0.0), &adi_ad_real)
+            .unwrap()
+            .dirty_npv
+    });
+    near(
+        tv_val,
+        val_d2.val,
+        1e-12,
+        "Real callable ADI TapeVar primal vs Dual",
+    );
+    near(
+        tv_grad[0],
+        val_d2.d[0],
+        1e-10,
+        "Real callable ADI TapeVar vs Dual d/d(sigma_r)",
+    );
+    near(
+        tv_grad[1],
+        val_d2.d[1],
+        1e-10,
+        "Real callable ADI TapeVar vs Dual d/dK",
+    );
+
+    // 1D-IFT OAS/OAD/OAC with hard exercise (`smooth_exercise_eps = 0.0` is C^inf via Black kernel!).
+    let true_oas = 0.0065_f64;
+    let target_px =
+        price_callable_floored_linker_adi(&full_sv_model, &sv_real_call, true_oas, &adi_ad_real)
+            .unwrap()
+            .dirty_npv;
+    let oas_rep =
+        solve_callable_floored_linker_oas(&full_sv_model, &sv_real_call, target_px, &adi_ad_real)
+            .unwrap();
+    near(oas_rep.oas, true_oas, 1e-10, "Real callable OAS recovery");
+    let hs = 1e-5;
+    let p_up = price_callable_floored_linker_adi(
+        &full_sv_model,
+        &sv_real_call,
+        true_oas + hs,
+        &adi_ad_real,
+    )
+    .unwrap()
+    .dirty_npv;
+    let p_dn = price_callable_floored_linker_adi(
+        &full_sv_model,
+        &sv_real_call,
+        true_oas - hs,
+        &adi_ad_real,
+    )
+    .unwrap()
+    .dirty_npv;
+    let oad_fd = -(p_up - p_dn) / (2.0 * hs * target_px);
+    let oac_fd = (p_up - 2.0 * target_px + p_dn) / (hs * hs * target_px);
+    near(oas_rep.oad, oad_fd, 2e-5, "Real callable OAD vs central FD");
+    near(oas_rep.oac, oac_fd, 5e-3, "Real callable OAC vs central FD");
+
+    // 1D-IFT Dual2<1> & TapeVar sensitivities of OAS wrt target dirty price on Real callable linker.
+    let m_oas_d2 = full_sv_model.map_scalars(Dual2::<1>::from_value);
+    let l_oas_d2 = sv_real_call.map_scalars(Dual2::<1>::from_value);
+    let oas_d2 = solve_callable_floored_linker_oas(
+        &m_oas_d2,
+        &l_oas_d2,
+        Dual2::<1>::variable(target_px, 0),
+        &adi_ad_real,
+    )
+    .unwrap();
+    let hp = 1e-3;
+    let s_up = solve_callable_floored_linker_oas(
+        &full_sv_model,
+        &sv_real_call,
+        target_px + hp,
+        &adi_ad_real,
+    )
+    .unwrap()
+    .oas;
+    let s_dn = solve_callable_floored_linker_oas(
+        &full_sv_model,
+        &sv_real_call,
+        target_px - hp,
+        &adi_ad_real,
+    )
+    .unwrap()
+    .oas;
+    let fd_ds_dp = (s_up - s_dn) / (2.0 * hp);
+    let fd_d2s_dp2 = (s_up - 2.0 * true_oas + s_dn) / (hp * hp);
+    near(
+        oas_d2.oas.d1[0],
+        fd_ds_dp,
+        1e-6,
+        "Real callable 1D-IFT Dual2 d(OAS)/dP vs FD",
+    );
+    near(
+        oas_d2.oas.d2[0][0],
+        fd_d2s_dp2,
+        1e-5,
+        "Real callable 1D-IFT Dual2 d2(OAS)/dP2 vs FD",
+    );
+    let (tv_oas, tv_oas_g) = TapeScope::value_and_gradient(&[target_px], |vars| {
+        let m_tv = full_sv_model.map_scalars(TapeVar::from_f64);
+        let l_tv = sv_real_call.map_scalars(TapeVar::from_f64);
+        solve_callable_floored_linker_oas(&m_tv, &l_tv, vars[0], &adi_ad_real)
+            .unwrap()
+            .oas
+    });
+    near(tv_oas, true_oas, 1e-10, "Real callable TapeVar OAS primal");
+    near(
+        tv_oas_g[0],
+        oas_d2.oas.d1[0],
+        1e-10,
+        "Real callable TapeVar vs Dual2 d(OAS)/dP",
+    );
+
+    // 10d. Strict error propagation on LSMC swaption overflow (no silent `.unwrap_or(0.0)` masking).
+    let overflow_model = SvJyModel::new(SvJyParams::continuous(
+        0.04,
+        0.03,
+        SvJyFactorVol::constant(50.0),
+        SvJyFactorVol::constant(50.0),
+        SvJyFactorVol::constant(0.02),
+        1.0,
+        1.0,
+        0.2,
+        1.0,
+        zero_corr,
+    ))
+    .unwrap();
+    let (df2, fwd2) = flat_curve_factors(0.035, 0.012, 2.0);
+    let (df5, fwd5) = flat_curve_factors(0.035, 0.012, 5.0);
+    let lsmc_ovf_cfg = SvJyLsmcConfig {
+        train_paths: 64,
+        eval_paths: 64,
+        steps_per_year: 8,
+        seed: 2026_1004,
+        antithetic: true,
+    };
+    for &is_payer in &[false, true] {
+        let zciis_ovf = SvJyBermudanZciisSwaption {
+            notional: 100.0,
+            strike_ratio: 1.10,
+            exercise_times: vec![2.0],
+            maturity_time: 5.0,
+            discount_factor_tm: df5,
+            forward_cpi_ratio_tm: fwd5,
+            is_payer,
+        };
+        assert!(
+            matches!(
+                price_bermudan_zciis_swaption_lsmc(
+                    &overflow_model,
+                    &zciis_ovf,
+                    &[df2],
+                    &[fwd2],
+                    lsmc_ovf_cfg,
+                ),
+                Err(SvJyInflationError::NumericalFailure(_))
+            ),
+            "expected ZCIIS LSMC overflow (is_payer={is_payer}) to return NumericalFailure"
+        );
+    }
+    let yyiis_times = vec![0.0, 1.0, 2.0, 3.0];
+    let (yy_dfs, yy_fwds): (Vec<f64>, Vec<f64>) = yyiis_times
+        .iter()
+        .map(|&t| flat_curve_factors(0.035, 0.012, t))
+        .unzip();
+    let yyiis_ovf = SvJyBermudanYyiisSwaption {
+        notional: 100.0,
+        fixed_rate: 0.02,
+        period_times: yyiis_times,
+        exercise_period_indices: vec![1, 2],
+        nominal_discounts: yy_dfs,
+        forward_cpi_ratios: yy_fwds,
+        is_payer: false,
+    };
+    assert!(matches!(
+        price_bermudan_yyiis_swaption_lsmc(&overflow_model, &yyiis_ovf, lsmc_ovf_cfg),
+        Err(SvJyInflationError::NumericalFailure(_))
+    ));
+
+    // 10e. Aligned `1e-11` exercise/period spacing guards in Bermudan ZCIIS & YYIIS validators.
+    let close_zciis = SvJyBermudanZciisSwaption {
+        notional: 100.0,
+        strike_ratio: 1.10,
+        exercise_times: vec![2.0, 2.0 + 5e-12],
+        maturity_time: 5.0,
+        discount_factor_tm: df5,
+        forward_cpi_ratio_tm: fwd5,
+        is_payer: true,
+    };
+    assert!(matches!(
+        close_zciis.validate(),
+        Err(SvJyInflationError::InvalidDates)
+    ));
+    let mut close_yyiis = yyiis_ovf;
+    close_yyiis.period_times = vec![0.0, 1.0, 1.0 + 5e-12, 3.0];
+    assert!(matches!(
+        close_yyiis.validate(),
+        Err(SvJyInflationError::InvalidDates)
+    ));
+
+    // 10f. Grid-regularized ZrConditionalProjection stability & AD continuity as xi_v -> 0+ and
+    //      sigma_n -> 0+, plus rejection of non-positive dirty strike (strike + accrued <= 0).
+    let make_sv_model = |xi_v: f64, sigma_n: f64| {
+        SvJyModel::new(SvJyParams::continuous(
+            0.05,
+            0.035,
+            SvJyFactorVol::constant(sigma_n),
+            SvJyFactorVol::constant(0.015),
+            SvJyFactorVol::constant(0.024),
+            1.15,
+            1.0,
+            xi_v,
+            1.0,
+            SvJyCorrelation {
+                rho_nr: 0.50,
+                rho_ni: -0.18,
+                rho_nv: -0.12,
+                rho_ri: 0.22,
+                rho_rv: -0.10,
+                rho_iv: -0.45,
+            },
+        ))
+        .unwrap()
+    };
+    let adi_reg_cfg = SvJyAdiConfig {
+        n_x: 11,
+        n_y: 25,
+        n_v: 9,
+        steps_per_year: 8,
+        ..SvJyAdiConfig::default()
+    };
+    let tiny_xi_call = price_callable_floored_linker_adi(
+        &make_sv_model(1e-5, 0.008),
+        &sv_real_call,
+        0.0,
+        &adi_reg_cfg,
+    )
+    .expect("tiny xi_v = 1e-5 must not overflow ZrConditionalProjection");
+    let zero_xi_call = price_callable_floored_linker_adi(
+        &make_sv_model(0.0, 0.008),
+        &sv_real_call,
+        0.0,
+        &adi_reg_cfg,
+    )
+    .expect("xi_v = 0.0 Real callable linker must succeed");
+    assert!(
+        (tiny_xi_call.dirty_npv - zero_xi_call.dirty_npv).abs() < 1e-3,
+        "xi_v -> 0+ continuity broken: tiny={} vs zero={}",
+        tiny_xi_call.dirty_npv,
+        zero_xi_call.dirty_npv
+    );
+    let tiny_sn_call = price_callable_floored_linker_adi(
+        &make_sv_model(0.55, 1e-8),
+        &sv_real_call,
+        0.0,
+        &adi_reg_cfg,
+    )
+    .expect("tiny sigma_n = 1e-8 must not overflow ZrConditionalProjection");
+    assert!(tiny_sn_call.dirty_npv.is_finite() && tiny_sn_call.dirty_npv > 0.0);
+
+    // Smooth AD w.r.t. xi_v near 0+ (no rank-drop discontinuity).
+    let eps_xi = 1e-3_f64;
+    let h_xi = 2e-4_f64;
+    let d_model = SvJyModel::new(SvJyParams::continuous(
+        Dual::<1>::from_value(0.05),
+        Dual::<1>::from_value(0.035),
+        SvJyFactorVol::constant(Dual::<1>::from_value(0.008)),
+        SvJyFactorVol::constant(Dual::<1>::from_value(0.015)),
+        SvJyFactorVol::constant(Dual::<1>::from_value(0.024)),
+        Dual::<1>::from_value(1.15),
+        Dual::<1>::from_value(1.0),
+        Dual::<1>::variable(eps_xi, 0),
+        Dual::<1>::from_value(1.0),
+        SvJyCorrelation {
+            rho_nr: Dual::<1>::from_value(0.50),
+            rho_ni: Dual::<1>::from_value(-0.18),
+            rho_nv: Dual::<1>::from_value(-0.12),
+            rho_ri: Dual::<1>::from_value(0.22),
+            rho_rv: Dual::<1>::from_value(-0.10),
+            rho_iv: Dual::<1>::from_value(-0.45),
+        },
+    ))
+    .unwrap();
+    let sv_real_call_d = sv_real_call.map_scalars(Dual::<1>::from_value);
+    let ad_xi = price_callable_floored_linker_adi(
+        &d_model,
+        &sv_real_call_d,
+        Dual::<1>::zero(),
+        &adi_reg_cfg,
+    )
+    .unwrap()
+    .dirty_npv
+    .d[0];
+    let fd_xi = (price_callable_floored_linker_adi(
+        &make_sv_model(eps_xi + h_xi, 0.008),
+        &sv_real_call,
+        0.0,
+        &adi_reg_cfg,
+    )
+    .unwrap()
+    .dirty_npv
+        - price_callable_floored_linker_adi(
+            &make_sv_model(eps_xi - h_xi, 0.008),
+            &sv_real_call,
+            0.0,
+            &adi_reg_cfg,
+        )
+        .unwrap()
+        .dirty_npv)
+        / (2.0 * h_xi);
+    near(
+        ad_xi,
+        fd_xi,
+        1e-3,
+        "Dual dV/d(xi_v) vs central FD near xi_v = 1e-3",
+    );
+
+    // Non-positive dirty strike (strike_price + accrued_interest <= 0) must be rejected without
+    // recording any AD tape ops on TapeVar.
+    let mut bad_dirty = sv_real_call.clone();
+    bad_dirty.events[0].accrued_interest = -bad_dirty.events[0].strike_price;
+    assert!(matches!(
+        bad_dirty.validate(),
+        Err(SvJyInflationError::InvalidParameters(_))
+    ));
+    {
+        let _guard = TapeScope::guard();
+        let mut bad_tv = bad_dirty.map_scalars(TapeVar::from_f64);
+        bad_tv.events[0].strike_price = TapeScope::with_active(|t| t.input(101.0));
+        let before_ops = TapeScope::with_active(|t| t.len());
+        assert!(matches!(
+            bad_tv.validate(),
+            Err(SvJyInflationError::InvalidParameters(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before_ops);
+    }
 }

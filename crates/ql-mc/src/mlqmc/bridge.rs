@@ -1,7 +1,7 @@
 //! Dyadic hierarchical Sobol coordinate tree and Owen-scrambled digital-net
 //! streams with machine-exact prefix-coordinate telescoping.
 
-use super::{MlqmcConfig, MlqmcError};
+use super::{MlqmcConfig, MlqmcError, MlqmcFixedAllocation};
 use crate::rng::{hash_combine_u32, nested_uniform_scramble, sobol_word};
 use crate::{
     BridgeOrdering, BridgeUnits, FactorBrownianBridge, QmcError, QuantLibBurleySobol, SobolFamily,
@@ -627,4 +627,158 @@ pub(crate) fn shared_sobol_directions(
             Ok(None)
         }
     }
+}
+
+/// Shared per-level Sobol direction-number and per-replicate [`HierarchicalSobolTree`]
+/// cache used by adaptive MLQMC level evaluators.
+pub(crate) struct SobolTreeCache {
+    base_steps: usize,
+    factors: usize,
+    sobol_family: SobolFamily,
+    direction_seed: u32,
+    scramble_mode: MlqmcScrambleMode,
+    directions: Vec<Option<Arc<Vec<[u32; 32]>>>>,
+    trees: Vec<Vec<Option<HierarchicalSobolTree>>>,
+}
+
+impl SobolTreeCache {
+    pub(crate) fn new(base_steps: usize, factors: usize, cfg: &MlqmcConfig) -> Self {
+        Self {
+            base_steps,
+            factors,
+            sobol_family: cfg.sobol_family,
+            direction_seed: cfg.direction_seed,
+            scramble_mode: cfg.scramble_mode,
+            directions: Vec::new(),
+            trees: Vec::new(),
+        }
+    }
+
+    pub(crate) fn get_or_build(
+        &mut self,
+        level: usize,
+        replicate: usize,
+        scramble_seed: u32,
+    ) -> Result<&mut HierarchicalSobolTree, MlqmcError> {
+        let dim = MlqmcConfig::check_dimension(self.factors, self.base_steps, level)?;
+        if self.directions.len() <= level {
+            self.directions.resize_with(level + 1, || None);
+            self.trees.resize_with(level + 1, Vec::new);
+        }
+        let dirs = if let Some(existing) = &self.directions[level] {
+            Some(Arc::clone(existing))
+        } else {
+            let built = shared_sobol_directions(
+                dim,
+                self.sobol_family,
+                self.direction_seed,
+                self.scramble_mode,
+            )?;
+            if let Some(arc) = &built {
+                self.directions[level] = Some(Arc::clone(arc));
+            }
+            built
+        };
+        if self.trees[level].len() <= replicate {
+            self.trees[level].resize_with(replicate + 1, || None);
+        }
+        if self.trees[level][replicate].is_none() {
+            let stream = HierarchicalSobolStream::from_shared_directions(
+                dim,
+                dirs,
+                self.sobol_family,
+                self.direction_seed,
+                scramble_seed,
+                self.scramble_mode,
+            )?;
+            let tree = HierarchicalSobolTree::from_stream(
+                self.base_steps,
+                level,
+                self.factors,
+                1.0,
+                stream,
+            )?;
+            self.trees[level][replicate] = Some(tree);
+        }
+        Ok(self.trees[level][replicate].as_mut().unwrap())
+    }
+}
+
+/// Level-sweep configuration for building one unit-maturity [`HierarchicalSobolTree`]
+/// per Owen-scrambled replicate with shared level direction numbers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SobolLevelParams {
+    pub(crate) base_steps: usize,
+    pub(crate) factors: usize,
+    pub(crate) replicates: usize,
+    pub(crate) seed: u64,
+    pub(crate) sobol_family: SobolFamily,
+    pub(crate) direction_seed: u32,
+    pub(crate) scramble_mode: MlqmcScrambleMode,
+}
+
+impl SobolLevelParams {
+    pub(crate) fn from_alloc(
+        base_steps: usize,
+        factors: usize,
+        alloc: &MlqmcFixedAllocation,
+    ) -> Self {
+        Self {
+            base_steps,
+            factors,
+            replicates: alloc.replicates,
+            seed: alloc.seed,
+            sobol_family: alloc.sobol_family,
+            direction_seed: alloc.direction_seed,
+            scramble_mode: alloc.scramble_mode,
+        }
+    }
+
+    pub(crate) fn from_cfg(base_steps: usize, factors: usize, cfg: &MlqmcConfig) -> Self {
+        Self {
+            base_steps,
+            factors,
+            replicates: cfg.replicates,
+            seed: cfg.seed,
+            sobol_family: cfg.sobol_family,
+            direction_seed: cfg.direction_seed,
+            scramble_mode: cfg.scramble_mode,
+        }
+    }
+}
+
+/// Iterate over all `params.replicates` independent Owen-scrambled replicate trees
+/// at `level`, sharing a single level direction-number table.
+pub(crate) fn for_each_replicate_tree(
+    level: usize,
+    params: SobolLevelParams,
+    mut f: impl FnMut(&mut HierarchicalSobolTree) -> Result<(), MlqmcError>,
+) -> Result<(), MlqmcError> {
+    let dim = MlqmcConfig::check_dimension(params.factors, params.base_steps, level)?;
+    let dirs = shared_sobol_directions(
+        dim,
+        params.sobol_family,
+        params.direction_seed,
+        params.scramble_mode,
+    )?;
+    for r in 0..params.replicates {
+        let scramble_seed = derive_mlqmc_scramble_seed(params.seed, level, r);
+        let stream = HierarchicalSobolStream::from_shared_directions(
+            dim,
+            dirs.clone(),
+            params.sobol_family,
+            params.direction_seed,
+            scramble_seed,
+            params.scramble_mode,
+        )?;
+        let mut tree = HierarchicalSobolTree::from_stream(
+            params.base_steps,
+            level,
+            params.factors,
+            1.0,
+            stream,
+        )?;
+        f(&mut tree)?;
+    }
+    Ok(())
 }

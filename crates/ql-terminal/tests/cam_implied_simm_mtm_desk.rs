@@ -38,7 +38,7 @@ fn prelude_and_tab_153_exports_and_tab_count() {
     let _ = std::any::type_name::<LgmCallableBasketKoDigitalSummary>();
     let _ = std::any::type_name::<WorstOfResettableFvaAutoHedgeSummary>();
 
-    // Verify all Stage-2 domain types are cleanly re-exported through ql_terminal::prelude.
+    // Verify all desk domain types are cleanly re-exported through ql_terminal::prelude.
     let _ = std::any::type_name::<CrossAssetImpliedTermStructures<f64>>();
     let _ =
         std::any::type_name::<CamImpliedSwaptionVol<'_, f64, ql_curves::FlatForwardCurve<f64>>>();

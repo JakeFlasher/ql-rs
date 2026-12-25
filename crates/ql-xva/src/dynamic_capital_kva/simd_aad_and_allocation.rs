@@ -20,7 +20,7 @@ use crate::cg_xva_simd_aad::{
 use ql_ad::{CONST_IDX, F64x8, SimdAdjointAccumulator, SimdAdjointResult, SimdTapeScope, TapeVar8};
 
 // ===========================================================================
-// 4. Pass-1 Reverse-Mode Adjoint Cache & Exact Unfolding
+// 1. Pass-1 Reverse-Mode Adjoint Cache & Exact Unfolding
 // ===========================================================================
 
 #[derive(Clone, Debug)]
@@ -66,6 +66,7 @@ pub(crate) struct Pass1ReverseCache {
     pub(crate) csa_th: Vec<f64>,
     pub(crate) csa_dmta: Vec<f64>,
     pub(crate) csa_vlag: Vec<f64>,
+    pub(crate) csa_d: Vec<f64>,
     pub(crate) csa_icall: Vec<bool>,
     pub(crate) saccr_cache: Vec<SaccrNodeCache>,
     pub(crate) y_cva: Vec<f64>,
@@ -229,49 +230,41 @@ enum TargetMetric {
     TotalXva,
 }
 
-/// Exact Pass-1 reverse sweep producing all pathwise and prefix cotangents for one target metric
-/// (`CVA`, `KVA`, or `TotalXVA`) under either `FrozenSurrogate` or `FullRegressionVjp`.
+struct Pass1RevCtx<'a> {
+    config: &'a CgXvaConfig,
+    market: &'a CgXvaMarketInputs<f64>,
+    options: &'a DynamicCapitalKvaOptions<f64>,
+    primal: &'a DynPrimalPathData<f64>,
+    cache: &'a Pass1ReverseCache,
+    reset_slots: &'a [ResetSlotDesc],
+    berm_reset_slots: &'a [BermResetSlotDesc],
+    times: &'a [f64],
+}
+
+/// Step Rev 7: Seed cotangents from XVA sums (CVA, DVA, Coupled FCA, FBA, ColVA, MVA, KVA).
 #[allow(clippy::too_many_arguments)]
-fn compute_metric_cotangents_pass1(
+fn seed_xva_metric_cotangents(
+    ctx: &Pass1RevCtx<'_>,
     metric: TargetMetric,
-    config: &CgXvaConfig,
-    market: &CgXvaMarketInputs<f64>,
-    options: &DynamicCapitalKvaOptions<f64>,
-    primal: &DynPrimalPathData<f64>,
-    cache: &Pass1ReverseCache,
-    reset_slots: &[ResetSlotDesc],
-    berm_reset_slots: &[BermResetSlotDesc],
-    times: &[f64],
-) -> DynResult<DynMetricCotangents> {
-    let (nt, np, dim) = (times.len(), config.n_paths, primal.cam.state_dim());
-    let n_fx = market.fx_spots.len();
-    let n_opt = primal.saccr_layout.n_opt_obs;
-    let inv_p = 1.0 / np as f64;
-    let spec = &options.capital;
-    let mode = spec.smooth_mode;
-    let adj_mode = options.surrogate_adjoint_mode;
-    let has_csa = options.csa.is_some();
-    let csa_sp = options.csa.as_ref().map_or(0.0, |c| c.csa_spread);
-    let net_hurdle = spec.hurdle_rate - spec.capital_funding_spread;
-    let gamma_fung = spec.fungible_reserve_fraction;
-
-    let mut cot = DynMetricCotangents::zeros(
-        nt,
-        np,
-        dim,
-        n_fx,
-        n_opt,
-        reset_slots.len(),
-        berm_reset_slots.len(),
+    bar_exp_net: &mut [f64],
+    bar_c_all: &mut [f64],
+    bar_c_risk: &mut [f64],
+    bar_kva_res: &mut [f64],
+    bar_cva_hat: &mut [f64],
+    cot: &mut DynMetricCotangents,
+) -> DynResult<()> {
+    let (nt, np, dim) = (
+        ctx.times.len(),
+        ctx.config.n_paths,
+        ctx.primal.cam.state_dim(),
     );
-    let mut bar_exp_net = vec![0.0; nt * np];
-    let mut bar_c_all = vec![0.0; nt * np];
-    let mut bar_v_direct = vec![0.0; nt * np];
-    let mut bar_c_risk = vec![0.0; nt * np];
-    let mut bar_kva_res = vec![0.0; nt * np];
-    let mut bar_cva_hat = vec![0.0; nt * np];
+    let inv_p = 1.0 / np as f64;
+    let spec = &ctx.options.capital;
+    let mode = spec.smooth_mode;
+    let has_csa = ctx.options.csa.is_some();
+    let csa_sp = ctx.options.csa.as_ref().map_or(0.0, |c| c.csa_spread);
+    let net_hurdle = spec.hurdle_rate - spec.capital_funding_spread;
 
-    // Step Rev 7: Seed from XVA sums (CVA, DVA, Coupled FCA, FBA, ColVA, MVA, KVA).
     let (w_m_cva, w_m_dva, w_m_fca, w_m_fba, w_m_col, w_m_mva, w_m_kva) = match metric {
         TargetMetric::Cva => (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
         TargetMetric::Kva => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
@@ -279,28 +272,34 @@ fn compute_metric_cotangents_pass1(
     };
 
     for m in 0..nt {
-        let dt = cache.dts[m];
+        let dt = ctx.cache.dts[m];
         if dt <= 0.0 {
             continue;
         }
         let idt = inv_p * dt;
         for p in 0..np {
             let idx = m * np + p;
-            let (exp, n0f, cvf) = (cache.exp_net[idx], primal.n0[idx], cache.c_all[idx]);
+            let (exp, n0f, cvf) = (
+                ctx.cache.exp_net[idx],
+                ctx.primal.n0[idx],
+                ctx.cache.c_all[idx],
+            );
             let (in0, in02) = (1.0 / n0f, 1.0 / (n0f * n0f));
-            let (scc, sbc) = (primal.sc[idx], primal.sb[idx]);
+            let (scc, sbc) = (ctx.primal.sc[idx], ctx.primal.sb[idx]);
             let (scp, sbp) = if m == 0 {
                 (1.0, 1.0)
             } else {
-                (primal.sc[(m - 1) * np + p], primal.sb[(m - 1) * np + p])
+                (
+                    ctx.primal.sc[(m - 1) * np + p],
+                    ctx.primal.sb[(m - 1) * np + p],
+                )
             };
             let (scsb, dsc, dsb) = (scc * sbc, scp - scc, sbp - sbc);
             let (ep, dep, _) = spos_mode(exp, mode);
             let (en, den, _) = spos_mode(-exp, mode);
 
-            // CVA
             if w_m_cva != 0.0 {
-                let s = w_m_cva * inv_p * market.lgd_counterparty;
+                let s = w_m_cva * inv_p * ctx.market.lgd_counterparty;
                 bar_exp_net[idx] += s * sbp * dsc * in0 * dep;
                 cot.beta_n0[idx] -= s * sbp * dsc * ep * in02;
                 cot.d_sc_path[idx] -= s * sbp * ep * in0;
@@ -310,9 +309,8 @@ fn compute_metric_cotangents_pass1(
                     cot.d_sb_path[pi] += s * dsc * ep * in0;
                 }
             }
-            // DVA (sign w_m_dva = -1 in TotalXva)
             if w_m_dva != 0.0 {
-                let s = w_m_dva * inv_p * market.lgd_own;
+                let s = w_m_dva * inv_p * ctx.market.lgd_own;
                 bar_exp_net[idx] -= s * scp * dsb * in0 * den;
                 cot.beta_n0[idx] -= s * scp * dsb * en * in02;
                 cot.d_sb_path[idx] -= s * scp * en * in0;
@@ -322,15 +320,14 @@ fn compute_metric_cotangents_pass1(
                     cot.d_sc_path[pi] += s * dsb * en * in0;
                 }
             }
-            // Coupled FCA
             if w_m_fca != 0.0 {
-                let (cva_rp, dcva_rp, _) = spos_mode(cache.cva_hat_all[idx], mode);
-                let (kva_rp, dkva_rp, _) = spos_mode(cache.kva_res_all[idx], mode);
+                let (cva_rp, dcva_rp, _) = spos_mode(ctx.cache.cva_hat_all[idx], mode);
+                let (kva_rp, dkva_rp, _) = spos_mode(ctx.cache.kva_res_all[idx], mode);
                 let e_fund = exp
                     - spec.fca_cva_deduction_weight * cva_rp
                     - spec.fca_kva_deduction_weight * kva_rp;
                 let (efp, defp, _) = spos_mode(e_fund, mode);
-                let wf = w_m_fca * idt * market.funding_borrow_spread;
+                let wf = w_m_fca * idt * ctx.market.funding_borrow_spread;
                 let bef = wf * scsb * in0 * defp;
                 bar_exp_net[idx] += bef;
                 bar_cva_hat[idx] -= bef * spec.fca_cva_deduction_weight * dcva_rp;
@@ -342,16 +339,14 @@ fn compute_metric_cotangents_pass1(
                 cot.d_sc_path[idx] += wf * sbc * efp * in0;
                 cot.d_sb_path[idx] += wf * scc * efp * in0;
             }
-            // FBA (sign w_m_fba = -1 in TotalXva)
             if w_m_fba != 0.0 {
-                let wf = w_m_fba * idt * market.funding_lend_spread;
+                let wf = w_m_fba * idt * ctx.market.funding_lend_spread;
                 bar_exp_net[idx] -= wf * scsb * in0 * den;
                 cot.d_lend += w_m_fba * idt * scsb * en * in0;
                 cot.beta_n0[idx] -= wf * scsb * en * in02;
                 cot.d_sc_path[idx] += wf * sbc * en * in0;
                 cot.d_sb_path[idx] += wf * scc * en * in0;
             }
-            // ColVA
             if w_m_col != 0.0 && has_csa {
                 let wc = w_m_col * idt * csa_sp;
                 bar_c_all[idx] += wc * scsb * in0;
@@ -360,9 +355,8 @@ fn compute_metric_cotangents_pass1(
                 cot.d_sc_path[idx] += wc * sbc * cvf * in0;
                 cot.d_sb_path[idx] += wc * scc * cvf * in0;
             }
-            // KVA
             if w_m_kva != 0.0 {
-                let cr = cache.kva_rec_cache[m].c_risk[p];
+                let cr = ctx.cache.kva_rec_cache[m].c_risk[p];
                 let wk = w_m_kva * idt * net_hurdle;
                 bar_c_risk[idx] += wk * scsb * in0;
                 let dnh = w_m_kva * idt * scsb * cr * in0;
@@ -374,71 +368,74 @@ fn compute_metric_cotangents_pass1(
             }
         }
 
-        // MVA cotangents (TotalXva only)
-        if w_m_mva != 0.0 && config.mpor_years > 0.0 {
-            let dsc = Q_99 * (config.mpor_years / dt).sqrt();
+        if w_m_mva != 0.0 && ctx.config.mpor_years > 0.0 {
+            let dsc = Q_99 * (ctx.config.mpor_years / dt).sqrt();
             let mut dv_buf = vec![0.0; np];
             let mut sw_buf = vec![0.0; np];
             let mut sdv = 0.0;
             for p in 0..np {
                 let idx = m * np + p;
-                let dv = primal.v_all[idx] + primal.cf_all[idx]
+                let dv = ctx.primal.v_all[idx] + ctx.primal.cf_all[idx]
                     - if m == 0 {
-                        primal.t0_mtm
+                        ctx.primal.t0_mtm
                     } else {
-                        primal.v_all[(m - 1) * np + p]
+                        ctx.primal.v_all[(m - 1) * np + p]
                     };
                 dv_buf[p] = dv;
                 sdv += dv;
-                sw_buf[p] = primal.sc[idx] * primal.sb[idx];
+                sw_buf[p] = ctx.primal.sc[idx] * ctx.primal.sb[idx];
             }
-            match config.dim_mode {
+            match ctx.config.dim_mode {
                 MvaDimMode::UnconditionalGaussian => {
                     let mdv = sdv * inv_p;
                     let var = dv_buf.iter().map(|&d| (d - mdv) * (d - mdv)).sum::<f64>() * inv_p;
                     let sig = if var > 0.0 { var.sqrt() } else { 0.0 };
                     let dim_m = dsc * sig;
-                    let sc0 = market.cpty_hazard.survival_probability(times[m]);
-                    let sb0 = market.own_hazard.survival_probability(times[m]);
-                    let df0 = primal.curves[0].discount_factor(times[m]);
+                    let sc0 = ctx.market.cpty_hazard.survival_probability(ctx.times[m]);
+                    let sb0 = ctx.market.own_hazard.survival_probability(ctx.times[m]);
+                    let df0 = ctx.primal.curves[0].discount_factor(ctx.times[m]);
                     let w0 = sc0 * sb0;
-                    let cv_c = if options.wwr.is_active() {
+                    let cv_c = if ctx.options.wwr.is_active() {
                         (0..np)
-                            .map(|p| (sw_buf[p] - w0) / primal.n0[m * np + p])
+                            .map(|p| (sw_buf[p] - w0) / ctx.primal.n0[m * np + p])
                             .sum::<f64>()
                             * inv_p
                     } else {
                         0.0
                     };
                     let ds = df0 * w0 + cv_c;
-                    let bds = w_m_mva * market.im_funding_spread * dt * dim_m;
+                    let bds = w_m_mva * ctx.market.im_funding_spread * dt * dim_m;
                     cot.d_im += w_m_mva * dt * ds * dim_m;
                     cot.d_df0[m] += bds * w0;
-                    let in0_m = if options.wwr.is_active() {
-                        (0..np).map(|p| 1.0 / primal.n0[m * np + p]).sum::<f64>() * inv_p
+                    let in0_m = if ctx.options.wwr.is_active() {
+                        (0..np)
+                            .map(|p| 1.0 / ctx.primal.n0[m * np + p])
+                            .sum::<f64>()
+                            * inv_p
                     } else {
                         0.0
                     };
                     cot.d_sc0[m] += bds * (df0 - in0_m) * sb0;
                     cot.d_sb0[m] += bds * (df0 - in0_m) * sc0;
-                    if options.wwr.is_active() {
+                    if ctx.options.wwr.is_active() {
                         for (p, &sw) in sw_buf.iter().enumerate() {
                             let idx = m * np + p;
-                            let n0f = primal.n0[idx];
+                            let n0f = ctx.primal.n0[idx];
                             let i0 = inv_p / n0f;
-                            cot.d_sc_path[idx] += bds * primal.sb[idx] * i0;
-                            cot.d_sb_path[idx] += bds * primal.sc[idx] * i0;
+                            cot.d_sc_path[idx] += bds * ctx.primal.sb[idx] * i0;
+                            cot.d_sb_path[idx] += bds * ctx.primal.sc[idx] * i0;
                             cot.beta_n0[idx] -= bds * (sw - w0) * i0 / n0f;
                         }
                     }
                     if sig > 0.0 {
-                        let mc = w_m_mva * market.im_funding_spread * dt * ds * dsc * inv_p / sig;
+                        let mc =
+                            w_m_mva * ctx.market.im_funding_spread * dt * ds * dsc * inv_p / sig;
                         let mg = dv_buf.iter().map(|&d| mc * (d - mdv)).sum::<f64>() * inv_p;
                         for (p, &d) in dv_buf.iter().enumerate() {
                             let g = mc * (d - mdv) - mg;
                             cot.alpha_v[m * np + p] += g;
                             cot.cf_cot[m * np + p] += g;
-                            if m > 0 && primal.grid.exp_to_sim[m - 1] != 0 {
+                            if m > 0 && ctx.primal.grid.exp_to_sim[m - 1] != 0 {
                                 cot.alpha_v[(m - 1) * np + p] -= g;
                             } else {
                                 cot.alpha_t0 -= g;
@@ -451,9 +448,9 @@ fn compute_metric_cotangents_pass1(
                     basis_kind: bk,
                     ridge_lambda: rl,
                 } => {
-                    let mw = w_m_mva * market.im_funding_spread * dt;
-                    let st_sl = &primal.exp_states[m * np * dim..(m + 1) * np * dim];
-                    let n0_sl = &primal.n0[m * np..(m + 1) * np];
+                    let mw = w_m_mva * ctx.market.im_funding_spread * dt;
+                    let st_sl = &ctx.primal.exp_states[m * np * dim..(m + 1) * np * dim];
+                    let n0_sl = &ctx.primal.n0[m * np..(m + 1) * np];
                     let reg = fit_conditional_dim_regression_weighted_f64(
                         st_sl,
                         np,
@@ -474,15 +471,15 @@ fn compute_metric_cotangents_pass1(
                         let g = reg.d_dv[p];
                         cot.alpha_v[idx] += g;
                         cot.cf_cot[idx] += g;
-                        if m > 0 && primal.grid.exp_to_sim[m - 1] != 0 {
+                        if m > 0 && ctx.primal.grid.exp_to_sim[m - 1] != 0 {
                             cot.alpha_v[(m - 1) * np + p] -= g;
                         } else {
                             cot.alpha_t0 -= g;
                         }
                         cot.beta_n0[idx] += reg.d_n0[p];
                         let id = reg.im_path[p] / n0_sl[p];
-                        cot.d_sc_path[idx] += inv_p * mw * primal.sb[idx] * id;
-                        cot.d_sb_path[idx] += inv_p * mw * primal.sc[idx] * id;
+                        cot.d_sc_path[idx] += inv_p * mw * ctx.primal.sb[idx] * id;
+                        cot.d_sb_path[idx] += inv_p * mw * ctx.primal.sc[idx] * id;
                     }
                     for i in 0..(np * dim) {
                         cot.gamma_state[m * np * dim + i] += reg.d_state[i];
@@ -491,24 +488,41 @@ fn compute_metric_cotangents_pass1(
             }
         }
     }
+    Ok(())
+}
 
-    // Step Rev 6: Forward sweep (adjoint of backward Albanese–Crépey KVA recursion).
+/// Step Rev 6: Forward sweep (adjoint of backward Albanese–Crépey KVA recursion).
+fn unfold_backward_kva_cotangents(
+    ctx: &Pass1RevCtx<'_>,
+    bar_c_risk: &mut [f64],
+    bar_kva_res: &[f64],
+    cot: &mut DynMetricCotangents,
+) -> Vec<f64> {
+    let (nt, np, dim) = (
+        ctx.times.len(),
+        ctx.config.n_paths,
+        ctx.primal.cam.state_dim(),
+    );
+    let spec = &ctx.options.capital;
+    let adj_mode = ctx.options.surrogate_adjoint_mode;
+    let net_hurdle = spec.hurdle_rate - spec.capital_funding_spread;
+    let gamma_fung = spec.fungible_reserve_fraction;
+
     let mut bar_k_req = vec![0.0; nt * np];
     let mut bar_running_tail = vec![0.0; np];
 
     for m in 0..nt {
-        let dt = cache.dts[m];
-        let kc_step = &cache.kva_rec_cache[m];
+        let dt = ctx.cache.dts[m];
+        let kc_step = &ctx.cache.kva_rec_cache[m];
         let mut bar_raw_cont = vec![0.0; np];
         for p in 0..np {
             let idx = m * np + p;
-            // running_tail accumulated from step m:
             let brt = bar_running_tail[p];
             if brt != 0.0 && dt > 0.0 {
                 let (scc, sbc, n0f, cr) = (
-                    primal.sc[idx],
-                    primal.sb[idx],
-                    primal.n0[idx],
+                    ctx.primal.sc[idx],
+                    ctx.primal.sb[idx],
+                    ctx.primal.n0[idx],
                     kc_step.c_risk[p],
                 );
                 let scsb = scc * sbc;
@@ -521,7 +535,6 @@ fn compute_metric_cotangents_pass1(
                 cot.d_sc_path[idx] += brt * net_hurdle * sbc * dt * cr * in0;
                 cot.d_sb_path[idx] += brt * net_hurdle * scc * dt * cr * in0;
             }
-            // kva_res = kva_cont + net_hurdle * c_risk * dt
             let bkr = bar_kva_res[idx];
             let mut bar_kc = bkr;
             if bkr != 0.0 {
@@ -530,7 +543,6 @@ fn compute_metric_cotangents_pass1(
                 cot.capital.d_hurdle_rate += dnh;
                 cot.capital.d_capital_funding_spread -= dnh;
             }
-            // c_risk = smax(k_req - gamma_fung * kva_cont, 0)
             let bcr = bar_c_risk[idx];
             if bcr != 0.0 {
                 bar_k_req[idx] += bcr * kc_step.d_crisk_dkreq[p];
@@ -543,7 +555,7 @@ fn compute_metric_cotangents_pass1(
 
         if m + 1 < nt
             && bar_raw_cont.iter().any(|&x| x != 0.0)
-            && let Some(fit) = cache.surr_fits[m].as_ref()
+            && let Some(fit) = ctx.cache.surr_fits[m].as_ref()
         {
             let mut bar_w_kva = vec![0.0; np];
             vjp_primal_projection_f64(
@@ -565,7 +577,7 @@ fn compute_metric_cotangents_pass1(
                     continue;
                 }
                 let idx = m * np + p;
-                let (scc, sbc, n0f) = (primal.sc[idx], primal.sb[idx], primal.n0[idx]);
+                let (scc, sbc, n0f) = (ctx.primal.sc[idx], ctx.primal.sb[idx], ctx.primal.n0[idx]);
                 let den = scc * sbc;
                 if den > 1e-18 {
                     let tail_m = kc_step.w_kva[p] * den / n0f;
@@ -577,22 +589,31 @@ fn compute_metric_cotangents_pass1(
             }
         }
     }
+    bar_k_req
+}
 
-    // Step Rev 5: Output Floor & Leverage Ratio -> (bar_ead, bar_em_lr, bar_k_sa_cva, bar_k_ba_cva).
+/// Step Rev 5: Output Floor & Leverage Ratio -> `(bar_ead, bar_em_lr, bar_k_sa_cva, bar_k_ba_cva)`.
+fn unfold_output_floor_cotangents(
+    ctx: &Pass1RevCtx<'_>,
+    bar_k_req: &[f64],
+    cot: &mut DynMetricCotangents,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let (nt, np) = (ctx.times.len(), ctx.config.n_paths);
+    let spec = &ctx.options.capital;
     let mut bar_ead = vec![0.0; nt * np];
     let mut bar_em_lr = vec![0.0; nt * np];
     let mut bar_k_sa_cva = vec![0.0; nt * np];
     let mut bar_k_ba_cva = vec![0.0; nt * np];
 
     for m in 0..nt {
-        let m_eff_m = primal.fmap.m_eff[m + 1];
+        let m_eff_m = ctx.primal.fmap.m_eff[m + 1];
         for p in 0..np {
             let idx = m * np + p;
             let bk = bar_k_req[idx];
             if bk == 0.0 {
                 continue;
             }
-            let cf = cache.cap_floor_cache[idx];
+            let cf = ctx.cache.cap_floor_cache[idx];
             cot.capital.d_cet1_plus_buffers_ratio += bk * cf.d_kreq_d_cet1;
             cot.capital.d_output_floor_ratio += bk * cf.d_kreq_d_floor;
             cot.capital.d_leverage_ratio_min += bk * cf.d_kreq_d_lr_min;
@@ -602,7 +623,6 @@ fn compute_metric_cotangents_pass1(
             let b_rwa_mod = bk * cf.d_kreq_d_rwa_model;
             let mut b_rwa_cva = b_rwa_sa;
 
-            // RWA_SA = ccr_sa_rw * EAD + RWA_CVA
             bar_ead[idx] += b_rwa_sa * spec.ccr_sa_risk_weight;
             cot.capital.d_ccr_sa_risk_weight += b_rwa_sa * cf.ead;
 
@@ -647,8 +667,30 @@ fn compute_metric_cotangents_pass1(
             }
         }
     }
+    (bar_ead, bar_em_lr, bar_k_sa_cva, bar_k_ba_cva)
+}
 
-    // Step Rev 4: BA-CVA + MAR50 SA-CVA + Differential Surrogate VJP -> (bar_Y, bar_Z, bar_CS).
+/// Step Rev 4: BA-CVA + MAR50 SA-CVA + Differential Surrogate VJP -> label unfolding.
+#[allow(clippy::too_many_arguments)]
+fn unfold_cva_capital_and_surrogate_cotangents(
+    ctx: &Pass1RevCtx<'_>,
+    bar_cva_hat: &[f64],
+    bar_k_sa_cva: &[f64],
+    bar_k_ba_cva: &[f64],
+    bar_ead: &mut [f64],
+    bar_exp_net: &mut [f64],
+    bar_c_all: &mut [f64],
+    cot: &mut DynMetricCotangents,
+) {
+    let (nt, np, dim) = (
+        ctx.times.len(),
+        ctx.config.n_paths,
+        ctx.primal.cam.state_dim(),
+    );
+    let n_fx = ctx.market.fx_spots.len();
+    let spec = &ctx.options.capital;
+    let adj_mode = ctx.options.surrogate_adjoint_mode;
+
     let mut bar_y_cva = vec![0.0; nt * np];
     let mut bar_z_cva = vec![0.0; nt * np * dim];
     let mut bar_cs_lbl = vec![0.0; nt * np * 5];
@@ -667,7 +709,7 @@ fn compute_metric_cotangents_pass1(
         for p in 0..np {
             let idx = m * np + p;
             if bar_k_ba_cva[idx] != 0.0 {
-                let (dk_dead, dk_drw) = cache.ba_cva_cache[idx];
+                let (dk_dead, dk_drw) = ctx.cache.ba_cva_cache[idx];
                 bar_ead[idx] += bar_k_ba_cva[idx] * dk_dead;
                 cot.capital.d_cva_ba_risk_weight += bar_k_ba_cva[idx] * dk_drw;
             }
@@ -676,37 +718,36 @@ fn compute_metric_cotangents_pass1(
                 continue;
             }
             any_sacva = true;
-            let (d_cva_s, d_h_s) = &cache.sa_cva_grad_cache[idx];
+            let (d_cva_s, d_h_s) = &ctx.cache.sa_cva_grad_cache[idx];
             let tot_dcva =
-                accumulate_total_cva_factor_grad(&primal.sa_cva_layout, spec, d_cva_s, d_h_s);
-            // Pull back MAR50 factor cotangents into (bar_g_hat_m, bar_cs_fit_m).
-            for c in 0..primal.cam.num_currencies() {
-                let jac = primal.fmap.ir_state_to_rate_jac[m + 1][c];
+                accumulate_total_cva_factor_grad(&ctx.primal.sa_cva_layout, spec, d_cva_s, d_h_s);
+            for c in 0..ctx.primal.cam.num_currencies() {
+                let jac = ctx.primal.fmap.ir_state_to_rate_jac[m + 1][c];
                 let mut g_ir = 0.0;
-                for (&fi, &w) in primal.sa_cva_layout.ir_factor_indices[c]
+                for (&fi, &w) in ctx.primal.sa_cva_layout.ir_factor_indices[c]
                     .iter()
-                    .zip(&primal.fmap.ir_tenor_weights[m + 1][c])
+                    .zip(&ctx.primal.fmap.ir_tenor_weights[m + 1][c])
                 {
                     g_ir += bsa * tot_dcva[fi] * w * jac;
                 }
-                bar_g_hat_m[p * dim + primal.cam.ir_state_idx(c)] += g_ir;
-                if let Some(inf_fi) = primal.sa_cva_layout.inf_factor_indices[c] {
+                bar_g_hat_m[p * dim + ctx.primal.cam.ir_state_idx(c)] += g_ir;
+                if let Some(inf_fi) = ctx.primal.sa_cva_layout.inf_factor_indices[c] {
                     let g_inf = bsa * tot_dcva[inf_fi];
-                    for (ii, ic) in primal.cam.inf.iter().enumerate() {
+                    for (ii, ic) in ctx.primal.cam.inf.iter().enumerate() {
                         if ic.currency_idx() == c {
-                            let (zi, _) = primal.cam.inf_state_indices(ii);
+                            let (zi, _) = ctx.primal.cam.inf_state_indices(ii);
                             bar_g_hat_m[p * dim + zi] += g_inf;
                         }
                     }
                 }
             }
             for f in 0..n_fx {
-                if let Some(fi) = primal.sa_cva_layout.fx_factor_indices[f] {
-                    bar_g_hat_m[p * dim + primal.cam.fx_state_idx(f)] += bsa * tot_dcva[fi];
+                if let Some(fi) = ctx.primal.sa_cva_layout.fx_factor_indices[f] {
+                    bar_g_hat_m[p * dim + ctx.primal.cam.fx_state_idx(f)] += bsa * tot_dcva[fi];
                 }
             }
             for b in 0..5 {
-                let fi = primal.sa_cva_layout.cr_factor_indices[b];
+                let fi = ctx.primal.sa_cva_layout.cr_factor_indices[b];
                 bar_cs_fit_m[b][p] += bsa * tot_dcva[fi];
             }
         }
@@ -714,14 +755,14 @@ fn compute_metric_cotangents_pass1(
         let bar_y_hat_m = &bar_cva_hat[m * np..(m + 1) * np];
         let any_y_hat = bar_y_hat_m.iter().any(|&x| x != 0.0);
         if (any_sacva || any_y_hat)
-            && let Some(fit) = cache.surr_fits[m].as_ref()
+            && let Some(fit) = ctx.cache.surr_fits[m].as_ref()
         {
             let (by_m, bz_m, bx_m) = vjp_diff_surrogate_f64(
                 fit,
                 np,
                 dim,
-                &cache.y_cva[m * np..(m + 1) * np],
-                &cache.z_cva[m * np * dim..(m + 1) * np * dim],
+                &ctx.cache.y_cva[m * np..(m + 1) * np],
+                &ctx.cache.z_cva[m * np * dim..(m + 1) * np * dim],
                 &spec.surrogate,
                 adj_mode,
                 bar_y_hat_m,
@@ -738,7 +779,7 @@ fn compute_metric_cotangents_pass1(
                 for b in 0..5 {
                     if bar_cs_fit_m[b].iter().any(|&x| x != 0.0) {
                         let lbl_b: Vec<f64> = (0..np)
-                            .map(|p| cache.cs_labels[(m * np + p) * 5 + b])
+                            .map(|p| ctx.cache.cs_labels[(m * np + p) * 5 + b])
                             .collect();
                         let mut bar_lbl_b = vec![0.0; np];
                         vjp_primal_projection_f64(
@@ -747,8 +788,8 @@ fn compute_metric_cotangents_pass1(
                             dim,
                             spec.surrogate.degree,
                             &lbl_b,
-                            &cache.cs_proj_cache[m].0[b],
-                            &cache.cs_proj_cache[m].1[b],
+                            &ctx.cache.cs_proj_cache[m].0[b],
+                            &ctx.cache.cs_proj_cache[m].1[b],
                             adj_mode,
                             &bar_cs_fit_m[b],
                             &mut bar_lbl_b,
@@ -763,29 +804,40 @@ fn compute_metric_cotangents_pass1(
         }
     }
 
-    // Unfold bar_y_cva, bar_cs_lbl, and bar_z_cva into (bar_exp_net, beta_n0, d_sc_path, d_sb_path,
-    // bar_dv_dx_flat, bar_reset_flat).
     if bar_y_cva.iter().any(|&x| x != 0.0)
         || bar_cs_lbl.iter().any(|&x| x != 0.0)
         || bar_z_cva.iter().any(|&x| x != 0.0)
     {
         unfold_cva_label_cotangents(
-            market,
-            options,
-            primal,
-            cache,
-            reset_slots,
-            berm_reset_slots,
-            times,
+            ctx,
             &bar_y_cva,
             &bar_z_cva,
             &bar_cs_lbl,
-            &mut bar_exp_net,
-            &mut cot,
+            bar_exp_net,
+            bar_c_all,
+            cot,
         );
     }
+}
 
-    // Step Rev 3: Pathwise SA-CCR & LEV30 -> (bar_exp_net, bar_v_direct, gamma_state, bar_opt_fwd, csa/capital).
+/// Step Rev 3: Pathwise SA-CCR & LEV30 -> `(bar_exp_net, bar_v_direct, gamma_state, bar_opt_fwd, csa/capital)`.
+fn unfold_saccr_cotangents(
+    ctx: &Pass1RevCtx<'_>,
+    bar_ead: &[f64],
+    bar_em_lr: &[f64],
+    bar_exp_net: &mut [f64],
+    bar_v_direct: &mut [f64],
+    cot: &mut DynMetricCotangents,
+) {
+    let (nt, np, dim) = (
+        ctx.times.len(),
+        ctx.config.n_paths,
+        ctx.primal.cam.state_dim(),
+    );
+    let n_fx = ctx.market.fx_spots.len();
+    let n_opt = ctx.primal.saccr_layout.n_opt_obs;
+    let spec = &ctx.options.capital;
+
     for m in 0..nt {
         for p in 0..np {
             let idx = m * np + p;
@@ -793,7 +845,7 @@ fn compute_metric_cotangents_pass1(
             if be == 0.0 && bem == 0.0 {
                 continue;
             }
-            let sc_n = &cache.saccr_cache[idx];
+            let sc_n = &ctx.cache.saccr_cache[idx];
             bar_exp_net[idx] += be * sc_n.d_ead_d_exp;
             if matches!(
                 spec.leverage_exposure_mode,
@@ -810,13 +862,14 @@ fn compute_metric_cotangents_pass1(
             let b_addon = be * sc_n.d_ead_d_addon + bem * sc_n.d_em_d_addon;
             if spec.saccr_mode == DynamicSaCcrMode::StaticAddonLegacy {
                 for f in 0..n_fx {
-                    cot.d_fx_addon[f] += b_addon * cache.legacy_addon_dfx[m * n_fx + f];
+                    cot.d_fx_addon[f] += b_addon * ctx.cache.legacy_addon_dfx[m * n_fx + f];
                 }
             } else {
                 for f in 0..n_fx {
                     let dfx = sc_n.d_addon_d_fx_state[f];
                     if dfx != 0.0 {
-                        cot.gamma_state[idx * dim + primal.cam.fx_state_idx(f)] += b_addon * dfx;
+                        cot.gamma_state[idx * dim + ctx.primal.cam.fx_state_idx(f)] +=
+                            b_addon * dfx;
                     }
                 }
                 for &(opt_slot, dopt) in &sc_n.d_addon_d_opt_fwd {
@@ -836,7 +889,7 @@ fn compute_metric_cotangents_pass1(
                     * sc_n.d_rc_d_floor;
                 if b_rc_fl != 0.0 {
                     cot.capital.d_saccr_nica -= b_rc_fl;
-                    if options.csa.is_some() {
+                    if ctx.options.csa.is_some() {
                         cot.csa.d_threshold_call += b_rc_fl;
                         cot.csa.d_mta_call += b_rc_fl;
                     }
@@ -844,8 +897,84 @@ fn compute_metric_cotangents_pass1(
             }
         }
     }
+}
 
-    // Step Rev 2: Unfold MPoR-CSA collateral & unpaid cashflow gap into (alpha_v, cf_cot, cf_date_cot, beta_n0, alpha_t0, csa).
+/// Exact Pass-1 reverse sweep producing all pathwise and prefix cotangents for one target metric
+/// (`CVA`, `KVA`, or `TotalXVA`) under either `FrozenSurrogate` or `FullRegressionVjp`.
+#[allow(clippy::too_many_arguments)]
+fn compute_metric_cotangents_pass1(
+    metric: TargetMetric,
+    config: &CgXvaConfig,
+    market: &CgXvaMarketInputs<f64>,
+    options: &DynamicCapitalKvaOptions<f64>,
+    primal: &DynPrimalPathData<f64>,
+    cache: &Pass1ReverseCache,
+    reset_slots: &[ResetSlotDesc],
+    berm_reset_slots: &[BermResetSlotDesc],
+    times: &[f64],
+) -> DynResult<DynMetricCotangents> {
+    let ctx = Pass1RevCtx {
+        config,
+        market,
+        options,
+        primal,
+        cache,
+        reset_slots,
+        berm_reset_slots,
+        times,
+    };
+    let (nt, np, dim) = (times.len(), config.n_paths, primal.cam.state_dim());
+    let n_fx = market.fx_spots.len();
+    let n_opt = primal.saccr_layout.n_opt_obs;
+
+    let mut cot = DynMetricCotangents::zeros(
+        nt,
+        np,
+        dim,
+        n_fx,
+        n_opt,
+        reset_slots.len(),
+        berm_reset_slots.len(),
+    );
+    let mut bar_exp_net = vec![0.0; nt * np];
+    let mut bar_c_all = vec![0.0; nt * np];
+    let mut bar_v_direct = vec![0.0; nt * np];
+    let mut bar_c_risk = vec![0.0; nt * np];
+    let mut bar_kva_res = vec![0.0; nt * np];
+    let mut bar_cva_hat = vec![0.0; nt * np];
+
+    seed_xva_metric_cotangents(
+        &ctx,
+        metric,
+        &mut bar_exp_net,
+        &mut bar_c_all,
+        &mut bar_c_risk,
+        &mut bar_kva_res,
+        &mut bar_cva_hat,
+        &mut cot,
+    )?;
+    let bar_k_req = unfold_backward_kva_cotangents(&ctx, &mut bar_c_risk, &bar_kva_res, &mut cot);
+    let (mut bar_ead, bar_em_lr, bar_k_sa_cva, bar_k_ba_cva) =
+        unfold_output_floor_cotangents(&ctx, &bar_k_req, &mut cot);
+    unfold_cva_capital_and_surrogate_cotangents(
+        &ctx,
+        &bar_cva_hat,
+        &bar_k_sa_cva,
+        &bar_k_ba_cva,
+        &mut bar_ead,
+        &mut bar_exp_net,
+        &mut bar_c_all,
+        &mut cot,
+    );
+    unfold_saccr_cotangents(
+        &ctx,
+        &bar_ead,
+        &bar_em_lr,
+        &mut bar_exp_net,
+        &mut bar_v_direct,
+        &mut cot,
+    );
+
     for i in 0..(nt * np) {
         cot.alpha_v[i] += bar_v_direct[i];
     }
@@ -862,21 +991,24 @@ fn compute_metric_cotangents_pass1(
     Ok(cot)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn unfold_cva_label_cotangents(
-    market: &CgXvaMarketInputs<f64>,
-    options: &DynamicCapitalKvaOptions<f64>,
-    primal: &DynPrimalPathData<f64>,
-    cache: &Pass1ReverseCache,
-    reset_slots: &[ResetSlotDesc],
-    berm_reset_slots: &[BermResetSlotDesc],
-    times: &[f64],
+    ctx: &Pass1RevCtx<'_>,
     bar_y: &[f64],
     bar_z: &[f64],
     bar_cs: &[f64],
     bar_exp_net: &mut [f64],
+    bar_c_all: &mut [f64],
     cot: &mut DynMetricCotangents,
 ) {
+    let (market, options, primal, cache, reset_slots, berm_reset_slots, times) = (
+        ctx.market,
+        ctx.options,
+        ctx.primal,
+        ctx.cache,
+        ctx.reset_slots,
+        ctx.berm_reset_slots,
+        ctx.times,
+    );
     let (nt, np, dim) = (
         times.len(),
         primal.n0.len() / times.len(),
@@ -885,6 +1017,7 @@ fn unfold_cva_label_cotangents(
     let mode = options.capital.smooth_mode;
     let z0_i = primal.cam.ir_state_idx(0);
     let lgdc = market.lgd_counterparty;
+    let has_csa = options.csa.is_some();
     let csa_lag = options.csa.as_ref().map_or(0, |c| c.mpor_steps);
     let mut fx_ccy_of_state = vec![None; dim];
     for f in 0..primal.cam.fx.len() {
@@ -926,7 +1059,8 @@ fn unfold_cva_label_cotangents(
         .map(|&t| cr_h_vec(options.wwr.own_cr_idx, t))
         .collect();
 
-    let mut csa_dv = vec![0.0; if options.csa.is_some() { nt * np } else { 0 }];
+    let mut csa_dv = vec![0.0; if has_csa { nt * np } else { 0 }];
+    let mut bar_csa_th = vec![0.0; if has_csa { nt * np } else { 0 }];
     if let Some(csa) = &options.csa {
         for i in 0..(nt * np) {
             csa_dv[i] = csa_partials(cache.csa_vlag[i], csa).0;
@@ -975,7 +1109,6 @@ fn unfold_cva_label_cotangents(
             let scale_m = n0_m / den_m;
             let t_now = times[m];
 
-            // Scale factor (n0_m / (sc_m * sb_m)) adjoints from y_m, z_m, cs_m.
             let mut b_scale = by_m * (cache.y_cva[idx_m] / scale_m);
             if any_z {
                 for d in 0..dim {
@@ -1001,74 +1134,37 @@ fn unfold_cva_label_cotangents(
                 }
             }
 
-            // Recompute forward grad_v, grad_e on k = (m+1)..nt only if any_z.
             if any_z {
-                for k in (m + 1)..nt {
-                    let idx_k = k * np + p;
-                    let j_mat = &j_cum[m][k];
-                    let dv_k = &primal.dv_dx_all[idx_k * dim..(idx_k + 1) * dim];
-                    for c in 0..dim {
-                        let mut s = 0.0;
-                        for r in 0..dim {
-                            s += j_mat[r * dim + c] * dv_k[r];
-                        }
-                        grad_v[k * dim + c] = s;
-                    }
-                    for rst in &primal.resets_all[idx_k] {
-                        let rtol = time_tol(rst.reset_time.max(t_now));
-                        if rst.reset_time >= t_now - rtol {
-                            grad_v[k * dim + rst.state_idx] += rst.deriv;
-                            if rst.reset_time > t_now + rtol
-                                && let Some(f_ccy) = fx_ccy_of_state[rst.state_idx]
-                            {
-                                let dh0 =
-                                    primal.cam.ir[0].h(rst.reset_time) - primal.cam.ir[0].h(t_now);
-                                let dhf = primal.cam.ir[f_ccy].h(rst.reset_time)
-                                    - primal.cam.ir[f_ccy].h(t_now);
-                                grad_v[k * dim + z0_i] += dh0 * rst.deriv;
-                                grad_v[k * dim + primal.cam.ir_state_idx(f_ccy)] -= dhf * rst.deriv;
-                            }
-                        }
-                    }
-                }
-                if options.csa.is_some() {
-                    for k in (m + 1)..nt {
-                        let idx_k = k * np + p;
-                        let th = cache.csa_th[idx_k];
-                        let dv = csa_dv[idx_k];
-                        let om_th = 1.0 - th;
-                        let has_prev = k > m + 1;
-                        let has_lag = k >= csa_lag && (k - csa_lag) > m;
-                        for d in 0..dim {
-                            let mut gc = 0.0;
-                            if has_prev {
-                                gc += om_th * grad_c[(k - 1) * dim + d];
-                            }
-                            if has_lag {
-                                gc += th * dv * grad_v[(k - csa_lag) * dim + d];
-                            }
-                            grad_c[k * dim + d] = gc;
-                            grad_e[k * dim + d] = grad_v[k * dim + d] - gc;
-                        }
-                    }
-                } else if let Some(h) = market.csa_threshold {
-                    for k in (m + 1)..nt {
-                        let active = primal.v_all[k * np + p].abs() <= h;
-                        for d in 0..dim {
-                            grad_e[k * dim + d] = if active { grad_v[k * dim + d] } else { 0.0 };
-                        }
-                    }
-                } else {
-                    for k in (m + 1)..nt {
-                        for d in 0..dim {
-                            grad_e[k * dim + d] = grad_v[k * dim + d];
-                        }
-                    }
-                }
+                propagate_cva_state_grads(
+                    &primal.cam,
+                    has_csa,
+                    csa_lag,
+                    &cache.csa_th,
+                    &csa_dv,
+                    market.csa_threshold,
+                    &primal.v_all,
+                    &j_cum[m],
+                    &primal.dv_dx_all,
+                    0,
+                    &primal.resets_all,
+                    None,
+                    &fx_ccy_of_state,
+                    &h0_t,
+                    h0_t[m],
+                    None,
+                    t_now,
+                    m + 1,
+                    nt,
+                    np,
+                    p,
+                    dim,
+                    &mut grad_v,
+                    &mut grad_c,
+                    &mut grad_e,
+                );
                 bar_grad_e.fill(0.0);
             }
 
-            // Propagate b_u, b_gu, and bcs_m across future steps k = (m+1)..nt.
             for k in (m + 1)..nt {
                 if cache.dts[k] <= 0.0 {
                     continue;
@@ -1082,7 +1178,6 @@ fn unfold_cva_label_cotangents(
                 let dsc = sc_p - sc_c;
                 let w_k = lgdc * sb_p * dsc * in0;
 
-                // Accumulate scalar bar_du_k from b_u and numeraire/own-WWR terms in b_gu.
                 let mut b_du = b_u;
                 if any_z {
                     b_du -= b_gu[z0_i] * h0_t[k];
@@ -1108,12 +1203,10 @@ fn unfold_cva_label_cotangents(
                     cot.d_sc_path[idx_k] -= b_du * lgdc * sb_p * ep * in0;
                 }
 
-                // Exposure-gradient term in b_gu: w_k * dep * dot(b_gu, grad_e[k]).
                 if any_z {
                     let dot_ge: f64 = (0..dim).map(|d| b_gu[d] * grad_e[k * dim + d]).sum();
                     if dot_ge != 0.0 {
                         let b_wg = dot_ge;
-                        // wg = w_k * dep
                         bar_exp_net[idx_k] += b_wg * w_k * d2ep;
                         let b_wk = b_wg * dep;
                         cot.beta_n0[idx_k] -= b_wk * w_k * in0;
@@ -1126,7 +1219,6 @@ fn unfold_cva_label_cotangents(
                         bar_grad_e[k * dim + d] += b_gu[d] * wg;
                     }
 
-                    // WWR counterparty survival gradient term in b_gu.
                     if options.wwr.cpty_cr_idx.is_some() {
                         let jk = &j_cum[m][k];
                         let (mut dot_hp, mut dot_hk) = (0.0, 0.0);
@@ -1153,7 +1245,6 @@ fn unfold_cva_label_cotangents(
                     }
                 }
 
-                // Credit-spread label term bcs_m:
                 if any_cs {
                     let om_k = &primal.fmap.cr_omega[m + 1][k];
                     let om_p = if k > m + 1 {
@@ -1178,10 +1269,9 @@ fn unfold_cva_label_cotangents(
                 }
             }
 
-            // Unfold bar_grad_e -> bar_grad_v -> (bar_dv_dx_flat, bar_reset_flat).
             if any_z {
                 bar_grad_v.fill(0.0);
-                if options.csa.is_some() {
+                if has_csa {
                     bar_grad_c.fill(0.0);
                     for k in ((m + 1)..nt).rev() {
                         let idx_k = k * np + p;
@@ -1190,17 +1280,21 @@ fn unfold_cva_label_cotangents(
                         let om_th = 1.0 - th;
                         let has_prev = k > m + 1;
                         let has_lag = k >= csa_lag && (k - csa_lag) > m;
+                        let mut b_th = 0.0;
                         for d in 0..dim {
                             let bge = bar_grad_e[k * dim + d];
                             bar_grad_v[k * dim + d] += bge;
                             let bgc = bar_grad_c[k * dim + d] - bge;
                             if has_prev {
                                 bar_grad_c[(k - 1) * dim + d] += bgc * om_th;
+                                b_th -= bgc * grad_c[(k - 1) * dim + d];
                             }
                             if has_lag {
                                 bar_grad_v[(k - csa_lag) * dim + d] += bgc * th * dv;
+                                b_th += bgc * dv * grad_v[(k - csa_lag) * dim + d];
                             }
                         }
+                        bar_csa_th[idx_k] += b_th;
                     }
                 } else if let Some(h) = market.csa_threshold {
                     for k in (m + 1)..nt {
@@ -1255,6 +1349,50 @@ fn unfold_cva_label_cotangents(
                             cot.bar_berm_reset_flat[bslot_i * np + p] +=
                                 bar_grad_v[k * dim + bsl.state_idx];
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Unfold smooth-MTA theta cotangents bar_csa_th -> (mta_call/post, threshold/IA, alpha_v, bar_c_all).
+    if let Some(csa) = &options.csa
+        && csa.mta_smooth_eps > 0.0
+    {
+        for p in 0..np {
+            for k in 0..nt {
+                let idx_k = k * np + p;
+                let bth = bar_csa_th[idx_k];
+                if bth == 0.0 {
+                    continue;
+                }
+                let (dth_dd, dth_dm, ic) = mta_theta_partials(cache.csa_d[idx_k], csa);
+                if dth_dm != 0.0 {
+                    if ic {
+                        cot.csa.d_mta_call += bth * dth_dm;
+                    } else {
+                        cot.csa.d_mta_post += bth * dth_dm;
+                    }
+                }
+                let bd = bth * dth_dd;
+                if bd != 0.0 {
+                    let (dv, dhc, dhp, dia) = csa_partials(cache.csa_vlag[idx_k], csa);
+                    cot.csa.d_threshold_call += bd * dhc;
+                    cot.csa.d_threshold_post += bd * dhp;
+                    cot.csa.d_independent_amount += bd * dia;
+                    if k >= csa_lag {
+                        cot.alpha_v[(k - csa_lag) * np + p] += bd * dv;
+                    } else {
+                        cot.alpha_t0 += bd * dv;
+                    }
+                    if k > 0 {
+                        bar_c_all[(k - 1) * np + p] -= bd;
+                    } else {
+                        let (dv0, dhc0, dhp0, dia0) = csa_partials(primal.t0_mtm, csa);
+                        cot.csa.d_threshold_call -= bd * dhc0;
+                        cot.csa.d_threshold_post -= bd * dhp0;
+                        cot.csa.d_independent_amount -= bd * dia0;
+                        cot.alpha_t0 -= bd * dv0;
                     }
                 }
             }
@@ -1369,7 +1507,7 @@ fn unfold_csa_cotangents_dyn(
 }
 
 // ===========================================================================
-// 6. 8-Lane `ArenaTape<F64x8>` Prefix-Checkpointed SIMD AAD Engine
+// 2. 8-Lane `ArenaTape<F64x8>` Prefix-Checkpointed SIMD AAD Engine
 // ===========================================================================
 
 impl DynamicCapitalSimdAadReport {
@@ -1953,6 +2091,15 @@ fn run_dynamic_pass2_simd(
                 active_seed,
             };
 
+            if (any_dv_dx || any_reset || any_berm_reset) && reset_chunk.len() != reset_slots.len()
+            {
+                return Err(DynamicCapitalKvaError::InvalidInput(format!(
+                    "SIMD reset slot count mismatch: got {}, expected {}",
+                    reset_chunk.len(),
+                    reset_slots.len()
+                )));
+            }
+
             let prop_one = |acc: &mut SimdAdjointAccumulator,
                             cot: &DynMetricCotangents,
                             bm: &[(TapeVar8, F64x8)],
@@ -1965,7 +2112,7 @@ fn run_dynamic_pass2_simd(
                     (&opt_fwd_chunk, &cot.bar_opt_fwd_flat),
                     (&dv_dx_chunk, &cot.bar_dv_dx_flat),
                     (
-                        if reset_chunk.len() == reset_slots.len() {
+                        if any_dv_dx || any_reset || any_berm_reset {
                             &reset_chunk
                         } else {
                             &[]

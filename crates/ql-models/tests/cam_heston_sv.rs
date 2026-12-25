@@ -1922,7 +1922,7 @@ fn adversarial_regressions_go_quanto_girsanov_composite_calib_qe_and_smiles() {
         ..CamHestonCalibrationConfig::default()
     };
 
-    // 1. [CRITICAL-1] GO sqrt(v) at (theta == 0, sigma_v == 0, v0 > 0) and large noncentrality half_lam > 40:
+    // 1. GO sqrt(v) at (theta == 0, sigma_v == 0, v0 > 0) and large noncentrality half_lam > 40:
     {
         let ir0 = IrLgm1fParametrization::from_lgm_constant(0.03, 0.008).unwrap();
         let ir1 = IrLgm1fParametrization::from_lgm_constant(0.02, 0.007).unwrap();
@@ -2023,7 +2023,7 @@ fn adversarial_regressions_go_quanto_girsanov_composite_calib_qe_and_smiles() {
         );
     }
 
-    // 2. [CRITICAL-2] Finite-time Riccati blow-up & branch-cut guard in Quanto mode:
+    // 2. Finite-time Riccati blow-up & branch-cut guard in Quanto mode:
     {
         let ir0 = IrLgm1fParametrization::from_lgm_constant(0.03, 0.005).unwrap();
         let ir1 = IrLgm1fParametrization::from_lgm_constant(0.03, 0.005).unwrap();
@@ -2073,7 +2073,7 @@ fn adversarial_regressions_go_quanto_girsanov_composite_calib_qe_and_smiles() {
         }
     }
 
-    // 3. [HIGH-3] Foreign-settlement (d >= 1) FX-to-FX-variance Girsanov shift in multi-SV Composite:
+    // 3. Foreign-settlement (d >= 1) FX-to-FX-variance Girsanov shift in multi-SV Composite:
     {
         let ir0 = IrLgm1fParametrization::from_lgm_constant(0.04, 0.0).unwrap();
         let ir1 = IrLgm1fParametrization::from_lgm_constant(0.04, 0.0).unwrap();
@@ -2136,7 +2136,7 @@ fn adversarial_regressions_go_quanto_girsanov_composite_calib_qe_and_smiles() {
         }
     }
 
-    // 4. [HIGH-4] Symmetric multi-SV Composite variance split for positive rho_{s,x} > 0:
+    // 4. Symmetric multi-SV Composite variance split for positive rho_{s,x} > 0:
     {
         let ir0 = IrLgm1fParametrization::from_lgm_constant(0.03, 0.0).unwrap();
         let ir1 = IrLgm1fParametrization::from_lgm_constant(0.03, 0.0).unwrap();
@@ -2201,7 +2201,7 @@ fn adversarial_regressions_go_quanto_girsanov_composite_calib_qe_and_smiles() {
         }
     }
 
-    // 5. [HIGH-5] Quanto + BlackVol quote calibration recovery, zero init_eq AD leak, & Black76 Vega/Vanna in ift_jacobian_dtheta_dq:
+    // 5. Quanto + BlackVol quote calibration recovery, zero init_eq AD leak, & Black76 Vega/Vanna in ift_jacobian_dtheta_dq:
     {
         let ir0 = IrLgm1fParametrization::from_lgm_constant(0.04, 0.008).unwrap();
         let ir1 = IrLgm1fParametrization::from_lgm_constant(0.03, 0.007).unwrap();
@@ -2349,7 +2349,7 @@ fn adversarial_regressions_go_quanto_girsanov_composite_calib_qe_and_smiles() {
         }
     }
 
-    // 6. [HIGH-6] ForwardJet small-argument decay_ratio nested AD + ridge_lambda > 0 prior AD:
+    // 6. ForwardJet small-argument decay_ratio nested AD + ridge_lambda > 0 prior AD:
     {
         let ir0 = IrLgm1fParametrization::from_lgm_constant(0.04, 0.008).unwrap();
         let ir1 = IrLgm1fParametrization::from_lgm_constant(0.03, 0.007).unwrap();
@@ -2447,7 +2447,7 @@ fn adversarial_regressions_go_quanto_girsanov_composite_calib_qe_and_smiles() {
         );
     }
 
-    // 7. [HIGH-7] Propagator at (v0 = Dual::variable(0, 0), theta = 0) + extreme coarse-step positive-rho QE martingale:
+    // 7. Propagator at (v0 = Dual::variable(0, 0), theta = 0) + extreme coarse-step positive-rho QE martingale:
     {
         for &sv in &[0.0_f64, 0.40_f64] {
             let ir0_d = IrLgm1fParametrization::from_lgm_constant(
@@ -2525,7 +2525,7 @@ fn adversarial_regressions_go_quanto_girsanov_composite_calib_qe_and_smiles() {
         );
     }
 
-    // 8 & 9. [MEDIUM-8 & MEDIUM-9] Smile option_price_strip tape rollback on error, continuous
+    // 8 & 9. Smile option_price_strip tape rollback on error, continuous
     // Composite dt -> 0 implied-vol limit, and negative v_fx rejection in CamImpliedEqHestonSmile:
     {
         let _guard = TapeScope::guard();
@@ -2632,7 +2632,7 @@ fn adversarial_regressions_go_quanto_girsanov_composite_calib_qe_and_smiles() {
         );
     }
 
-    // 11. [LOW-11] CamHybridHestonCharFunc::ln_char_func_unit_forward respects arbitrary expiry,
+    // 11. CamHybridHestonCharFunc::ln_char_func_unit_forward respects arbitrary expiry,
     // smooth kappa <= 1e-8 for sigma_v^2 * tau >= 4*v0, and numeraire/bond overflow rejection:
     {
         let ir0 = IrLgm1fParametrization::from_lgm_constant(0.04, 0.01).unwrap();
@@ -2737,7 +2737,7 @@ fn alpha_zero_dual_ir_vol_tangents_multi_sv_sigma_zero_parity_and_boundary_guard
         max_terms: 4096,
     };
 
-    // 1. [MEDIUM-3] Dual vs Dual2/FD IR-vol tangent at alpha = 0 with nonzero IR-FX / IR-EQ correlation:
+    // 1. Dual vs Dual2/FD IR-vol tangent at alpha = 0 with nonzero IR-FX / IR-EQ correlation:
     // 1a. AnalyticCcLgmFxHestonEngine (both LGM alpha = 0 and Hull-White sigma = 0)
     {
         let eval_fx = |a0: f64| -> f64 {
@@ -3073,7 +3073,7 @@ fn alpha_zero_dual_ir_vol_tangents_multi_sv_sigma_zero_parity_and_boundary_guard
         );
     }
 
-    // 2. [MEDIUM-4] Multi-SV Composite at sigma_v = 0 with v0 != theta: exact Dual/f64 primal
+    // 2. Multi-SV Composite at sigma_v = 0 with v0 != theta: exact Dual/f64 primal
     //    invariance and smooth forward FD in both sigma_v_eq and sigma_v_fx.
     {
         let build_multi_sv = |sv_eq: f64, sv_fx: f64| {
@@ -3181,7 +3181,7 @@ fn alpha_zero_dual_ir_vol_tangents_multi_sv_sigma_zero_parity_and_boundary_guard
         );
     }
 
-    // 3. [LOW-5] Finiteness checks in propagators + smile implied_vol_strip dt <= 1e-14 validation:
+    // 3. Finiteness checks in propagators + smile implied_vol_strip dt <= 1e-14 validation:
     {
         let _guard = TapeScope::guard();
         let ir0 = IrLgm1fParametrization::from_lgm_constant(

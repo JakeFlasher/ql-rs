@@ -284,12 +284,12 @@ fn build_mc_timeline(
 ) -> Vec<f64> {
     let mut anchors = vec![0.0, t_max];
     for &t in event_times {
-        if t > 1e-12 && t < t_max - 1e-12 {
+        if t > 1e-11 && t < t_max - 1e-11 {
             anchors.push(t);
         }
     }
     for &bp in breakpoints {
-        if bp > 1e-12 && bp < t_max - 1e-12 {
+        if bp > 1e-11 && bp < t_max - 1e-11 {
             anchors.push(bp);
         }
     }
@@ -300,7 +300,7 @@ fn build_mc_timeline(
     for seg in anchors.windows(2) {
         let (ta, tb) = (seg[0], seg[1]);
         let dt = tb - ta;
-        if dt <= 1e-12 {
+        if dt <= 1e-11 {
             continue;
         }
         let n_sub = ((dt * steps_per_year as f64).ceil() as usize).max(1);
@@ -1371,7 +1371,7 @@ fn run_bermudan_swaption_lsmc(
     notional_scale: f64,
     eval_seed_xor: u64,
     cfg: SvJyLsmcConfig,
-    exercise_value: impl Fn(usize, &SvJyMcState<f64>) -> f64,
+    exercise_value: impl Fn(usize, &SvJyMcState<f64>) -> SvJyResult<f64>,
 ) -> SvJyResult<SvJyMcEstimate<f64>> {
     let m_ex = ex_times.len();
     let t_last = ex_times[m_ex - 1];
@@ -1426,9 +1426,17 @@ fn run_bermudan_swaption_lsmc(
             ];
             advance_qe_6state(model, &chol, times[s], times[s + 1], &mut st, z);
             while cur_e < m_ex && ex_step_idx[cur_e] == s + 1 {
+                let ev = exercise_value(cur_e, &st)?;
+                let df = ex_nominal_discounts[cur_e] * (-st.log_bank).exp();
+                ensure(
+                    ev.is_finite() && df.is_finite(),
+                    SvJyInflationError::NumericalFailure(
+                        "non-finite LSMC training swaption sample",
+                    ),
+                )?;
                 stored_states[cur_e][path_i] = [st.x_n, st.x_r, st.y_i, st.v];
-                stored_ex[cur_e][path_i] = exercise_value(cur_e, &st);
-                stored_df[cur_e][path_i] = ex_nominal_discounts[cur_e] * (-st.log_bank).exp();
+                stored_ex[cur_e][path_i] = ev;
+                stored_df[cur_e][path_i] = df;
                 cur_e += 1;
             }
         }
@@ -1473,7 +1481,7 @@ fn run_bermudan_swaption_lsmc(
     };
     let (mut w_mean, mut w_m2) = (0.0_f64, 0.0_f64);
 
-    let eval_one = |sign: f64, z_buf: &[[f64; 4]]| -> f64 {
+    let eval_one = |sign: f64, z_buf: &[[f64; 4]]| -> SvJyResult<f64> {
         let mut st = SvJyMcState::initial(model.params().v0);
         let mut cur_e = 0usize;
         for s in 0..n_steps {
@@ -1485,32 +1493,48 @@ fn run_bermudan_swaption_lsmc(
             ];
             advance_qe_6state(model, &chol, times[s], times[s + 1], &mut st, z);
             while cur_e < m_ex && ex_step_idx[cur_e] == s + 1 {
-                let ev = exercise_value(cur_e, &st);
+                let ev = exercise_value(cur_e, &st)?;
                 let df = ex_nominal_discounts[cur_e] * (-st.log_bank).exp();
+                ensure(
+                    ev.is_finite() && df.is_finite(),
+                    SvJyInflationError::NumericalFailure("non-finite LSMC eval swaption sample"),
+                )?;
                 if cur_e + 1 == m_ex {
-                    return df * ev;
+                    let pv = df * ev;
+                    ensure(
+                        pv.is_finite(),
+                        SvJyInflationError::NumericalFailure("non-finite LSMC eval swaption PV"),
+                    )?;
+                    return Ok(pv);
                 }
                 if ev > 0.0 {
                     let cont = reg_models[cur_e].as_ref().map_or(0.0, |m| {
                         m.predict([st.x_n, st.x_r, st.y_i, st.v], ev / scale)
                     });
                     if ev >= cont {
-                        return df * ev;
+                        let pv = df * ev;
+                        ensure(
+                            pv.is_finite(),
+                            SvJyInflationError::NumericalFailure(
+                                "non-finite LSMC eval swaption PV",
+                            ),
+                        )?;
+                        return Ok(pv);
                     }
                 }
                 cur_e += 1;
             }
         }
-        0.0
+        Ok(0.0)
     };
 
     for idx_p in 0..n_samples {
         for (s, slot) in z_buf.iter_mut().enumerate() {
             *slot = rng_eval.normal4(idx_p as u64, s as u32);
         }
-        let v_pos = eval_one(1.0, &z_buf);
+        let v_pos = eval_one(1.0, &z_buf)?;
         let val = if cfg.antithetic {
-            0.5 * (v_pos + eval_one(-1.0, &z_buf))
+            0.5 * (v_pos + eval_one(-1.0, &z_buf)?)
         } else {
             v_pos
         };
@@ -1565,12 +1589,15 @@ pub fn price_bermudan_zciis_swaption_lsmc(
             let tk = swaption.exercise_times[k];
             let p0_k = nominal_discounts_at_ex[k];
             let pr0_k = p0_k * forward_cpi_ratios_at_ex[k];
-            let pn = model
-                .nominal_bond_price(tk, t_mat, p0_k, swaption.discount_factor_tm, st.x_n, st.y_n)
-                .unwrap_or(0.0);
-            let pr = model
-                .real_bond_price(tk, t_mat, pr0_k, pr0_tm, st.x_r, st.y_r)
-                .unwrap_or(0.0);
+            let pn = model.nominal_bond_price(
+                tk,
+                t_mat,
+                p0_k,
+                swaption.discount_factor_tm,
+                st.x_n,
+                st.y_n,
+            )?;
+            let pr = model.real_bond_price(tk, t_mat, pr0_k, pr0_tm, st.x_r, st.y_r)?;
             let cpi_ratio_t = forward_cpi_ratios_at_ex[k] * st.y_i.exp();
             let zciis_val = cpi_ratio_t * pr - swaption.strike_ratio * pn;
             let signed = if swaption.is_payer {
@@ -1578,7 +1605,12 @@ pub fn price_bermudan_zciis_swaption_lsmc(
             } else {
                 -zciis_val
             };
-            (swaption.notional * signed).max(0.0)
+            let raw = swaption.notional * signed;
+            ensure(
+                cpi_ratio_t.is_finite() && raw.is_finite(),
+                SvJyInflationError::NumericalFailure("non-finite ZCIIS LSMC exercise payoff"),
+            )?;
+            Ok(raw.max(0.0))
         },
     )
 }
@@ -1881,7 +1913,7 @@ pub fn price_bermudan_yyiis_swaption_lsmc(
         cfg,
         |pos, st| {
             let k_idx = swaption.exercise_period_indices[pos];
-            yyiis_swap_value_at(
+            let raw = yyiis_swap_value_at(
                 model,
                 swaption,
                 k_idx,
@@ -1891,9 +1923,12 @@ pub fn price_bermudan_yyiis_swaption_lsmc(
                 st.x_r,
                 st.y_r,
                 st.v,
-            )
-            .unwrap_or(0.0)
-            .max(0.0)
+            )?;
+            ensure(
+                raw.is_finite(),
+                SvJyInflationError::NumericalFailure("non-finite YYIIS LSMC exercise payoff"),
+            )?;
+            Ok(raw.max(0.0))
         },
     )
 }

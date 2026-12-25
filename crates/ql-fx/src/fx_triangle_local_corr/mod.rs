@@ -31,8 +31,12 @@ pub use calibration::*;
 pub use exotic_adi::*;
 pub use mc_and_risk::*;
 
-use crate::fx_slv_tarf_adi::{FxVannaVolgaDupireSurface, try_gatheral_dupire_local_vol};
-use crate::sabr_fx_smile::{SabrFxDeltaSmileSection, try_sabr_lognormal_vol};
+pub(crate) use crate::fx_slv_tarf_adi::{AdiOps2D, AdiWorkspace2D, TridiagOp1D, dual_cell_widths};
+use crate::fx_slv_tarf_adi::{
+    FxSlvAdiError, FxVannaVolgaDupireSurface, checked_grid_cells as slv_checked_grid_cells,
+    gatheral_fd_dupire_with_w0,
+};
+use crate::sabr_fx_smile::{SabrFxDeltaSmileSection, SabrFxSmileParams, try_sabr_lognormal_vol};
 use ql_ad::{Real, TapeScope};
 use ql_curves::YieldTermStructure;
 use thiserror::Error;
@@ -495,23 +499,12 @@ fn gatheral_fd_dupire_local_vol<T: Real>(
     let iv0 = eval_iv(t_eff, log_forward)?;
     let dy = (0.04 * iv0.val() * t_eff.sqrt()).clamp(5e-3, 0.08);
     let w0 = iv0 * iv0 * t_eff;
-    let ivp = eval_iv(t_eff, log_forward + dy)?;
-    let ivm = eval_iv(t_eff, log_forward - dy)?;
-    let wp = ivp * ivp * t_eff;
-    let wm = ivm * ivm * t_eff;
-    let dw_dy = (wp - wm) / (2.0 * dy);
-    let d2w_dy2 = (wp - w0 * 2.0 + wm) / (dy * dy);
-    let dt = (0.2 * t_eff).min(5e-3);
-    let dw_dt = if t_eff > 1.5e-3 {
-        let iv_tp = eval_iv(t_eff + dt, log_forward)?;
-        let iv_tm = eval_iv(t_eff - dt, log_forward)?;
-        (iv_tp * iv_tp * (t_eff + dt) - iv_tm * iv_tm * (t_eff - dt)) / (2.0 * dt)
-    } else {
-        let iv_tp = eval_iv(t_eff + dt, log_forward)?;
-        (iv_tp * iv_tp * (t_eff + dt) - w0) / dt
-    };
-    try_gatheral_dupire_local_vol(t_eff, log_forward, w0, dw_dt, dw_dy, d2w_dy2)
-        .map_err(|_| FxTriangleError::LocalVolFailed("Gatheral SABR Dupire failed"))
+    gatheral_fd_dupire_with_w0(t_eff, log_forward, w0, dy, |tt, yy| {
+        let iv = eval_iv(tt, yy)
+            .map_err(|_| FxSlvAdiError::CalibrationFailed("SABR Dupire IV query failed"))?;
+        Ok(iv * iv * tt)
+    })
+    .map_err(|_| FxTriangleError::LocalVolFailed("Gatheral SABR Dupire failed"))
 }
 
 /// Smooth $C^2$ wing-damped Gatheral Dupire local-vol evaluation for a [`SabrFxDeltaSmileSection`].
@@ -585,6 +578,53 @@ impl<T: Real> SabrFxDupireSurface<T> {
                     return Err(FxTriangleError::InvalidInput(
                         "SABR smile sections must have strictly increasing expiries",
                     ));
+                }
+            }
+            // Validate calendar total-variance monotonicity w(t_k, y) >= w(t_{k-1}, y) - 1e-12
+            // across ATM and a log-moneyness probe grid (evaluated in primal f64 for zero tape ops).
+            const CALENDAR_PROBES: [f64; 11] =
+                [-3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0];
+            let to_primal_section = |s: &SabrFxDeltaSmileSection<T>| SabrFxDeltaSmileSection {
+                spot: s.spot.val(),
+                r_dom: s.r_dom.val(),
+                r_for: s.r_for.val(),
+                expiry: s.expiry.val(),
+                params: SabrFxSmileParams {
+                    alpha: s.params.alpha.val(),
+                    beta: s.params.beta.val(),
+                    rho: s.params.rho.val(),
+                    nu: s.params.nu.val(),
+                },
+                delta_convention: s.delta_convention,
+            };
+            for pair in sections.windows(2) {
+                let s_prev = to_primal_section(&pair[0]);
+                let s_curr = to_primal_section(&pair[1]);
+                let (t_prev, t_curr) = (s_prev.expiry, s_curr.expiry);
+                let v_prev_atm = sabr_section_damped_iv(&s_prev, t_prev, 0.0).map_err(|_| {
+                    FxTriangleError::InvalidInput("failed to evaluate prior SABR section ATM vol")
+                })?;
+                let v_curr_atm = sabr_section_damped_iv(&s_curr, t_curr, 0.0).map_err(|_| {
+                    FxTriangleError::InvalidInput("failed to evaluate SABR section ATM vol")
+                })?;
+                let sig_scale = (v_prev_atm * t_prev.sqrt())
+                    .max(v_curr_atm * t_curr.sqrt())
+                    .max(1e-3);
+                for p in CALENDAR_PROBES {
+                    let y = p * sig_scale;
+                    let v_prev = sabr_section_damped_iv(&s_prev, t_prev, y).map_err(|_| {
+                        FxTriangleError::InvalidInput("failed to evaluate prior SABR section vol")
+                    })?;
+                    let v_curr = sabr_section_damped_iv(&s_curr, t_curr, y).map_err(|_| {
+                        FxTriangleError::InvalidInput("failed to evaluate SABR section vol")
+                    })?;
+                    let w_prev = v_prev * v_prev * t_prev;
+                    let w_curr = v_curr * v_curr * t_curr;
+                    if !w_prev.is_finite() || !w_curr.is_finite() || w_curr < w_prev - 1e-12 {
+                        return Err(FxTriangleError::InvalidInput(
+                            "SABR smile sections violate calendar total-variance monotonicity",
+                        ));
+                    }
                 }
             }
             Ok(Self { sections })
@@ -690,17 +730,14 @@ pub(crate) fn checked_grid_cells<T>(
     ny: usize,
     max_cells: usize,
 ) -> Result<usize, FxTriangleError> {
-    let total = nx
-        .checked_mul(ny)
-        .ok_or(FxTriangleError::InvalidInput("2D grid dimensions overflow"))?;
+    let total = slv_checked_grid_cells::<T>(&[nx, ny]).map_err(|_| {
+        FxTriangleError::InvalidInput("2D grid dimensions overflow or exceed layout limits")
+    })?;
     if total == 0 || total > max_cells {
         return Err(FxTriangleError::InvalidInput(
             "2D grid cell count exceeds MAX_TRIANGLE_GRID_CELLS",
         ));
     }
-    std::alloc::Layout::array::<T>(total).map_err(|_| {
-        FxTriangleError::InvalidInput("2D grid dimensions exceed memory layout limits")
-    })?;
     Ok(total)
 }
 
@@ -744,24 +781,6 @@ pub(crate) fn asymmetric_sinh_grid(
     nodes[0] = x_min;
     nodes[n - 1] = x_max;
     nodes
-}
-
-/// Dual finite-volume cell widths on a strictly increasing 1D node grid.
-pub(crate) fn dual_cell_widths(nodes: &[f64]) -> Vec<f64> {
-    let n = nodes.len();
-    let mut widths = vec![0.0; n];
-    if n < 2 {
-        if n == 1 {
-            widths[0] = 1.0;
-        }
-        return widths;
-    }
-    widths[0] = 0.5 * (nodes[1] - nodes[0]);
-    for i in 1..n - 1 {
-        widths[i] = 0.5 * (nodes[i + 1] - nodes[i - 1]);
-    }
-    widths[n - 1] = 0.5 * (nodes[n - 1] - nodes[n - 2]);
-    widths
 }
 
 /// Smooth $(e^a - 1) / a$ without cancellation near $a = 0$.
@@ -832,184 +851,6 @@ pub(crate) fn exp_fitted_backward_stencil<T: Real>(
     let wp = expm1_over_x(-lambda * h_minus) * h_minus;
     let den = wm * (h_minus * h_minus) + wp * (h_plus * h_plus);
     (diff * wm / den, diff * wp / den)
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct TridiagOp1D<T: Real> {
-    pub(crate) lower: Vec<T>,
-    pub(crate) diag: Vec<T>,
-    pub(crate) upper: Vec<T>,
-}
-
-impl<T: Real> TridiagOp1D<T> {
-    pub(crate) fn new(n: usize) -> Self {
-        Self {
-            lower: vec![T::zero(); n],
-            diag: vec![T::zero(); n],
-            upper: vec![T::zero(); n],
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.lower.fill(T::zero());
-        self.diag.fill(T::zero());
-        self.upper.fill(T::zero());
-    }
-
-    pub(crate) fn apply_into(&self, u: &[T], out: &mut [T]) {
-        let n = self.diag.len();
-        if n == 0 {
-            return;
-        }
-        if n == 1 {
-            out[0] = self.diag[0] * u[0];
-            return;
-        }
-        out[0] = self.diag[0] * u[0] + self.upper[0] * u[1];
-        for i in 1..n - 1 {
-            out[i] = self.lower[i] * u[i - 1] + self.diag[i] * u[i] + self.upper[i] * u[i + 1];
-        }
-        out[n - 1] = self.lower[n - 1] * u[n - 2] + self.diag[n - 1] * u[n - 1];
-    }
-
-    /// Solve $(I - s A) x = \mathrm{rhs}$ via Thomas elimination.
-    pub(crate) fn solve_implicit(&self, rhs: &[T], s: f64, out: &mut [T], c_scratch: &mut [T]) {
-        let n = self.diag.len();
-        if n == 0 {
-            return;
-        }
-        let d0 = T::one() - self.diag[0] * s;
-        c_scratch[0] = if n > 1 {
-            (-self.upper[0] * s) / d0
-        } else {
-            T::zero()
-        };
-        out[0] = rhs[0] / d0;
-        for i in 1..n {
-            let a_i = -self.lower[i] * s;
-            let b_i = T::one() - self.diag[i] * s;
-            let c_i = if i + 1 < n {
-                -self.upper[i] * s
-            } else {
-                T::zero()
-            };
-            let den = b_i - a_i * c_scratch[i - 1];
-            c_scratch[i] = c_i / den;
-            out[i] = (rhs[i] - a_i * out[i - 1]) / den;
-        }
-        for i in (0..n.saturating_sub(1)).rev() {
-            out[i] -= c_scratch[i] * out[i + 1];
-        }
-    }
-}
-
-pub(crate) trait AdiOps2D<T: Real> {
-    fn apply(&mut self, is_corr: bool, u: &[T], a0: &mut [T], a1: &mut [T], a2: &mut [T]);
-    fn sweep_1(&mut self, rhs: &[T], out: &mut [T], s: f64);
-    fn sweep_2(&mut self, rhs: &[T], out: &mut [T], s: f64);
-}
-
-/// Reusable workspace for 2D Douglas (Rannacher) / Hundsdorfer–Verwer ADI steps.
-pub(crate) struct AdiWorkspace2D<T: Real> {
-    a0: Vec<T>,
-    a1: Vec<T>,
-    a2: Vec<T>,
-    a0_y2: Vec<T>,
-    a1_y2: Vec<T>,
-    a2_y2: Vec<T>,
-    y0: Vec<T>,
-    tmp: Vec<T>,
-    y1: Vec<T>,
-    y2: Vec<T>,
-}
-
-impl<T: Real> AdiWorkspace2D<T> {
-    pub(crate) fn new(n2: usize) -> Self {
-        Self {
-            a0: vec![T::zero(); n2],
-            a1: vec![T::zero(); n2],
-            a2: vec![T::zero(); n2],
-            a0_y2: vec![T::zero(); n2],
-            a1_y2: vec![T::zero(); n2],
-            a2_y2: vec![T::zero(); n2],
-            y0: vec![T::zero(); n2],
-            tmp: vec![T::zero(); n2],
-            y1: vec![T::zero(); n2],
-            y2: vec![T::zero(); n2],
-        }
-    }
-
-    fn predictor(&mut self, u: &[T], h: f64, th_h: f64, ops: &mut impl AdiOps2D<T>) {
-        ops.apply(false, u, &mut self.a0, &mut self.a1, &mut self.a2);
-        for k in 0..u.len() {
-            self.y0[k] = u[k] + (self.a0[k] + self.a1[k] + self.a2[k]) * h;
-            self.tmp[k] = self.y0[k] - self.a1[k] * th_h;
-        }
-        ops.sweep_1(&self.tmp, &mut self.y1, th_h);
-        for k in 0..u.len() {
-            self.tmp[k] = self.y1[k] - self.a2[k] * th_h;
-        }
-        ops.sweep_2(&self.tmp, &mut self.y2, th_h);
-    }
-
-    fn corrector(
-        &mut self,
-        u_out: &mut [T],
-        h: f64,
-        th_h: f64,
-        is_rannacher: bool,
-        ops: &mut impl AdiOps2D<T>,
-    ) {
-        if is_rannacher {
-            u_out.copy_from_slice(&self.y2);
-            return;
-        }
-        ops.apply(
-            true,
-            &self.y2,
-            &mut self.a0_y2,
-            &mut self.a1_y2,
-            &mut self.a2_y2,
-        );
-        for k in 0..u_out.len() {
-            let dl = (self.a0_y2[k] - self.a0[k])
-                + (self.a1_y2[k] - self.a1[k])
-                + (self.a2_y2[k] - self.a2[k]);
-            self.tmp[k] = self.y0[k] + dl * (0.5 * h) - self.a1_y2[k] * th_h;
-        }
-        ops.sweep_1(&self.tmp, &mut self.y1, th_h);
-        for k in 0..u_out.len() {
-            self.tmp[k] = self.y1[k] - self.a2_y2[k] * th_h;
-        }
-        ops.sweep_2(&self.tmp, u_out, th_h);
-    }
-
-    pub(crate) fn step_into(
-        &mut self,
-        u_in: &[T],
-        u_out: &mut [T],
-        h: f64,
-        theta: f64,
-        is_rannacher: bool,
-        ops: &mut impl AdiOps2D<T>,
-    ) {
-        let th_h = if is_rannacher { h } else { theta * h };
-        self.predictor(u_in, h, th_h, ops);
-        self.corrector(u_out, h, th_h, is_rannacher, ops);
-    }
-
-    pub(crate) fn step_in_place(
-        &mut self,
-        u: &mut [T],
-        h: f64,
-        theta: f64,
-        is_rannacher: bool,
-        ops: &mut impl AdiOps2D<T>,
-    ) {
-        let th_h = if is_rannacher { h } else { theta * h };
-        self.predictor(u, h, th_h, ops);
-        self.corrector(u, h, th_h, is_rannacher, ops);
-    }
 }
 
 /// Build strictly increasing time knots `(time, is_obs)` spanning `[0.0, expiry]`, tagging

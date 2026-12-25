@@ -1,7 +1,7 @@
 //! Cross-Asset JY/CIR++ CAM, KLS-SABR Carr-Madan, Regression/Delta-Gamma DIM,
 //! Stochastic-Credit WWR XVA, Credit Migration, Historical/Par-Stress & Structured Desk.
 //!
-//! Synthesizes all five Stage-2 institutional pipelines into a deterministic, fast,
+//! Synthesizes all five institutional pipelines into a deterministic, fast,
 //! headless-printable workstation ([`CrossAssetDimTarfDesk`] / [`CrossAssetDimTarfSnapshot`]):
 //! 1. Jarrow-Yildirim 2F inflation (`InfJyComponent`), shifted CIR++ credit (`CrCirppComponent`),
 //!    and projected cross-asset covariance (`ProjectedCrossAssetModel`).
@@ -16,14 +16,13 @@
 //!    [`DatedAccumulator`] + [`DatedTarf`] 2D Markov grid, [`DatedIndexCdsOption`] FEP +
 //!    [`decompose_credit_index_sensitivities`], and [`DatedAverageOis`] + [`DatedFixedBmaSwap`].
 
+use crate::desk_frame::{DEFAULT_REF_DATE, DeskBoxFrame, ensure};
 use crate::prelude::*;
 use crate::{ScenarioKind, finite_clamp};
 use std::error::Error;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::sync::Arc;
 
-/// Default valuation date `2026-02-02` (infallible epoch day count).
-const DEFAULT_REF_DATE: Date = Date::from_days(20_486);
 const FUNDING_LEND_SPREAD: f64 = 0.0030;
 
 /// Error type for [`CrossAssetDimTarfDesk`] and [`CrossAssetDimTarfSnapshot`].
@@ -68,9 +67,6 @@ impl_from_err!(
     DatedEquityMarketError; IndexCdsError; AverageOisBmaError; ql_credit::CreditError; TimeError;
 );
 
-fn ensure(ok: bool, msg: &'static str) -> Result<(), CrossAssetDimTarfError> {
-    if ok { Ok(()) } else { Err(msg.into()) }
-}
 fn peak(xs: &[f64]) -> f64 {
     xs.iter().copied().fold(0.0, f64::max)
 }
@@ -155,7 +151,7 @@ pub struct HistoricalParStressSummary {
     pub credit_exact_iterations: usize,
 }
 
-/// Live Stage-2 structured product quotes bundled in [`CrossAssetDimTarfSnapshot`].
+/// Live structured product quotes bundled in [`CrossAssetDimTarfSnapshot`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CrossAssetStructuredQuotes {
     pub commodity_apo: DatedCommodityApoValuation<f64>,
@@ -296,30 +292,16 @@ impl CrossAssetDimTarfSnapshot {
                 sq.average_ois.fair_fixed_rate.is_some_and(f64::is_finite);
                 sq.fixed_bma_swap.implied_bma_ratio.is_some_and(|r| r.is_finite() && r > 0.0 && r < 1.5);
             ),
-            "Stage-2 structured quotes invariants failed",
-        )
+            "structured quotes invariants failed",
+        )?;
+        Ok(())
     }
 
     /// Render a deterministic, box-aligned, strictly plain-ASCII institutional report.
     pub fn render_frame(&self) -> Result<String, CrossAssetDimTarfError> {
         self.validate()?;
-        const W: usize = 96;
-        let (mut out, mut buf) = (String::with_capacity(3000), String::with_capacity(W));
-        fn sep(out: &mut String, ch: char) {
-            out.push('+');
-            out.extend(std::iter::repeat_n(ch, W - 2));
-            out.push_str("+\n");
-        }
-        fn put(out: &mut String, buf: &mut String, args: fmt::Arguments<'_>) {
-            buf.clear();
-            let _ = buf.write_fmt(args);
-            let s: String = buf.chars().take(W - 4).collect();
-            out.push_str("| ");
-            out.push_str(&s);
-            out.extend(std::iter::repeat_n(' ', (W - 4).saturating_sub(s.len())));
-            out.push_str(" |\n");
-        }
-        macro_rules! r { ($f:literal $(; $a:expr)* $(;)?) => { put(&mut out, &mut buf, format_args!($f $(, $a)*)); }; }
+        let mut frame = DeskBoxFrame::with_capacity(3000);
+        macro_rules! r { ($f:literal $(; $a:expr)* $(;)?) => { frame.put(format_args!($f $(, $a)*)); }; }
 
         let (y, m, d) = self.ref_date.ymd();
         let (jc, ks) = (&self.jy_cirpp_cam, &self.kls_sabr_surface);
@@ -330,10 +312,10 @@ impl CrossAssetDimTarfSnapshot {
         );
         let (wx, cm, hr) = (&dm.wwr_xva, &dm.credit_migration, &hp.historical_report);
 
-        sep(&mut out, '=');
+        frame.sep('=');
         r!("CROSS-ASSET JY/CIR++ / KLS-SABR / DIM-WWR / PAR-STRESS / TARF DESK  |  {:04}-{:02}-{:02}"; y; m; d);
         r!("SCENARIO: {:<22} |  TAB #152 LIVE METRIC: {:>+12.4}"; self.scenario.label(); self.composite_live_metric);
-        sep(&mut out, '=');
+        frame.sep('=');
         r!("[1] JY 2F INFLATION / SHIFTED CIR++ CREDIT / PROJECTED CROSS-ASSET MODEL");
         r!("  JY 2F Infl      | ZCIIS 2Y:{:>6.3}% Cap:{:>8.2} | YoY Cvx:{:>+7.3}bp Cap:{:>8.2}";
             jc.zciis_fair_rate_2y * 100.0; jc.zciis_caplet_2y; jc.yoy_convexity_exponent_1y2y * 1e4; jc.yoy_caplet_1y2y);
@@ -342,14 +324,14 @@ impl CrossAssetDimTarfSnapshot {
             if jc.cirpp_feller_satisfied { "OK" } else { "BREACH" });
         r!("  Projected CAM   | Dim: {}->{} | StepCovTr:{:>9.6} | ProjCovErr:{:>7.1e} FitErr:{:>7.1e}";
             jc.full_cam_state_dim; jc.projected_cam_state_dim; jc.projected_step_cov_trace; jc.projection_cov_max_diff; jc.cirpp_survival_fit_error);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[2] KLS SHIFTED-SABR PDE DENSITY & CARR-MADAN SURFACE ARBITRAGE CHECK");
         r!("  KLS 1Y (s={:.1}%) | Fwd:{:>6.3}% MartErr:{:>7.1e} Mass:{:>9.7} BndL/R:{:>5.1e}/{:>5.1e}";
             ks.shift * 100.0; ks.forward_1y * 100.0; ks.martingale_error_1y; ks.total_probability_1y; ks.boundary_prob_left_1y; ks.boundary_prob_right_1y);
         r!("  Smile & Surface | BlkVol:{:>5.2}% NormVol:{:>6.2}bp Skew:{:>+6.2}% | CM({}x{}): {}";
             ks.atm_shifted_black_vol_1y * 100.0; ks.atm_bachelier_vol_1y * 1e4; ks.skew_25bp_1y * 100.0; ks.expiries.len(); ks.num_strikes;
             if ks.surface_arbitrage_free { "ARB-FREE" } else { "VIOLATION" });
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[3] REGRESSION vs DELTA-GAMMA DIM MVA / WWR DYNAMIC CREDIT XVA / MIGRATION");
         r!("  DIM & MVA (99%) | RegPeak:{:>9.2} MVA:{:>7.2} | DGPeak:{:>9.2} MVA:{:>7.2}";
             peak(&dm.regression_dim.expected_dim); dm.regression_mva; peak(&dm.delta_gamma_dim.expected_dim); dm.delta_gamma_mva);
@@ -358,7 +340,7 @@ impl CrossAssetDimTarfSnapshot {
         r!("  Credit Migration| VaR99:{:>6.1}k ES99:{:>6.1}k DefVaR:{:>6.1}k MigVaR:{:>5.1}k Def:{:>4.2}%";
             cm.credit_var * 1e-3; cm.credit_es * 1e-3; cm.default_only_credit_var * 1e-3;
             cm.migration_only_credit_var * 1e-3; cm.empirical_default_rate * 100.0);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[4] HISTORICAL EWMA SCENARIOS & PAR-STRESS CONVERSION (EXACT vs LINEARIZED)");
         r!("  Hist Sim ({:>2}d)  | HS-VaR95:{:>9.2} ES95:{:>9.2} TayVaR:{:>9.2} RMSE:{:>7.2}";
             hr.scenarios.len(); hr.hs_var; hr.hs_es; hr.taylor_var; hr.diagnostics.rmse);
@@ -367,7 +349,7 @@ impl CrossAssetDimTarfSnapshot {
         r!("  Re-Bootstrap Err| IR Lin:{:>7.1e} Ex:{:>7.1e} ({}it) | Cr Lin:{:>7.1e} Ex:{:>7.1e} ({}it)";
             hp.ir_linearized_max_par_error; hp.ir_exact_max_par_error; hp.ir_exact_iterations;
             hp.credit_linearized_max_par_error; hp.credit_exact_max_par_error; hp.credit_exact_iterations);
-        sep(&mut out, '-');
+        frame.sep('-');
         r!("[5] LIVE STRUCTURED QUOTES (APO / SWPN / ACC / TARF / INDEX-CDS-FEP / OIS-BMA)");
         r!("  Commodity APO/Sw| APO NPV:{:>9.2} Avg:{:>6.2} | Swpn Jam:{:>9.2} Jam-GH:{:>7.1e}";
             sq.commodity_apo.npv; sq.commodity_apo.expected_average; sq.commodity_swaption.npv; sq.commodity_swaption_jam_gh_diff);
@@ -379,12 +361,8 @@ impl CrossAssetDimTarfSnapshot {
         r!("  AvgOIS / BMA    | OIS Par:{:>6.3}% Cvx:{:>+7.2} | BMA Par:{:>6.3}% Ratio:{:>5.1}%";
             sq.average_ois.fair_fixed_rate.unwrap_or(0.0) * 100.0; sq.average_ois.convexity_adjustment_npv;
             sq.fixed_bma_swap.fair_fixed_rate.unwrap_or(0.0) * 100.0; sq.fixed_bma_swap.implied_bma_ratio.unwrap_or(0.0) * 100.0);
-        sep(&mut out, '=');
-        ensure(
-            out.is_ascii(),
-            "rendered frame must be strictly plain ASCII",
-        )?;
-        Ok(out)
+        frame.sep('=');
+        frame.finish()
     }
 }
 
@@ -453,7 +431,7 @@ impl DeskEvalConfig {
     }
 }
 
-/// Headless & interactive Stage-2 Cross-Asset / KLS-SABR / DIM-WWR / Par-Stress / TARF workstation.
+/// Headless & interactive Cross-Asset / KLS-SABR / DIM-WWR / Par-Stress / TARF workstation.
 pub struct CrossAssetDimTarfDesk {
     dag: MultiCurvePortfolioDag,
     base_market: MultiCurveMarketSnapshot,
@@ -535,7 +513,7 @@ impl CrossAssetDimTarfDesk {
         Ok(snap)
     }
 
-    /// Evaluate an explicit [`MultiCurveMarketSnapshot`] through all five Stage-2 engines.
+    /// Evaluate an explicit [`MultiCurveMarketSnapshot`] through all five desk engines.
     pub fn evaluate_market(
         &mut self,
         market: &MultiCurveMarketSnapshot,
@@ -1452,7 +1430,8 @@ fn validate_market_parameters(m: &MultiCurveMarketSnapshot) -> Result<(), CrossA
             m.correlations.iter().all(|c| c.is_finite() && c.abs() < 1.0);
         ),
         "market snapshot missing or invalid USD/EUR/FX/EQ parameters",
-    )
+    )?;
+    Ok(())
 }
 
 fn apply_scenario_shock(

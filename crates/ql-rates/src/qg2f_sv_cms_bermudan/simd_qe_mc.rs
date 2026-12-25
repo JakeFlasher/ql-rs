@@ -697,6 +697,16 @@ pub(super) fn batch_antithetic_normals(
     )
 }
 
+pub(super) fn check_simd_finite<S: SimdScalar>(v: S, label: &str) -> Result<(), Qg2fSvError> {
+    if v.to_array().iter().all(|x| x.is_finite()) {
+        Ok(())
+    } else {
+        Err(Qg2fSvError::NumericalFailure(format!(
+            "non-finite simulated {label}"
+        )))
+    }
+}
+
 pub(super) fn sample_err(e: SampleError) -> Qg2fSvError {
     Qg2fSvError::NumericalFailure(format!("Monte Carlo sample moment error: {e}"))
 }
@@ -979,6 +989,11 @@ pub fn price_qg2f_sv_cms_spread_qe_mc<
         let df_pay = F64x8::splat(p0_tp) * arg_pay.exp();
         let r1 = swap1.swap_rate(&st);
         let r2 = swap2.as_ref().map(|sw| sw.swap_rate(&st));
+        check_simd_finite(df_pay, "CMS QE-MC payment df")?;
+        check_simd_finite(r1, "CMS QE-MC swap rate 1")?;
+        if let Some(v2) = r2 {
+            check_simd_finite(v2, "CMS QE-MC swap rate 2")?;
+        }
         let idx_rate = match r2 {
             Some(v2) => {
                 F64x8::splat(spec.gearing_1) * r1 - F64x8::splat(spec.gearing_2) * v2
@@ -986,12 +1001,14 @@ pub fn price_qg2f_sv_cms_spread_qe_mc<
             }
             None => F64x8::splat(spec.gearing_1) * r1 + F64x8::splat(spec.margin),
         };
+        check_simd_finite(idx_rate, "CMS QE-MC index rate")?;
         let payoff = if spec.is_cap {
             (idx_rate - F64x8::splat(spec.strike)).simd_max(F64x8::splat(0.0))
         } else {
             (F64x8::splat(spec.strike) - idx_rate).simd_max(F64x8::splat(0.0))
         };
         let opt_pv = F64x8::splat(scale) * df_pay * payoff;
+        check_simd_finite(opt_pv, "CMS QE-MC option PV")?;
         let df_arr = df_pay.to_array();
         let r1_arr = r1.to_array();
         let r2_arr = r2.map(F64x8::to_array);
@@ -1026,14 +1043,29 @@ pub fn price_qg2f_sv_cms_spread_qe_mc<
         Some(e2) => spec.gearing_1 * cms_expected_rate_1 - spec.gearing_2 * e2 + spec.margin,
         None => spec.gearing_1 * cms_expected_rate_1 + spec.margin,
     };
+    let cms_coupon_pv = scale * p0_tp * exp_idx;
+    let option_pv = opt_sum * inv_n;
+    let option_std_error = pair_se(&opt_pairs)?;
+    if !cms_expected_rate_1.is_finite()
+        || !cms_expected_rate_2.is_none_or(f64::is_finite)
+        || !convexity_adjustment_1.is_finite()
+        || !convexity_adjustment_2.is_none_or(f64::is_finite)
+        || !cms_coupon_pv.is_finite()
+        || !option_pv.is_finite()
+        || !option_std_error.is_finite()
+    {
+        return Err(Qg2fSvError::NumericalFailure(
+            "non-finite expectation in CMS QE-MC report".into(),
+        ));
+    }
     Ok(Qg2fSvCmsSpreadMcReport {
         cms_expected_rate_1,
         cms_expected_rate_2,
         convexity_adjustment_1,
         convexity_adjustment_2,
-        cms_coupon_pv: scale * p0_tp * exp_idx,
-        option_pv: opt_sum * inv_n,
-        option_std_error: pair_se(&opt_pairs)?,
+        cms_coupon_pv,
+        option_pv,
+        option_std_error,
         discount_bond_pay,
         exact_discount_bond_pay: p0_tp,
     })
@@ -1072,9 +1104,14 @@ pub(super) fn train_bermudan_lsmc_policies(
             if let Some(ei) = ex_at_step[step + 1] {
                 let df = F64x8::splat(p0_ex[ei]) * (-st.int_x).exp();
                 let (fl, ann) = swap_legs[ei].floating_and_annuity(&st);
-                let imm = F64x8::splat(spec.notional)
-                    * (F64x8::splat(omega) * (fl - F64x8::splat(spec.exercises[ei].strike) * ann))
-                        .simd_max(F64x8::splat(0.0));
+                let raw_swap =
+                    F64x8::splat(omega) * (fl - F64x8::splat(spec.exercises[ei].strike) * ann);
+                check_simd_finite(df, "Bermudan LSMC training df")?;
+                check_simd_finite(fl, "Bermudan LSMC training floating leg")?;
+                check_simd_finite(ann, "Bermudan LSMC training annuity")?;
+                check_simd_finite(raw_swap, "Bermudan LSMC training swap value")?;
+                let imm = F64x8::splat(spec.notional) * raw_swap.simd_max(F64x8::splat(0.0));
+                check_simd_finite(imm, "Bermudan LSMC training immediate payoff")?;
                 let x1_a = st.x1.to_array();
                 let x2_a = st.x2.to_array();
                 let v_a = st.v.to_array();
@@ -1201,10 +1238,15 @@ pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
             if let Some(ei) = ex_at_step[step + 1] {
                 let df = F64x8::splat(p0_ex[ei]) * (-st.int_x).exp();
                 let (fl, ann) = swap_legs[ei].floating_and_annuity(&st);
-                let imm = F64x8::splat(spec.notional)
-                    * (F64x8::splat(omega) * (fl - F64x8::splat(spec.exercises[ei].strike) * ann))
-                        .simd_max(F64x8::splat(0.0));
+                let raw_swap =
+                    F64x8::splat(omega) * (fl - F64x8::splat(spec.exercises[ei].strike) * ann);
+                check_simd_finite(df, "Bermudan QE-MC df")?;
+                check_simd_finite(fl, "Bermudan QE-MC floating leg")?;
+                check_simd_finite(ann, "Bermudan QE-MC annuity")?;
+                check_simd_finite(raw_swap, "Bermudan QE-MC swap value")?;
+                let imm = F64x8::splat(spec.notional) * raw_swap.simd_max(F64x8::splat(0.0));
                 let pv = df * imm;
+                check_simd_finite(pv, "Bermudan QE-MC exercise PV")?;
                 let x1_a = st.x1.to_array();
                 let x2_a = st.x2.to_array();
                 let v_a = st.v.to_array();
@@ -1253,6 +1295,16 @@ pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
     let european_prices: Vec<f64> = euro_sum.iter().map(|&s| s * inv_eval).collect();
     let european_std_errors: Vec<f64> = euro_pairs.iter().map(pair_se).collect::<Result<_, _>>()?;
     let discount_bond_prices: Vec<f64> = bond_sum.iter().map(|&s| s * inv_eval).collect();
+    if !lsmc_lower_bound.is_finite()
+        || !lsmc_std_error.is_finite()
+        || !european_prices.iter().all(|v| v.is_finite())
+        || !european_std_errors.iter().all(|v| v.is_finite())
+        || !discount_bond_prices.iter().all(|v| v.is_finite())
+    {
+        return Err(Qg2fSvError::NumericalFailure(
+            "non-finite expectation in Bermudan swaption QE-MC report".into(),
+        ));
+    }
 
     // Pass 3: Andersen-Broadie (2004) nested martingale dual upper bound.
     let (ab_upper_bound, ab_std_error, duality_gap) = if ab_out > 0 && ab_in > 0 && n_ex > 1 {
@@ -1284,14 +1336,26 @@ pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
                 if let Some(ei) = ex_at_step[step + 1] {
                     let df = p0_ex[ei] * (-st_o.int_x.to_array()[0]).exp();
                     let (fl, ann) = swap_legs[ei].floating_and_annuity(&st_o);
-                    let imm = spec.notional
-                        * (omega
-                            * (fl.to_array()[0] - spec.exercises[ei].strike * ann.to_array()[0]))
-                            .max(0.0);
+                    let fl0 = fl.to_array()[0];
+                    let ann0 = ann.to_array()[0];
+                    let raw0 = omega * (fl0 - spec.exercises[ei].strike * ann0);
+                    if !df.is_finite() || !fl0.is_finite() || !ann0.is_finite() || !raw0.is_finite()
+                    {
+                        return Err(Qg2fSvError::NumericalFailure(
+                            "non-finite Bermudan AB outer path payoff".into(),
+                        ));
+                    }
+                    let imm = spec.notional * raw0.max(0.0);
+                    let pv0 = df * imm;
+                    if !pv0.is_finite() {
+                        return Err(Qg2fSvError::NumericalFailure(
+                            "non-finite Bermudan AB outer path PV".into(),
+                        ));
+                    }
                     let x1 = st_o.x1.to_array()[0];
                     let x2 = st_o.x2.to_array()[0];
                     let v = st_o.v.to_array()[0];
-                    h_outer[ei] = df * imm;
+                    h_outer[ei] = pv0;
                     ex_ind[ei] = if ei + 1 == n_ex {
                         true
                     } else if imm > 0.0 {
@@ -1322,11 +1386,16 @@ pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
                         if let Some(ei) = ex_at_step[step + 1] {
                             let df = F64x8::splat(p0_ex[ei]) * (-st_i.int_x).exp();
                             let (fl, ann) = swap_legs[ei].floating_and_annuity(&st_i);
-                            let imm = F64x8::splat(spec.notional)
-                                * (F64x8::splat(omega)
-                                    * (fl - F64x8::splat(spec.exercises[ei].strike) * ann))
-                                    .simd_max(F64x8::splat(0.0));
+                            let raw_swap = F64x8::splat(omega)
+                                * (fl - F64x8::splat(spec.exercises[ei].strike) * ann);
+                            check_simd_finite(df, "Bermudan AB inner df")?;
+                            check_simd_finite(fl, "Bermudan AB inner floating leg")?;
+                            check_simd_finite(ann, "Bermudan AB inner annuity")?;
+                            check_simd_finite(raw_swap, "Bermudan AB inner swap value")?;
+                            let imm =
+                                F64x8::splat(spec.notional) * raw_swap.simd_max(F64x8::splat(0.0));
                             let pv = df * imm;
+                            check_simd_finite(pv, "Bermudan AB inner PV")?;
                             let x1_a = st_i.x1.to_array();
                             let x2_a = st_i.x2.to_array();
                             let v_a = st_i.v.to_array();
@@ -1385,6 +1454,11 @@ pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
         let gap_se = pair_se(&gap_moments)?;
         let up = lsmc_lower_bound + gap;
         let up_se = lsmc_std_error.hypot(gap_se);
+        if !gap.is_finite() || !up.is_finite() || !up_se.is_finite() {
+            return Err(Qg2fSvError::NumericalFailure(
+                "non-finite Bermudan swaption AB dual estimate".into(),
+            ));
+        }
         (Some(up), Some(up_se), Some(gap))
     } else {
         (None, None, None)
@@ -1485,7 +1559,7 @@ impl SimdSteepenerCouponData<F64x8> {
         st: &SimdState6<F64x8>,
         memory_weight: f64,
         c_run: &mut F64x8,
-    ) -> (F64x8, F64x8) {
+    ) -> Result<(F64x8, F64x8), Qg2fSvError> {
         let arg_pay = -(st.int_x
             + self.gp1 * st.x1
             + self.gp2 * st.x2
@@ -1495,16 +1569,21 @@ impl SimdSteepenerCouponData<F64x8> {
         let df_pay = F64x8::splat(self.p0_tp) * arg_pay.exp();
         let r1 = self.swap1.swap_rate(st);
         let r2 = self.swap2.swap_rate(st);
+        check_simd_finite(df_pay, "steepener coupon payment df")?;
+        check_simd_finite(r1, "steepener coupon swap rate 1")?;
+        check_simd_finite(r2, "steepener coupon swap rate 2")?;
         let raw = F64x8::splat(memory_weight) * *c_run + F64x8::splat(self.gearing_1) * r1
             - F64x8::splat(self.gearing_2) * r2
             + F64x8::splat(self.margin);
+        check_simd_finite(raw, "steepener coupon raw rate")?;
         let collared = raw
             .simd_max(F64x8::splat(self.floor))
             .simd_min(F64x8::splat(self.cap));
         *c_run = collared;
         let cf_pv =
             F64x8::splat(self.scale_omega) * (collared - F64x8::splat(self.fixed_rate)) * df_pay;
-        (cf_pv, df_pay)
+        check_simd_finite(cf_pv, "steepener coupon PV")?;
+        Ok((cf_pv, df_pay))
     }
 }
 
@@ -1543,7 +1622,9 @@ pub(super) fn train_steepener_lsmc_policies(
             qe_step_6state_simd(mp, sc, zv, z1, z2, &mut st);
             if let Some(ci) = cpn_at_step[step + 1] {
                 if let Some(l) = call_of_cpn[ci] {
-                    let df_call = (F64x8::splat(p0_call[l]) * (-st.int_x).exp()).to_array();
+                    let df_call_v = F64x8::splat(p0_call[l]) * (-st.int_x).exp();
+                    check_simd_finite(df_call_v, "steepener training call df")?;
+                    let df_call = df_call_v.to_array();
                     let x1_a = st.x1.to_array();
                     let x2_a = st.x2.to_array();
                     let v_a = st.v.to_array();
@@ -1557,7 +1638,7 @@ pub(super) fn train_steepener_lsmc_policies(
                         call_dfs[l][p] = df_call[lane];
                     }
                 }
-                let (cf_pv, _) = cpn_data[ci].eval(&st, spec.memory_weight, &mut c_run);
+                let (cf_pv, _) = cpn_data[ci].eval(&st, spec.memory_weight, &mut c_run)?;
                 cf_per_cpn[ci] = cf_pv.to_array();
             }
         }
@@ -1685,10 +1766,12 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
     )?;
 
     let (mp, steps) = build_primal_prefix_and_steps(model, &time_grid);
-    let eval_coupon_simd =
-        |ci: usize, st: &SimdState6<F64x8>, c_run: &mut F64x8| -> (F64x8, F64x8) {
-            cpn_data[ci].eval(st, spec.memory_weight, c_run)
-        };
+    let eval_coupon_simd = |ci: usize,
+                            st: &SimdState6<F64x8>,
+                            c_run: &mut F64x8|
+     -> Result<(F64x8, F64x8), Qg2fSvError> {
+        cpn_data[ci].eval(st, spec.memory_weight, c_run)
+    };
 
     // Pass 1: Train LSMC regressions (immediate tail value H_l and continuation C_l) on `n_train`.
     let (imm_policies, cont_policies) = train_steepener_lsmc_policies(
@@ -1755,7 +1838,7 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
                         }
                     }
                 }
-                let (cf_pv, df_pay) = eval_coupon_simd(ci, &st, &mut c_run);
+                let (cf_pv, df_pay) = eval_coupon_simd(ci, &st, &mut c_run)?;
                 cf_per_cpn[ci] = cf_pv.to_array();
                 let df_a = df_pay.to_array();
                 for &d in &df_a {
@@ -1805,6 +1888,17 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
     let bermudan_option_lsmc_std_error = pair_se(&opt_pairs)?;
     let european_option_prices: Vec<f64> = euro_sum.iter().map(|&s| s * inv_eval).collect();
     let discount_bond_prices: Vec<f64> = bond_sum.iter().map(|&s| s * inv_eval).collect();
+    if !non_callable_pv.is_finite()
+        || !non_callable_std_error.is_finite()
+        || !bermudan_option_lsmc_lower.is_finite()
+        || !bermudan_option_lsmc_std_error.is_finite()
+        || !european_option_prices.iter().all(|v| v.is_finite())
+        || !discount_bond_prices.iter().all(|v| v.is_finite())
+    {
+        return Err(Qg2fSvError::NumericalFailure(
+            "non-finite expectation in Bermudan steepener QE-MC report".into(),
+        ));
+    }
 
     // Pass 3: Andersen-Broadie nested martingale dual upper bound on the Bermudan option.
     let (ab_upper, ab_se, duality_gap) = if ab_out > 0 && ab_in > 0 && n_calls > 1 {
@@ -1836,7 +1930,7 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
                 );
                 if let Some(ci) = cpn_at_step[step + 1] {
                     let c_before = c_run_o.to_array()[0];
-                    let (cf_pv, _) = eval_coupon_simd(ci, &st_o, &mut c_run_o);
+                    let (cf_pv, _) = eval_coupon_simd(ci, &st_o, &mut c_run_o)?;
                     if let Some(l) = call_of_cpn[ci] {
                         let x1 = st_o.x1.to_array()[0];
                         let x2 = st_o.x2.to_array()[0];
@@ -1888,7 +1982,7 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
                                     }
                                 }
                             }
-                            let (cf_pv, _) = eval_coupon_simd(ci, &st_i, &mut c_run_i);
+                            let (cf_pv, _) = eval_coupon_simd(ci, &st_i, &mut c_run_i)?;
                             cf_after[ci] = cf_pv.to_array();
                         }
                     }
@@ -1917,6 +2011,11 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
                 };
             }
 
+            if !h_hat.iter().all(|v| v.is_finite()) || !c_hat.iter().all(|v| v.is_finite()) {
+                return Err(Qg2fSvError::NumericalFailure(
+                    "non-finite Bermudan steepener AB conditional expectation".into(),
+                ));
+            }
             let h_pos: Vec<f64> = h_hat.iter().map(|&v| v.max(0.0)).collect();
             let l_val: Vec<f64> = (0..n_calls)
                 .map(|l| if ex_ind[l] { h_hat[l] } else { c_hat[l] })
@@ -1943,6 +2042,11 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
         let gap_se = pair_se(&gap_moments)?;
         let up = bermudan_option_lsmc_lower + gap;
         let up_se = bermudan_option_lsmc_std_error.hypot(gap_se);
+        if !gap.is_finite() || !up.is_finite() || !up_se.is_finite() {
+            return Err(Qg2fSvError::NumericalFailure(
+                "non-finite Bermudan steepener AB dual estimate".into(),
+            ));
+        }
         (Some(up), Some(up_se), Some(gap))
     } else {
         (None, None, None)

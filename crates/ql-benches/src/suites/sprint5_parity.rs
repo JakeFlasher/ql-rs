@@ -1,4 +1,7 @@
-//! Sprint 5 extended statistical timing and hard AD/IFT parity suites (`ext_31`..`ext_36`).
+//! Extended statistical timing and hard AD/IFT parity suites (`ext_31`..`ext_36`) covering
+//! 2F-SV-Cheyette, SV-JY inflation, LSC dispersion, FX triangle local correlation, 2D Markovian
+//! BSLP credit, systemic clearing, dynamic capital KVA, MLQMC, time-changed/Sato Lévy,
+//! nonlinear FBSDEs, SIMD Dual arithmetic, and QRH/Student-t kernels.
 //!
 //! Each suite times a single-pass derivative engine (forward-mode `Dual`, SIMD-AAD,
 //! discrete adjoint or implicit-function-theorem sensitivities) against central
@@ -159,10 +162,6 @@ pub fn benchmark_qg2f_sv_cms_and_sv_jy_inflation_parity_ordered(
             out
         },
     )
-}
-
-def_ordered_forwarders! {
-    benchmark_qg2f_sv_cms_and_sv_jy_inflation_parity => benchmark_qg2f_sv_cms_and_sv_jy_inflation_parity_ordered,
 }
 
 // ==== ext_32 ====
@@ -417,10 +416,6 @@ pub fn benchmark_lsc_dispersion_and_fx_triangle_local_corr_parity_ordered(
             out
         },
     )
-}
-
-def_ordered_forwarders! {
-    benchmark_lsc_dispersion_and_fx_triangle_local_corr_parity => benchmark_lsc_dispersion_and_fx_triangle_local_corr_parity_ordered,
 }
 
 // ==== ext_33 ====
@@ -902,11 +897,6 @@ pub fn benchmark_dynamic_capital_kva_and_mlqmc_simd_aad_parity_ordered(
     )
 }
 
-def_ordered_forwarders! {
-    benchmark_markov_loss_smile_and_systemic_firesale_parity => benchmark_markov_loss_smile_and_systemic_firesale_parity_ordered,
-    benchmark_dynamic_capital_kva_and_mlqmc_simd_aad_parity => benchmark_dynamic_capital_kva_and_mlqmc_simd_aad_parity_ordered,
-}
-
 // ==== ext_35 ====
 
 use ql_dml::nonlinear_fbsde::{
@@ -1031,6 +1021,44 @@ fn fbsde_ift_spec<T: Real>(n_paths: usize, x: [T; 4]) -> NonlinearFbsdeIftSpec<T
         antithetic: true,
         seed: 1234,
     }
+}
+
+/// Primal scalar `DBDP` counterpart to [`fbsde_ift_spec`] for fair scalar central-FD timing.
+fn fbsde_ift_primal_y0(n_paths: usize, x: [f64; 4]) -> f64 {
+    let prob = NonlinearFbsdeProblem {
+        forward_sde: ForwardSdeSpec::GbmLogNormal {
+            spots: vec![x[0], 102.0],
+            drifts: vec![x[2], x[2]],
+            dividends: vec![0.03, 0.03],
+            vols: vec![x[1], 0.22],
+            corr: vec![vec![1.0, 0.35], vec![0.35, 1.0]],
+        },
+        driver: FbsdeDriverSpec::Bergman {
+            lending_rate: x[2],
+            borrowing_rate: x[3],
+            ref_rate: x[2],
+            smoothing_eps: 0.25,
+        },
+        terminal_payoff: FbsdePayoffKind::ArithmeticBasketCall {
+            strike: 100.0,
+            weights: vec![0.5, 0.5],
+        },
+        obstacle: FbsdeObstacleSpec::Unreflected,
+        maturity: 0.5,
+        n_steps: 4,
+    };
+    let cfg = DbdpConfig {
+        basis: FbsdeBasisKind::HermitePolynomial { degree: 2 },
+        n_paths,
+        ridge_lambda: 1e-4,
+        newton_tol: 1e-12,
+        max_newton_iters: 30,
+        antithetic: true,
+        seed: 1234,
+        payoff_smoothing_eps: 0.5,
+        obstacle_smoothing_eps: 0.0,
+    };
+    try_solve_dbdp(&prob, &cfg).expect("DBDP primal f64").y0
 }
 
 /// 3D Bergman Bermudan basket call with a frozen DBDP policy for SIMD-AAD vs FD.
@@ -1169,9 +1197,7 @@ pub fn benchmark_tclp_sato_and_nonlinear_fbsde_simd_aad_parity_ordered(
                 out.extend((0..4).map(|p| (pu[p] - pd[p]) / (2.0 * h_sig)));
             }
             central_fd_vec(&mut out, x_ift, h_ift, |x| {
-                [try_solve_dbdp_ift(&fbsde_ift_spec(ift_paths, x))
-                    .expect("DBDP IFT f64")
-                    .y0]
+                [fbsde_ift_primal_y0(ift_paths, x)]
             });
             let p0 = black_box(&prob);
             out.push(primal(p0));
@@ -1241,10 +1267,6 @@ pub fn benchmark_tclp_sato_and_nonlinear_fbsde_simd_aad_parity_ordered(
     )
 }
 
-def_ordered_forwarders! {
-    benchmark_tclp_sato_and_nonlinear_fbsde_simd_aad_parity => benchmark_tclp_sato_and_nonlinear_fbsde_simd_aad_parity_ordered,
-}
-
 // ==== ext_36 ====
 
 use ql_ad::{Dual, Dual2};
@@ -1283,9 +1305,8 @@ fn fd_jet<const N: usize>(
         x[j] += sj * h[j];
         f(x)
     };
-    let (fp, fm): (Vec<f64>, Vec<f64>) = (0..N)
-        .map(|i| (shifted(i, 1.0, i, 0.0), shifted(i, -1.0, i, 0.0)))
-        .unzip();
+    let fp: [f64; N] = std::array::from_fn(|i| shifted(i, 1.0, i, 0.0));
+    let fm: [f64; N] = std::array::from_fn(|i| shifted(i, -1.0, i, 0.0));
     out.push(f0);
     out.extend((0..N).map(|i| (fp[i] - fm[i]) / (2.0 * h[i])));
     for i in 0..N {
@@ -1412,5 +1433,10 @@ pub fn benchmark_dual_simd_and_qrh_turbo_parity_ordered(
 }
 
 def_ordered_forwarders! {
+    benchmark_qg2f_sv_cms_and_sv_jy_inflation_parity => benchmark_qg2f_sv_cms_and_sv_jy_inflation_parity_ordered,
+    benchmark_lsc_dispersion_and_fx_triangle_local_corr_parity => benchmark_lsc_dispersion_and_fx_triangle_local_corr_parity_ordered,
+    benchmark_markov_loss_smile_and_systemic_firesale_parity => benchmark_markov_loss_smile_and_systemic_firesale_parity_ordered,
+    benchmark_dynamic_capital_kva_and_mlqmc_simd_aad_parity => benchmark_dynamic_capital_kva_and_mlqmc_simd_aad_parity_ordered,
+    benchmark_tclp_sato_and_nonlinear_fbsde_simd_aad_parity => benchmark_tclp_sato_and_nonlinear_fbsde_simd_aad_parity_ordered,
     benchmark_dual_simd_and_qrh_turbo_parity => benchmark_dual_simd_and_qrh_turbo_parity_ordered,
 }

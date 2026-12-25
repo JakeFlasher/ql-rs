@@ -32,7 +32,7 @@ pub enum FxSlvAdiError {
 // =============================================================================
 
 /// Checked allocation guard rejecting overflowing or unrepresentable grid sizes before allocation.
-fn checked_grid_cells<T>(dims: &[usize]) -> Result<usize, FxSlvAdiError> {
+pub(crate) fn checked_grid_cells<T>(dims: &[usize]) -> Result<usize, FxSlvAdiError> {
     let mut total = 1usize;
     for &d in dims {
         total = total.checked_mul(d).ok_or(FxSlvAdiError::InvalidInput(
@@ -45,14 +45,14 @@ fn checked_grid_cells<T>(dims: &[usize]) -> Result<usize, FxSlvAdiError> {
 }
 
 #[derive(Clone, Debug)]
-struct TridiagOp1D<T: Real> {
-    lower: Vec<T>,
-    diag: Vec<T>,
-    upper: Vec<T>,
+pub(crate) struct TridiagOp1D<T: Real> {
+    pub(crate) lower: Vec<T>,
+    pub(crate) diag: Vec<T>,
+    pub(crate) upper: Vec<T>,
 }
 
 impl<T: Real> TridiagOp1D<T> {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         Self {
             lower: vec![T::zero(); n],
             diag: vec![T::zero(); n],
@@ -60,7 +60,13 @@ impl<T: Real> TridiagOp1D<T> {
         }
     }
 
-    fn apply_into(&self, u: &[T], out: &mut [T]) {
+    pub(crate) fn clear(&mut self) {
+        self.lower.fill(T::zero());
+        self.diag.fill(T::zero());
+        self.upper.fill(T::zero());
+    }
+
+    pub(crate) fn apply_into(&self, u: &[T], out: &mut [T]) {
         let n = self.diag.len();
         if n == 0 {
             return;
@@ -77,7 +83,7 @@ impl<T: Real> TridiagOp1D<T> {
     }
 
     /// Solve $(I - s A) x = \text{rhs}$ via Thomas elimination.
-    fn solve_implicit(&self, rhs: &[T], s: f64, out: &mut [T], c_scratch: &mut [T]) {
+    pub(crate) fn solve_implicit(&self, rhs: &[T], s: f64, out: &mut [T], c_scratch: &mut [T]) {
         let n = self.diag.len();
         if n == 0 {
             return;
@@ -107,14 +113,14 @@ impl<T: Real> TridiagOp1D<T> {
     }
 }
 
-trait AdiOps2D<T: Real> {
+pub(crate) trait AdiOps2D<T: Real> {
     fn apply(&mut self, is_corr: bool, u: &[T], a0: &mut [T], a1: &mut [T], a2: &mut [T]);
     fn sweep_1(&mut self, rhs: &[T], out: &mut [T], s: f64);
     fn sweep_2(&mut self, rhs: &[T], out: &mut [T], s: f64);
 }
 
 /// Reusable scratch buffers for 2D Douglas (Rannacher) / Hundsdorfer-Verwer ADI steps.
-struct AdiWorkspace2D<T: Real> {
+pub(crate) struct AdiWorkspace2D<T: Real> {
     a0: Vec<T>,
     a1: Vec<T>,
     a2: Vec<T>,
@@ -128,7 +134,7 @@ struct AdiWorkspace2D<T: Real> {
 }
 
 impl<T: Real> AdiWorkspace2D<T> {
-    fn new(n2: usize) -> Self {
+    pub(crate) fn new(n2: usize) -> Self {
         Self {
             a0: vec![T::zero(); n2],
             a1: vec![T::zero(); n2],
@@ -188,6 +194,33 @@ impl<T: Real> AdiWorkspace2D<T> {
         ops.sweep_2(&self.tmp, u_out, th_h);
     }
 
+    pub(crate) fn step_into_with_theta(
+        &mut self,
+        u_in: &[T],
+        u_out: &mut [T],
+        h: f64,
+        theta: f64,
+        is_rann: bool,
+        ops: &mut impl AdiOps2D<T>,
+    ) {
+        let th_h = if is_rann { h } else { theta * h };
+        self.predictor(u_in, h, th_h, ops);
+        self.corrector(u_out, h, th_h, is_rann, ops);
+    }
+
+    pub(crate) fn step_in_place_with_theta(
+        &mut self,
+        u: &mut [T],
+        h: f64,
+        theta: f64,
+        is_rann: bool,
+        ops: &mut impl AdiOps2D<T>,
+    ) {
+        let th_h = if is_rann { h } else { theta * h };
+        self.predictor(u, h, th_h, ops);
+        self.corrector(u, h, th_h, is_rann, ops);
+    }
+
     fn step_into(
         &mut self,
         u_in: &[T],
@@ -196,15 +229,11 @@ impl<T: Real> AdiWorkspace2D<T> {
         is_rann: bool,
         ops: &mut impl AdiOps2D<T>,
     ) {
-        let th_h = if is_rann { h } else { HV_THETA * h };
-        self.predictor(u_in, h, th_h, ops);
-        self.corrector(u_out, h, th_h, is_rann, ops);
+        self.step_into_with_theta(u_in, u_out, h, HV_THETA, is_rann, ops);
     }
 
     fn step_in_place(&mut self, u: &mut [T], h: f64, is_rann: bool, ops: &mut impl AdiOps2D<T>) {
-        let th_h = if is_rann { h } else { HV_THETA * h };
-        self.predictor(u, h, th_h, ops);
-        self.corrector(u, h, th_h, is_rann, ops);
+        self.step_in_place_with_theta(u, h, HV_THETA, is_rann, ops);
     }
 }
 
@@ -235,7 +264,7 @@ fn v_bernoulli_peclet<T: Real>(v: T, two_h_mu: T) -> T {
     }
 }
 
-fn dual_cell_widths(nodes: &[f64]) -> Vec<f64> {
+pub(crate) fn dual_cell_widths(nodes: &[f64]) -> Vec<f64> {
     let n = nodes.len();
     let mut dx = vec![0.0; n];
     if n < 2 {
@@ -494,13 +523,14 @@ pub fn try_gatheral_dupire_local_vol<T: Real>(
     })
 }
 
-fn gatheral_fd_dupire<T: Real>(
+pub(crate) fn gatheral_fd_dupire_with_w0<T: Real>(
     t_eff: f64,
     y: T,
+    w0: T,
     dy: f64,
     w_fn: impl Fn(f64, T) -> Result<T, FxSlvAdiError>,
 ) -> Result<T, FxSlvAdiError> {
-    let (w0, wp, wm) = (w_fn(t_eff, y)?, w_fn(t_eff, y + dy)?, w_fn(t_eff, y - dy)?);
+    let (wp, wm) = (w_fn(t_eff, y + dy)?, w_fn(t_eff, y - dy)?);
     let dw_dy = (wp - wm) / (2.0 * dy);
     let d2w_dy2 = (wp - w0 * 2.0 + wm) / (dy * dy);
     let dt = (0.2 * t_eff).min(5e-3);
@@ -510,6 +540,16 @@ fn gatheral_fd_dupire<T: Real>(
         (w_fn(t_eff + dt, y)? - w0) / dt
     };
     try_gatheral_dupire_local_vol(t_eff, y, w0, dw_dt, dw_dy, d2w_dy2)
+}
+
+pub(crate) fn gatheral_fd_dupire<T: Real>(
+    t_eff: f64,
+    y: T,
+    dy: f64,
+    w_fn: impl Fn(f64, T) -> Result<T, FxSlvAdiError>,
+) -> Result<T, FxSlvAdiError> {
+    let w0 = w_fn(t_eff, y)?;
+    gatheral_fd_dupire_with_w0(t_eff, y, w0, dy, w_fn)
 }
 
 /// FX Dupire local-volatility adapter built from a term structure of FX delta-smile quotes
@@ -776,9 +816,10 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + 
                 Ok(vol * vol * tt)
             };
             let w0 = w_fn(t_eff, y)?;
-            gatheral_fd_dupire(
+            gatheral_fd_dupire_with_w0(
                 t_eff,
                 y,
+                w0,
                 (0.04 * w0.val().max(1e-6).sqrt()).clamp(5e-3, 0.08),
                 w_fn,
             )

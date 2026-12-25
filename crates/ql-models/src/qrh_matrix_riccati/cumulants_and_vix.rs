@@ -1,6 +1,7 @@
 use super::sda_primal::QrhPrimalParams;
 use super::{MAX_FACTORS, QrhMatrixRiccatiModel};
 use crate::Complex;
+use crate::contour_and_certified_cos::{TaylorPoly9 as Poly9, poly9_to_cumulants8};
 use ql_ad::Real;
 use ql_math::quadrature::gauss_legendre;
 use std::f64::consts::{FRAC_1_PI, FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
@@ -9,87 +10,6 @@ use std::f64::consts::{FRAC_1_PI, FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
 // 2. Exact Degree-8 Truncated Taylor Ring (T[w]/(w^9)) Redheffer Doubling
 //    for Exact Log-Return Cumulants [kappa_1, ..., kappa_8]
 // ============================================================================
-
-#[derive(Copy, Clone, Debug)]
-struct Poly9<T: Real>([T; 9]);
-
-impl<T: Real> Poly9<T> {
-    #[inline]
-    fn zero() -> Self {
-        Self([T::zero(); 9])
-    }
-
-    #[inline]
-    fn constant(c0: T) -> Self {
-        let mut a = [T::zero(); 9];
-        a[0] = c0;
-        Self(a)
-    }
-
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        Self(std::array::from_fn(|i| self.0[i] + rhs.0[i]))
-    }
-
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        Self(std::array::from_fn(|i| self.0[i] - rhs.0[i]))
-    }
-
-    #[inline]
-    fn scale(self, s: T) -> Self {
-        Self(self.0.map(|x| x * s))
-    }
-
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        let mut out = [T::zero(); 9];
-        for i in 0..9 {
-            let a = self.0[i];
-            for j in 0..(9 - i) {
-                out[i + j] += a * rhs.0[j];
-            }
-        }
-        Self(out)
-    }
-
-    /// Product `(a0 + a1*w) * rhs` for degree-1 left operands (`a_tilde`, `mu_tilde`).
-    #[inline]
-    fn mul_deg1(a0: T, a1: T, rhs: Self) -> Self {
-        let mut out = [T::zero(); 9];
-        out[0] = a0 * rhs.0[0];
-        for j in 1..9 {
-            out[j] = a0 * rhs.0[j] + a1 * rhs.0[j - 1];
-        }
-        Self(out)
-    }
-
-    /// Product `lhs * rhs` where `rhs.0[0] == 0` identically (`M_hat`).
-    #[inline]
-    fn mul_rhs_zero0(self, rhs: Self) -> Self {
-        let mut out = [T::zero(); 9];
-        for i in 0..8 {
-            let a = self.0[i];
-            for j in 1..(9 - i) {
-                out[i + j] += a * rhs.0[j];
-            }
-        }
-        Self(out)
-    }
-
-    /// Product `lhs * rhs` where both `lhs.0[0] == 0` and `rhs.0[0] == 0` (`ms * ms`).
-    #[inline]
-    fn mul_both_zero0(self, rhs: Self) -> Self {
-        let mut out = [T::zero(); 9];
-        for i in 1..8 {
-            let a = self.0[i];
-            for j in 1..(9 - i) {
-                out[i + j] += a * rhs.0[j];
-            }
-        }
-        Self(out)
-    }
-}
 
 struct SdaPolyState<T: Real> {
     m_hat: Vec<Poly9<T>>,
@@ -605,8 +525,7 @@ fn solve_riccati_cumulants_8_core<T: Real>(
         .scale(c * expiry)
         .add(state.alpha)
         .add(quad.scale(T::from_f64(0.5)));
-    const FACT: [f64; 8] = [1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0];
-    std::array::from_fn(|idx| log_mgf.0[idx + 1] * FACT[idx])
+    poly9_to_cumulants8(log_mgf)
 }
 
 // ============================================================================
@@ -1017,7 +936,12 @@ pub(super) fn exact_vix_put_1d<T: Real>(q0: T, ell: T, lam: T, strike: T) -> T {
             let w_val = (q0 + ell * xi).max_val(T::zero());
             sum += (strike - w_val.sqrt()) * xi.norm_pdf() * wn;
         }
-        return (sum * half).max_val(T::zero());
+        let raw = sum * half;
+        return if raw.all_lanes_finite() {
+            raw.max_val(T::zero())
+        } else {
+            raw
+        };
     }
 
     // Vertex xi_v = -ell / (2 * lam), minimum value w_min = q0 - ell^2 / (4 * lam) >= c >= 0.
@@ -1053,7 +977,12 @@ pub(super) fn exact_vix_put_1d<T: Real>(q0: T, ell: T, lam: T, strike: T) -> T {
     };
 
     let split_v = xi_v.max_val(xi_lo).min_val(xi_hi);
-    (integrate_seg(xi_lo, split_v) + integrate_seg(split_v, xi_hi)).max_val(T::zero())
+    let raw = integrate_seg(xi_lo, split_v) + integrate_seg(split_v, xi_hi);
+    if raw.all_lanes_finite() {
+        raw.max_val(T::zero())
+    } else {
+        raw
+    }
 }
 
 /// Exact multi-factor VIX call $\mathbb{E}[(\sqrt{W} - K)_+]$ via the split Imhof–Fresnel integral
@@ -1122,6 +1051,9 @@ pub(super) fn exact_vix_call_imhof<T: Real>(
     let raw = -strike * 0.5
         + T::from_f64(1.0 / (2.0 * PI * u_star).sqrt())
         + (low_int + tail_int) * FRAC_1_PI;
+    if !raw.all_lanes_finite() {
+        return raw;
+    }
     let intrinsic = (vix_future - strike).max_val(T::zero());
     raw.max_val(intrinsic)
 }

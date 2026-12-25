@@ -8,11 +8,11 @@ use super::{
     AlignedBarrierGrid, BarrierBermudanReport, BarrierBermudanSpec, Cx, ForwardStartCliquetKind,
     ForwardStartCliquetReport, ForwardStartCliquetSpec, Jet4, LevySimdCharExponent,
     MomentCertifiedCosBounds, MomentCertifiedCosConfig, MomentCertifiedCosReport,
-    NormalInverseGaussian, SimdCx, TimeChangedSatoError, asinh_smooth,
-    clipped_return_cf_from_betas, cos_price_strip_from_cf, cos_price_strip_simd_f64, cplx_mat_exp,
-    cubic_bspline_exp_moment, dual_cubic_symbol, integrate_cliquet_sum_cf,
-    integrate_forward_start_proj_payoff, levy_unit_raw_cumulants, proj_cumulant_half_width,
-    real_phi1, simd_sin_cos, validate_barrier_bermudan_spec, validate_fwd_cliquet_spec,
+    NormalInverseGaussian, SimdCx, TimeChangedSatoError, clipped_return_cf_from_betas,
+    cos_price_strip_from_cf, cos_price_strip_simd_f64, cplx_mat_exp, cubic_bspline_exp_moment,
+    dual_cubic_symbol, integrate_cliquet_sum_cf, integrate_forward_start_proj_payoff,
+    levy_unit_raw_cumulants, proj_cumulant_half_width, real_phi1, simd_sin_cos,
+    validate_barrier_bermudan_spec, validate_fwd_cliquet_spec,
 };
 use crate::fft::radix2_fft_in_place;
 use crate::{
@@ -820,89 +820,16 @@ pub(crate) fn build_tclp_cir_ctmc_operators<T: Real>(
     expiry: T,
     variance_states: usize,
 ) -> (Vec<T>, usize, Vec<T>, Vec<T>) {
-    let m0 = variance_states;
-    let v_mid = (clock.v0 + clock.theta) * 0.5;
-    let dv = clock.v0 - clock.theta;
-    let reg_gap = (dv * dv + v_mid * v_mid).sqrt();
-    let v_hi_ref = v_mid + reg_gap * 0.25;
-    let spread = clock.xi * (v_hi_ref * expiry).sqrt() + reg_gap * 0.5;
-    let floor_v = (clock.v0 * clock.theta / v_mid) * 0.02;
-    let cand_min = v_mid - spread * 3.0;
-    let min_diff = cand_min - floor_v;
-    let v_min = (cand_min + floor_v + (min_diff * min_diff + floor_v * floor_v).sqrt()) * 0.5;
-    let v_max = v_hi_ref + spread * 4.0;
-    let c_sinh = (v_max - v_min) * 0.35;
-    let d1 = asinh_smooth((v_min - clock.v0) / c_sinh);
-    let d2 = asinh_smooth((v_max - clock.v0) / c_sinh);
-    let s0 = (m0 / 2).clamp(1, m0 - 2);
-
-    let mut v_grid = Vec::with_capacity(m0);
-    for s in 0..m0 {
-        if s == s0 {
-            v_grid.push(clock.v0);
-        } else if s < s0 {
-            let u = d1 * ((s0 - s) as f64 / s0 as f64);
-            v_grid.push(clock.v0 + c_sinh * u.sinh());
-        } else {
-            let u = d2 * ((s - s0) as f64 / (m0 - 1 - s0) as f64);
-            v_grid.push(clock.v0 + c_sinh * u.sinh());
-        }
-    }
-
-    let mut q = vec![T::zero(); m0 * m0];
-    let mu_0 = clock.kappa * (clock.theta - v_grid[0]);
-    if mu_0.val() > 0.0 {
-        let q01 = mu_0 / (v_grid[1] - v_grid[0]);
-        q[1] = q01;
-        q[0] = -q01;
-    }
-    let last = m0 - 1;
-    let mu_last = clock.kappa * (clock.theta - v_grid[last]);
-    if mu_last.val() < 0.0 {
-        let q_in = (-mu_last) / (v_grid[last] - v_grid[last - 1]);
-        q[last * m0 + last - 1] = q_in;
-        q[last * m0 + last] = -q_in;
-    }
-    let xi2 = clock.xi * clock.xi;
-    for s in 1..last {
-        let hm = v_grid[s] - v_grid[s - 1];
-        let hp = v_grid[s + 1] - v_grid[s];
-        let hsum = hm + hp;
-        let mu = clock.kappa * (clock.theta - v_grid[s]);
-        let sig2 = xi2 * v_grid[s];
-        let (pm, mm) = (hp * mu, hm * mu);
-        // Smooth C^infinity Lo-Skindilias variance floor: equals max(sig2, hp*mu, -hm*mu) with
-        // negligible artificial diffusion when local Peclet |h*mu| < xi^2*v.
-        let eps = (sig2 + v_mid * v_mid * 1e-4) * 1e-3 + T::from_f64(1e-14);
-        let d_req = pm + mm;
-        let req = (pm - mm + (d_req * d_req + eps * eps).sqrt()) * 0.5;
-        let d_eff = sig2 - req;
-        let sig2_eff = (sig2 + req + (d_eff * d_eff + eps * eps).sqrt()) * 0.5;
-        let q_down = (sig2_eff - pm) / (hm * hsum);
-        let q_up = (sig2_eff + mm) / (hp * hsum);
-        q[s * m0 + (s - 1)] = q_down;
-        q[s * m0 + (s + 1)] = q_up;
-        q[s * m0 + s] = -(q_down + q_up);
-    }
-
-    let mut corr_dv = vec![T::zero(); m0 * m0];
-    let rho_sig_xi = rho * sigma_diff * clock.xi;
-    let c0 = rho_sig_xi * v_grid[0] / (v_grid[1] - v_grid[0]);
-    corr_dv[0] = -c0;
-    corr_dv[1] = c0;
-    let c_last = rho_sig_xi * v_grid[last] / (v_grid[last] - v_grid[last - 1]);
-    corr_dv[last * m0 + last - 1] = -c_last;
-    corr_dv[last * m0 + last] = c_last;
-    for s in 1..last {
-        let (hm, hp) = (v_grid[s] - v_grid[s - 1], v_grid[s + 1] - v_grid[s]);
-        let scale = rho_sig_xi * v_grid[s];
-        let d_lo = -scale * hp / (hm * (hm + hp));
-        let d_hi = scale * hm / (hp * (hm + hp));
-        corr_dv[s * m0 + (s - 1)] = d_lo;
-        corr_dv[s * m0 + (s + 1)] = d_hi;
-        corr_dv[s * m0 + s] = -(d_lo + d_hi);
-    }
-    (v_grid, s0, q, corr_dv)
+    crate::proj::build_cir_sinh_ctmc_operators(
+        clock.v0,
+        clock.kappa,
+        clock.theta,
+        clock.xi,
+        rho * sigma_diff * clock.xi,
+        expiry,
+        variance_states,
+        crate::proj::CirCtmcFloorMode::SmoothMax,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

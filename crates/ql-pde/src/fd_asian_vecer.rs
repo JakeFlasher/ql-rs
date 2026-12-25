@@ -1,4 +1,4 @@
-//! Genuine Večer (2001, 2002) 1-Dimensional PDE Engine for Continuous and Discrete
+//! Večer (2001, 2002) 1-Dimensional PDE Engine for Continuous and Discrete
 //! Arithmetic Average-Price and Average-Strike Asian Options (Newly Started & Seasoned,
 //! European & Early-Exercise), paired with `FdBlackScholesAsianEngine` for early-exercise
 //! fixed-strike arithmetic Asians.

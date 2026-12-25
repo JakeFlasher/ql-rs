@@ -378,6 +378,7 @@ pub(crate) trait MlqmcScalar:
     fn to_lane_array(self) -> [f64; 8];
     fn primal_lanes(self) -> [f64; 8];
     fn all_lanes_finite(self, valid_lanes: usize) -> bool;
+    fn has_nonzero_derivative_lanes(self) -> bool;
 
     fn mul_f64(self, c: f64) -> Self;
     fn add_f64(self, c: f64) -> Self;
@@ -500,6 +501,10 @@ impl<T: Real> MlqmcScalar for RealScalar<T> {
         self.0.all_lanes_finite()
     }
     #[inline(always)]
+    fn has_nonzero_derivative_lanes(self) -> bool {
+        self.0.has_nonzero_derivative_lanes()
+    }
+    #[inline(always)]
     fn mul_f64(self, c: f64) -> Self {
         Self(self.0 * c)
     }
@@ -608,6 +613,10 @@ impl MlqmcScalar for TapeVar8 {
         arr[..valid_lanes.min(8)].iter().all(|v| v.is_finite())
     }
     #[inline(always)]
+    fn has_nonzero_derivative_lanes(self) -> bool {
+        self.0.idx != Self::zero().0.idx
+    }
+    #[inline(always)]
     fn mul_f64(self, c: f64) -> Self {
         self * c
     }
@@ -709,4 +718,28 @@ pub(crate) fn rqmc_mean_and_variance(rep_means: &[f64]) -> (f64, f64) {
         0.0
     };
     (mean, var)
+}
+
+/// Ordinary least squares slope of `y` on `x` for `(x, y)` pairs.
+/// Returns `None` if fewer than 2 points, zero `x`-variance, or non-finite slope.
+#[inline]
+pub(crate) fn ols_slope(pairs: &[(f64, f64)]) -> Option<f64> {
+    if pairs.len() < 2 {
+        return None;
+    }
+    let n = pairs.len() as f64;
+    let mx = pairs.iter().map(|&(x, _)| x).sum::<f64>() / n;
+    let my = pairs.iter().map(|&(_, y)| y).sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for &(x, y) in pairs {
+        let dx = x - mx;
+        num += dx * (y - my);
+        den += dx * dx;
+    }
+    if den <= 0.0 || !num.is_finite() {
+        return None;
+    }
+    let slope = num / den;
+    slope.is_finite().then_some(slope)
 }

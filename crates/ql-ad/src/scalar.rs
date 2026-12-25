@@ -1607,15 +1607,6 @@ pub trait SimdReal: Copy + Clone + Send + Sync + Debug {
 pub type F64x4 = Simd<f64, 4>;
 pub type F64x8 = Simd<f64, 8>;
 
-#[inline(always)]
-fn norm_cdf_f64(x: f64) -> f64 {
-    0.5 * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
-}
-#[inline(always)]
-fn norm_pdf_f64(x: f64) -> f64 {
-    std::f64::consts::TAU.sqrt().recip() * (-0.5 * x * x).exp()
-}
-
 impl Real for f64 {
     fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
         crate::products::primal(terms)
@@ -1733,11 +1724,11 @@ impl Real for f64 {
     }
     #[inline(always)]
     fn norm_cdf(self) -> Self {
-        norm_cdf_f64(self)
+        crate::dual::cdf0(self)
     }
     #[inline(always)]
     fn norm_pdf(self) -> Self {
-        norm_pdf_f64(self)
+        crate::dual::pdf0(self)
     }
     #[inline(always)]
     fn min_val(self, o: Self) -> Self {

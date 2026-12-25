@@ -1,19 +1,20 @@
 use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_credit::{
     BaseCorrelationCopulaKind, DatedSyntheticTranche, DownturnLgdSpec, ForwardTrancheConvention,
-    LocalIntensitySlice, LossAggregationMethod, MarkovCdoTrancheSpec, MarkovCdxOptionQuote,
-    MarkovCdxOptionSmileSpec, MarkovDiscountCurve, MarkovEtlSliceTarget, MarkovIndexCdsSpec,
-    MarkovLossBaseSpec, MarkovLossSmileError, MarkovLossSmileModel, MarkovLossSolverConfig,
-    MarkovMcConfig, MarkovMcMode, MarkovOptionSide, MarkovProtectionTiming,
-    MarkovSliceCalibrationConfig, MarkovSmileCalibrationConfig, MarkovTimeIntegrator,
-    MarkovTrancheSwaptionSpec, ProtectionSide, SpreadFactorLink, SpreadFactorParams,
-    SyntheticTrancheTerms, TrancheError, TrancheGrid, TrancheHistory, TrancheLossLaw,
-    TranchePremiumTiming, TrancheProtectionTiming, calibrate_arbitrage_free_etl_surface,
-    calibrate_markov_cdx_option_smile, calibrate_markov_local_contagion_slices,
-    evaluate_markov_backward_terminal, invert_bachelier_spread_implied_vol,
-    invert_black_spread_implied_vol, price_markov_cdo_tranche, price_markov_cdx_option_smile,
-    price_markov_index_cds, price_markov_tranche_swaption, simulate_markov_loss_mc,
-    solve_markov_loss_distribution, solve_markov_loss_distributions_at_times,
+    LocalIntensitySlice, LossAggregationMethod, MAX_MARKOV_MC_EVENTS_PER_PATH,
+    MarkovCdoTrancheSpec, MarkovCdxOptionQuote, MarkovCdxOptionSmileSpec, MarkovDiscountCurve,
+    MarkovEtlSliceTarget, MarkovIndexCdsSpec, MarkovLossBaseSpec, MarkovLossSmileError,
+    MarkovLossSmileModel, MarkovLossSolverConfig, MarkovMcConfig, MarkovMcMode, MarkovOptionSide,
+    MarkovProtectionTiming, MarkovSliceCalibrationConfig, MarkovSmileCalibrationConfig,
+    MarkovTimeIntegrator, MarkovTrancheSwaptionSpec, ProtectionSide, SpreadFactorLink,
+    SpreadFactorParams, SyntheticTrancheTerms, TrancheError, TrancheGrid, TrancheHistory,
+    TrancheLossLaw, TranchePremiumTiming, TrancheProtectionTiming,
+    calibrate_arbitrage_free_etl_surface, calibrate_markov_cdx_option_smile,
+    calibrate_markov_local_contagion_slices, evaluate_markov_backward_terminal,
+    invert_bachelier_spread_implied_vol, invert_black_spread_implied_vol, price_markov_cdo_tranche,
+    price_markov_cdx_option_smile, price_markov_index_cds, price_markov_tranche_swaption,
+    simulate_markov_loss_mc, solve_markov_loss_distribution,
+    solve_markov_loss_distributions_at_times,
 };
 use ql_curves::{FixedCouponPeriod, FlatForwardCurve, SwapValuationDates};
 use ql_time::{Date, DayCounter};
@@ -3143,4 +3144,202 @@ fn test_13_bermudan_alignment_small_horizons_config_validation_and_mc_ou_decay()
         mc_ou.se_spread_factor,
         exact_ex
     );
+}
+
+#[test]
+fn test_14_mc_event_cap_and_close_knot_exact_grid_index_matching() {
+    let model = MarkovLossSmileModel {
+        pool_size: 25,
+        spread_factor: SpreadFactorParams {
+            mean_reversion: 0.6,
+            volatility: 0.35,
+            default_jump: 0.15,
+            initial_factor: 0.0,
+            link: SpreadFactorLink::ScaledExponential { beta_x: 0.8 },
+        },
+        downturn_lgd: DownturnLgdSpec::constant(0.40),
+        slices: vec![
+            LocalIntensitySlice {
+                maturity: 1.0,
+                rates_by_default_count: vec![0.04; 25],
+            },
+            LocalIntensitySlice {
+                maturity: 2.0,
+                rates_by_default_count: vec![0.05; 25],
+            },
+        ],
+    };
+
+    // 14A. Enforce max_events_per_path <= MAX_MARKOV_MC_EVENTS_PER_PATH in both MC modes
+    //      and enforce PathEventCapExceeded in ContinuousJumpDiffusion.
+    for mode in [
+        MarkovMcMode::ExactCtmcGillespie,
+        MarkovMcMode::ContinuousJumpDiffusion {
+            time_steps_per_year: 12,
+        },
+    ] {
+        let err_cap = simulate_markov_loss_mc(
+            &model,
+            &MarkovMcConfig {
+                mode,
+                num_paths: 8,
+                horizon: 1.0,
+                max_events_per_path: MAX_MARKOV_MC_EVENTS_PER_PATH + 1,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_cap, MarkovLossSmileError::GridCapExceeded(_)),
+            "mode {mode:?}: expected GridCapExceeded for max_events_per_path > cap, got {err_cap:?}"
+        );
+    }
+
+    let high_intensity = MarkovLossSmileModel::homogeneous_binomial(40, 0.25, 0.40, 2.0);
+    let err_cjd = simulate_markov_loss_mc(
+        &high_intensity,
+        &MarkovMcConfig {
+            mode: MarkovMcMode::ContinuousJumpDiffusion {
+                time_steps_per_year: 8,
+            },
+            num_paths: 64,
+            seed: 42,
+            horizon: 2.0,
+            max_events_per_path: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_cjd, MarkovLossSmileError::PathEventCapExceeded(1)),
+        "expected ContinuousJumpDiffusion PathEventCapExceeded(1), got {err_cjd:?}"
+    );
+
+    // 14B. Close knot spacing (1.0 and 1.0 + 5e-12, inside (1e-12, 1e-11]): exact grid-index
+    //      matching preserves distinct snapshots, AD slice sensitivities, and forward/backward parity.
+    let t_a = 1.0_f64;
+    let t_b = 1.0_f64 + 5e-12;
+    let cfg = MarkovLossSolverConfig {
+        x_grid_points: 11,
+        time_steps_per_year: 12,
+        ..Default::default()
+    };
+    let cfg_extra_a = MarkovLossSolverConfig {
+        extra_time_knots: vec![t_a],
+        ..cfg.clone()
+    };
+    let snaps_ab = solve_markov_loss_distributions_at_times(&model, &[t_a, t_b], &cfg).unwrap();
+    let snap_b_single = solve_markov_loss_distribution(&model, t_b, &cfg_extra_a).unwrap();
+    assert!(
+        snaps_ab[1].expected_portfolio_loss > snaps_ab[0].expected_portfolio_loss,
+        "1.0 + 5e-12 snapshot must advance past 1.0 rather than snapping prematurely"
+    );
+    assert!(
+        (snaps_ab[1].expected_portfolio_loss - snap_b_single.expected_portfolio_loss).abs() < 1e-15,
+        "multi-horizon vs single-horizon mismatch at 1.0 + 5e-12: {:.16e} vs {:.16e}",
+        snaps_ab[1].expected_portfolio_loss,
+        snap_b_single.expected_portfolio_loss
+    );
+
+    // AD sensitivity wrt slice-2 rate at t_b must be strictly positive (slice 2 active on (1.0, t_b])
+    // and match single-horizon Dual<1>.
+    let model_d1 = MarkovLossSmileModel {
+        pool_size: model.pool_size,
+        spread_factor: SpreadFactorParams {
+            mean_reversion: Dual::<1>::from_value(model.spread_factor.mean_reversion),
+            volatility: Dual::from_value(model.spread_factor.volatility),
+            default_jump: Dual::from_value(model.spread_factor.default_jump),
+            initial_factor: Dual::from_value(model.spread_factor.initial_factor),
+            link: SpreadFactorLink::ScaledExponential { beta_x: 0.8 },
+        },
+        downturn_lgd: DownturnLgdSpec::constant(Dual::from_value(0.40)),
+        slices: vec![
+            LocalIntensitySlice {
+                maturity: 1.0,
+                rates_by_default_count: vec![Dual::from_value(0.04); 25],
+            },
+            LocalIntensitySlice {
+                maturity: 2.0,
+                rates_by_default_count: vec![Dual::variable(0.05, 0); 25],
+            },
+        ],
+    };
+    let snaps_d1 = solve_markov_loss_distributions_at_times(&model_d1, &[t_a, t_b], &cfg).unwrap();
+    let single_d1 = solve_markov_loss_distribution(&model_d1, t_b, &cfg_extra_a).unwrap();
+    assert!(snaps_d1[0].expected_portfolio_loss.d[0].abs() < 1e-15);
+    assert!(
+        snaps_d1[1].expected_portfolio_loss.d[0] > 0.0,
+        "slice-2 AD sensitivity at 1.0 + 5e-12 must be positive"
+    );
+    assert!(
+        (snaps_d1[1].expected_portfolio_loss.d[0] - single_d1.expected_portfolio_loss.d[0]).abs()
+            < 1e-15
+    );
+
+    // Forward CDO tranche vs European tranche swaption parity when extra_time_knots has 1.0 + 5e-12
+    // adjacent to start / exercise / payment knot 1.0.
+    let disc = MarkovDiscountCurve::Flat { rate: 0.03 };
+    let cfg_close_extra = MarkovLossSolverConfig {
+        extra_time_knots: vec![t_b, 1.5 + 5e-12],
+        ..cfg
+    };
+    for conv in [
+        ForwardTrancheConvention::SpotAttachmentForwardWindow,
+        ForwardTrancheConvention::IncrementalLossReset,
+    ] {
+        let tr = price_markov_cdo_tranche(
+            &model,
+            &MarkovCdoTrancheSpec {
+                side: ProtectionSide::Buyer,
+                notional: 100.0,
+                attachment: 0.03,
+                detachment: 0.12,
+                start_time: 1.0,
+                forward_convention: conv,
+                payment_times: vec![1.5, 2.0],
+                accrual_fractions: Vec::new(),
+                running_spread: 0.02,
+                upfront_fraction: 0.0,
+                settles_accrual: true,
+            },
+            &disc,
+            &cfg_close_extra,
+        )
+        .unwrap();
+        let make_swpt = |side| MarkovTrancheSwaptionSpec {
+            side,
+            notional: 100.0,
+            attachment: 0.03,
+            detachment: 0.12,
+            forward_convention: conv,
+            exercise_times: vec![1.0],
+            payment_times: vec![1.5, 2.0],
+            accrual_fractions: Vec::new(),
+            strike_spread: 0.02,
+            strike_upfront_fraction: 0.0,
+            settles_accrual: true,
+        };
+        let pay = price_markov_tranche_swaption(
+            &model,
+            &make_swpt(MarkovOptionSide::Payer),
+            &disc,
+            &cfg_close_extra,
+        )
+        .unwrap();
+        let rec = price_markov_tranche_swaption(
+            &model,
+            &make_swpt(MarkovOptionSide::Receiver),
+            &disc,
+            &cfg_close_extra,
+        )
+        .unwrap();
+        assert!(pay.tower_law_error.unwrap() < 1e-12);
+        assert!(rec.tower_law_error.unwrap() < 1e-12);
+        assert!(
+            ((pay.npv - rec.npv) - tr.npv).abs() < 1e-12,
+            "{conv:?}: swaption put-call parity vs forward tranche mismatch under 5e-12 close knot: {:.3e} vs {:.3e}",
+            pay.npv - rec.npv,
+            tr.npv
+        );
+    }
 }

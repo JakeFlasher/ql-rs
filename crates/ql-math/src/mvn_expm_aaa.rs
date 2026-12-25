@@ -289,10 +289,10 @@ fn genz_sov_qmc<T: Real>(
     }
 
     let avg = total / (shifts as f64);
-    let out = avg.max_val(T::zero()).min_val(T::one());
-    if !out.all_lanes_finite() {
+    if !avg.all_lanes_finite() {
         return Err(MvnExpmAaaError::NonFiniteInput);
     }
+    let out = avg.max_val(T::zero()).min_val(T::one());
     Ok(out)
 }
 fn bivariate_student_t_jet<T: Real + 'static>(
@@ -437,6 +437,11 @@ fn bivariate_student_t_jet<T: Real + 'static>(
         [[0.0; 3]; 3]
     };
 
+    if !grad.iter().all(|g| g.is_finite())
+        || (need_d2 && !hess.iter().flatten().all(|h| h.is_finite()))
+    {
+        return Err(MvnExpmAaaError::NonFiniteInput);
+    }
     let out = T::lift_jet2_fn(
         &[h, k, rho],
         val,
@@ -595,7 +600,8 @@ pub fn student_t_cdf<T: Real + 'static>(x: T, nu: f64) -> Result<T, MvnExpmAaaEr
             return Ok(T::from_f64(val));
         }
         let pdf = student_t_pdf_f64(z, nu);
-        let dpdf = if pdf == 0.0 {
+        let need_d2 = T::needs_second_order();
+        let dpdf = if !need_d2 || pdf == 0.0 {
             0.0
         } else {
             let inv_sn = 1.0 / nu.sqrt();
@@ -608,6 +614,9 @@ pub fn student_t_cdf<T: Real + 'static>(x: T, nu: f64) -> Result<T, MvnExpmAaaEr
                 -pdf * ((nu + 1.0) * inv_sn) * (ratio / (1.0 + ratio * ratio))
             }
         };
+        if !pdf.is_finite() || (need_d2 && !dpdf.is_finite()) {
+            return Err(MvnExpmAaaError::NonFiniteInput);
+        }
         let out = T::lift_jet2_fn(
             &[x],
             val,
@@ -649,6 +658,7 @@ pub fn bivariate_student_t_cdf<T: Real + 'static>(
             {
                 return Ok(T::from_f64(val));
             }
+            let need_d2 = T::needs_second_order();
             let d_hk = 0.5 * student_t_pdf_f64(0.0, nu);
             let inv_2pi_s = 1.0 / (std::f64::consts::TAU * s);
             let grad = [d_hk, d_hk, inv_2pi_s];
@@ -659,6 +669,11 @@ pub fn bivariate_student_t_cdf<T: Real + 'static>(
                 [inv_2pi_s, d2_diag, 0.0],
                 [0.0, 0.0, d2_rhorho],
             ];
+            if !grad.iter().all(|g| g.is_finite())
+                || (need_d2 && !hess.iter().flatten().all(|h| h.is_finite()))
+            {
+                return Err(MvnExpmAaaError::NonFiniteInput);
+            }
             let out = T::lift_jet2_fn(
                 &[h, k, rho],
                 val,
@@ -793,10 +808,10 @@ pub fn mvn_rectangle_cdf<T: Real + 'static>(
             };
             let value = bvn(upper[0], upper[1]) - bvn(lower[0], upper[1]) - bvn(upper[0], lower[1])
                 + bvn(lower[0], lower[1]);
-            let out = value.max_val(T::zero()).min_val(T::one());
-            if !out.all_lanes_finite() {
+            if !value.all_lanes_finite() {
                 return Err(MvnExpmAaaError::NonFiniteInput);
             }
+            let out = value.max_val(T::zero()).min_val(T::one());
             return Ok(out);
         }
         let l = cholesky_real(corr)?;
@@ -839,10 +854,10 @@ pub fn mvt_rectangle_cdf<T: Real + 'static>(
                 };
                 hi - lo
             };
-            let out = raw.max_val(T::zero()).min_val(T::one());
-            if !out.all_lanes_finite() {
+            if !raw.all_lanes_finite() {
                 return Err(MvnExpmAaaError::NonFiniteInput);
             }
+            let out = raw.max_val(T::zero()).min_val(T::one());
             return Ok(out);
         }
         if d == 2 {
@@ -863,10 +878,10 @@ pub fn mvt_rectangle_cdf<T: Real + 'static>(
             let value =
                 bvt(upper[0], upper[1])? - bvt(lower[0], upper[1])? - bvt(upper[0], lower[1])?
                     + bvt(lower[0], lower[1])?;
-            let out = value.max_val(T::zero()).min_val(T::one());
-            if !out.all_lanes_finite() {
+            if !value.all_lanes_finite() {
                 return Err(MvnExpmAaaError::NonFiniteInput);
             }
+            let out = value.max_val(T::zero()).min_val(T::one());
             return Ok(out);
         }
         let l = cholesky_real(corr)?;

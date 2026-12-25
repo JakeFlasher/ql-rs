@@ -85,6 +85,15 @@ fn sota_cross_asset_desk_evaluates_invariants_and_reacts_to_scenarios() {
     assert!(frame.contains("TAB #154 LIVE METRIC:"));
     assert!(frame.contains("SOTA CROSS-ASSET DESK"));
     assert!(!frame.contains("NaN") && !frame.contains("inf"));
+
+    let mut huge = normal;
+    huge.cam_heston_sv.fx_heston_call_1y = 1e30;
+    huge.composite_live_metric = 1e30;
+    let huge_frame = huge
+        .render_frame()
+        .expect("large finite values must truncate cleanly without panicking");
+    assert!(huge_frame.is_ascii());
+    assert!(huge_frame.lines().all(|l| l.len() == 96));
 }
 
 #[test]

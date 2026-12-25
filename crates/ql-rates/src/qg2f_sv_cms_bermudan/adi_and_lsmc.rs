@@ -87,8 +87,7 @@ impl Qg2fSvAdiConfig {
             || !self.v_clustering.is_finite()
             || self.v_clustering <= 0.0
             || !self.hv_theta.is_finite()
-            || self.hv_theta <= 0.0
-            || self.hv_theta > 1.0
+            || !(0.5..=1.0).contains(&self.hv_theta)
             || !self.hv_mu.is_finite()
             || !(0.0..=1.0).contains(&self.hv_mu)
             || self.max_grid_nodes == 0
@@ -666,7 +665,7 @@ fn build_ou_reaction_line<T: Real>(
     let mut up = vec![T::zero(); n];
 
     let x0 = grid.nodes[0];
-    let dr0 = y_row - kappa * x0;
+    let dr0 = (y_row - kappa * x0).max_val(T::zero());
     di[0] = dr0 * grid.d1_di[0] - x0;
     up[0] = dr0 * grid.d1_up[0];
 
@@ -695,7 +694,7 @@ fn build_ou_reaction_line<T: Real>(
     }
 
     let xn = grid.nodes[n - 1];
-    let drn = y_row - kappa * xn;
+    let drn = (y_row - kappa * xn).min_val(T::zero());
     lo[n - 1] = drn * grid.d1_lo[n - 1];
     di[n - 1] = drn * grid.d1_di[n - 1] - xn;
 

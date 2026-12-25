@@ -104,6 +104,36 @@ pub enum VmghPlacement {
     AfterAssessmentCalls,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaterfallStage {
+    Vmgh,
+    DefaulterDfAndSitg,
+    Mutualization,
+}
+
+impl VmghPlacement {
+    #[inline]
+    fn stage_order(self) -> [WaterfallStage; 3] {
+        match self {
+            Self::AfterDefaulterIm => [
+                WaterfallStage::Vmgh,
+                WaterfallStage::DefaulterDfAndSitg,
+                WaterfallStage::Mutualization,
+            ],
+            Self::BeforeMutualization => [
+                WaterfallStage::DefaulterDfAndSitg,
+                WaterfallStage::Vmgh,
+                WaterfallStage::Mutualization,
+            ],
+            Self::AfterAssessmentCalls => [
+                WaterfallStage::DefaulterDfAndSitg,
+                WaterfallStage::Mutualization,
+                WaterfallStage::Vmgh,
+            ],
+        }
+    }
+}
+
 /// Binding constraint driving interior partial liquidation for a solvent institution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiquidationDriver {
@@ -899,27 +929,31 @@ fn eval_primal_waterfall_ratios(ccp: &PrimalCcpData, in_default: &[bool]) -> (f6
         }
     }
 
-    let (mut rho_vmgh, mut rem) = match ccp.vmgh_placement {
-        VmghPlacement::AfterDefaulterIm => {
-            let (_, rv, post_v) = apply_tranche_f64(u1_sum, vmgh_pool);
-            let scale = if u1_sum > 0.0 { post_v / u1_sum } else { 0.0 };
-            let (_, u3) = apply_defaulter_df_f64(ccp, in_default, &u1, scale);
-            (rv, apply_tranche_f64(u3, ccp.skin_in_the_game).2)
+    let mut rem = u1_sum;
+    let mut scale = 1.0;
+    let (mut rho_vmgh, mut rho_df, mut rho_assess) = (0.0, 0.0, 0.0);
+    for stage in ccp.vmgh_placement.stage_order() {
+        match stage {
+            WaterfallStage::Vmgh => {
+                let (_, rv, next) = apply_tranche_f64(rem, vmgh_pool);
+                rho_vmgh = rv;
+                if ccp.vmgh_placement == VmghPlacement::AfterDefaulterIm {
+                    scale = if u1_sum > 0.0 { next / u1_sum } else { 0.0 };
+                }
+                rem = next;
+            }
+            WaterfallStage::DefaulterDfAndSitg => {
+                let (_, u_df) = apply_defaulter_df_f64(ccp, in_default, &u1, scale);
+                rem = apply_tranche_f64(u_df, ccp.skin_in_the_game).2;
+            }
+            WaterfallStage::Mutualization => {
+                let (_, rd, u_post_df) = apply_tranche_f64(rem, surv_df_pool);
+                let (_, ra, u_post_a) = apply_tranche_f64(u_post_df, assess_pool);
+                rho_df = rd;
+                rho_assess = ra;
+                rem = u_post_a;
+            }
         }
-        VmghPlacement::BeforeMutualization | VmghPlacement::AfterAssessmentCalls => {
-            let (_, u2) = apply_defaulter_df_f64(ccp, in_default, &u1, 1.0);
-            (0.0, apply_tranche_f64(u2, ccp.skin_in_the_game).2)
-        }
-    };
-    if ccp.vmgh_placement == VmghPlacement::BeforeMutualization {
-        let (_, rv, next) = apply_tranche_f64(rem, vmgh_pool);
-        rho_vmgh = rv;
-        rem = next;
-    }
-    let (_, rho_df, u_post_df) = apply_tranche_f64(rem, surv_df_pool);
-    let (_, rho_assess, u_post_a) = apply_tranche_f64(u_post_df, assess_pool);
-    if ccp.vmgh_placement == VmghPlacement::AfterAssessmentCalls {
-        rho_vmgh = apply_tranche_f64(u_post_a, vmgh_pool).1;
     }
     (rho_vmgh, rho_df, rho_assess)
 }
@@ -1028,10 +1062,6 @@ fn apply_tranche_real<T: Real>(
         return Ok((T::zero(), T::zero(), T::zero(), false));
     }
     if !pool.active && pool.val.val() == 0.0 {
-        return Ok((T::zero(), T::zero(), residual, true));
-    }
-    if pool.val.val() <= 0.0 {
-        kinks.record(pool.kind, 0, 0.0)?;
         return Ok((T::zero(), T::zero(), residual, true));
     }
     kinks.record_pair(pool.kind, 0, residual.val(), pool.val.val())?;
@@ -1166,46 +1196,53 @@ fn eval_real_waterfall<T: Real>(
     let sitg = ccp.skin_in_the_game;
     let sitg_active = sitg.val() > 0.0 || sitg.has_nonzero_derivative_lanes();
 
+    let mut rem = u1_sum;
+    let mut rem_live = u1_any_live;
+    let mut scale = T::one();
     let (mut vmgh_used, mut rho_vmgh) = (T::zero(), T::zero());
-    let (ddf_u, ccp_sitg_used, mut rem, mut rem_live) = match ccp.vmgh_placement {
-        VmghPlacement::AfterDefaulterIm => {
-            let (v_u, r_v, rem_v, live_v) = apply_tranche_real(u1_sum, u1_any_live, &vmgh, kinks)?;
-            (vmgh_used, rho_vmgh) = (v_u, r_v);
-            let scale = if live_v && vmgh.active {
-                rem_v / u1_sum
-            } else {
-                T::one()
-            };
-            let (d_u, u3, u3_live) =
-                apply_defaulter_df_real(ccp, in_default, &u1, &u1_active, scale, live_v, kinks)?;
-            let (s_u, u4, u4_live) = apply_sitg_real(u3, u3_live, sitg, sitg_active, kinks)?;
-            (d_u, s_u, u4, u4_live)
-        }
-        VmghPlacement::BeforeMutualization | VmghPlacement::AfterAssessmentCalls => {
-            let (d_u, u2, u2_live) = apply_defaulter_df_real(
-                ccp,
-                in_default,
-                &u1,
-                &u1_active,
-                T::one(),
-                u1_any_live,
-                kinks,
-            )?;
-            let (s_u, u3, u3_live) = apply_sitg_real(u2, u2_live, sitg, sitg_active, kinks)?;
-            (d_u, s_u, u3, u3_live)
-        }
-    };
+    let (mut ddf_u, mut ccp_sitg_used) = (T::zero(), T::zero());
+    let (mut surviving_df_mutualized, mut rho_df) = (T::zero(), T::zero());
+    let (mut assessment_calls_used, mut rho_assess) = (T::zero(), T::zero());
 
-    if ccp.vmgh_placement == VmghPlacement::BeforeMutualization {
-        (vmgh_used, rho_vmgh, rem, rem_live) = apply_tranche_real(rem, rem_live, &vmgh, kinks)?;
-    }
-    let (surviving_df_mutualized, rho_df, u_df, live_df) =
-        apply_tranche_real(rem, rem_live, &surv_df, kinks)?;
-    let (assessment_calls_used, rho_assess, mut uncovered_ccp_loss, live_a) =
-        apply_tranche_real(u_df, live_df, &assess, kinks)?;
-    if ccp.vmgh_placement == VmghPlacement::AfterAssessmentCalls {
-        (vmgh_used, rho_vmgh, uncovered_ccp_loss, _) =
-            apply_tranche_real(uncovered_ccp_loss, live_a, &vmgh, kinks)?;
+    for stage in ccp.vmgh_placement.stage_order() {
+        match stage {
+            WaterfallStage::Vmgh => {
+                let (v_u, r_v, next, next_live) = apply_tranche_real(rem, rem_live, &vmgh, kinks)?;
+                vmgh_used = v_u;
+                rho_vmgh = r_v;
+                if ccp.vmgh_placement == VmghPlacement::AfterDefaulterIm {
+                    scale = if next_live && vmgh.active {
+                        next / u1_sum
+                    } else {
+                        T::one()
+                    };
+                }
+                rem = next;
+                rem_live = next_live;
+            }
+            WaterfallStage::DefaulterDfAndSitg => {
+                let (d_u, u_df, u_df_live) = apply_defaulter_df_real(
+                    ccp, in_default, &u1, &u1_active, scale, rem_live, kinks,
+                )?;
+                let (s_u, u_sitg, u_sitg_live) =
+                    apply_sitg_real(u_df, u_df_live, sitg, sitg_active, kinks)?;
+                ddf_u = d_u;
+                ccp_sitg_used = s_u;
+                rem = u_sitg;
+                rem_live = u_sitg_live;
+            }
+            WaterfallStage::Mutualization => {
+                let (sdf_u, r_df, u_df, live_df) =
+                    apply_tranche_real(rem, rem_live, &surv_df, kinks)?;
+                let (a_u, r_a, u_a, live_a) = apply_tranche_real(u_df, live_df, &assess, kinks)?;
+                surviving_df_mutualized = sdf_u;
+                rho_df = r_df;
+                assessment_calls_used = a_u;
+                rho_assess = r_a;
+                rem = u_a;
+                rem_live = live_a;
+            }
+        }
     }
 
     Ok(RealWaterfallEval {
@@ -1216,7 +1253,7 @@ fn eval_real_waterfall<T: Real>(
         ccp_sitg_used,
         surviving_df_mutualized,
         assessment_calls_used,
-        uncovered_ccp_loss,
+        uncovered_ccp_loss: rem,
         rho_vmgh,
         rho_df,
         rho_assess,

@@ -16,14 +16,13 @@
 //!    [`DatedPairwiseVarianceSwap`].
 
 use crate::ScenarioKind;
+use crate::desk_frame::{DEFAULT_REF_DATE, DeskBoxFrame};
 use crate::prelude::*;
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::sync::Arc;
 
-/// Default valuation date `2026-02-02` (infallible epoch day count).
-const DEFAULT_REF_DATE: Date = Date::from_days(20_486);
 const BACKTEST_DAYS: usize = 250;
 
 /// Error type for [`InstitutionalOreaDesk`] and [`InstitutionalOreaSnapshot`].
@@ -350,22 +349,7 @@ impl InstitutionalOreaSnapshot {
     /// Render a deterministic, box-aligned, strictly plain-ASCII institutional report.
     pub fn render_frame(&self) -> Result<String, InstitutionalOreaError> {
         self.validate()?;
-        const W: usize = 96;
-        let (mut out, mut line) = (String::with_capacity(2800), String::with_capacity(W));
-        fn sep(out: &mut String, ch: char) {
-            out.push('+');
-            out.extend(std::iter::repeat_n(ch, W - 2));
-            out.push_str("+\n");
-        }
-        fn put(out: &mut String, line: &mut String, args: fmt::Arguments<'_>) {
-            line.clear();
-            let _ = line.write_fmt(args);
-            let s: String = line.chars().take(W - 4).collect();
-            out.push_str("| ");
-            out.push_str(&s);
-            out.extend(std::iter::repeat_n(' ', (W - 4).saturating_sub(s.len())));
-            out.push_str(" |\n");
-        }
+        let mut frame = DeskBoxFrame::with_capacity(2800);
         let (y, m, d) = self.ref_date.ymd();
         let (c, ns, cg) = (
             self.simm_vs_schedule,
@@ -390,229 +374,145 @@ impl InstitutionalOreaSnapshot {
             &sq.bond_repo_discounting,
             &sq.pairwise_variance_swap,
         );
-        sep(&mut out, '=');
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "INSTITUTIONAL OREA DESK  |  AS-OF {y:04}-{m:02}-{d:02}  |  SCENARIO: {}",
-                self.scenario.label()
-            ),
-        );
-        sep(&mut out, '=');
-        put(
-            &mut out,
-            &mut line,
-            format_args!("[1] ISDA CRIF SIMM v2.8 vs BCBS-IOSCO IM SCHEDULE (USD)"),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  CRIF Rows: {:>2}  | Call SIMM: {:>10.2}  Schedule: {:>10.2}  Diff: {:>+10.2} ({})",
-                self.crif_record_count,
-                c.call_simm_im,
-                c.call_schedule_im,
-                c.call_simm_minus_schedule,
-                tag(c.call_simm_is_lower)
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  NGR: {:>6.3}    | Post SIMM: {:>10.2}  Schedule: {:>10.2}  Diff: {:>+10.2} ({})",
-                self.im_schedule_report.ngr,
-                c.post_simm_im,
-                c.post_schedule_im,
-                c.post_simm_minus_schedule,
-                tag(c.post_simm_is_lower)
-            ),
-        );
-        sep(&mut out, '-');
-        put(
-            &mut out,
-            &mut line,
-            format_args!("[2] CSA COLLATERAL ACCOUNT & PYKHTIN-ROSEN EULER XVA ALLOCATION"),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  Netting Set XVA | CVA:{:>8.2} DVA:{:>8.2} FCA:{:>7.2} FBA:{:>7.2} Tot:{:>+9.2}",
-                ns.cva, ns.dva, ns.fca, ns.fba, ns.total_xva
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  Collateralized  | Peak EPE:{pe:>10.2}  Peak ENE:{ne:>10.2}  MaxAllocErr:{:>8.2e}",
-                self.xva_conservation.max_abs_diff
-            ),
-        );
+        frame.sep('=');
+        frame.put(format_args!(
+            "INSTITUTIONAL OREA DESK  |  AS-OF {y:04}-{m:02}-{d:02}  |  SCENARIO: {}",
+            self.scenario.label()
+        ));
+        frame.sep('=');
+        frame.put(format_args!(
+            "[1] ISDA CRIF SIMM v2.8 vs BCBS-IOSCO IM SCHEDULE (USD)"
+        ));
+        frame.put(format_args!(
+            "  CRIF Rows: {:>2}  | Call SIMM: {:>10.2}  Schedule: {:>10.2}  Diff: {:>+10.2} ({})",
+            self.crif_record_count,
+            c.call_simm_im,
+            c.call_schedule_im,
+            c.call_simm_minus_schedule,
+            tag(c.call_simm_is_lower)
+        ));
+        frame.put(format_args!(
+            "  NGR: {:>6.3}    | Post SIMM: {:>10.2}  Schedule: {:>10.2}  Diff: {:>+10.2} ({})",
+            self.im_schedule_report.ngr,
+            c.post_simm_im,
+            c.post_schedule_im,
+            c.post_simm_minus_schedule,
+            tag(c.post_simm_is_lower)
+        ));
+        frame.sep('-');
+        frame.put(format_args!(
+            "[2] CSA COLLATERAL ACCOUNT & PYKHTIN-ROSEN EULER XVA ALLOCATION"
+        ));
+        frame.put(format_args!(
+            "  Netting Set XVA | CVA:{:>8.2} DVA:{:>8.2} FCA:{:>7.2} FBA:{:>7.2} Tot:{:>+9.2}",
+            ns.cva, ns.dva, ns.fca, ns.fba, ns.total_xva
+        ));
+        frame.put(format_args!(
+            "  Collateralized  | Peak EPE:{pe:>10.2}  Peak ENE:{ne:>10.2}  MaxAllocErr:{:>8.2e}",
+            self.xva_conservation.max_abs_diff
+        ));
         for (l, a) in self
             .trade_labels
             .iter()
             .zip(&self.xva_allocation.trade_allocations)
         {
-            put(
-                &mut out,
-                &mut line,
-                format_args!(
-                    "    {l:<20} CVA:{:>+8.2} DVA:{:>+8.2} FCA:{:>+7.2} FBA:{:>+7.2} Tot:{:>+8.2}",
-                    a.cva, a.dva, a.fca, a.fba, a.total_xva
-                ),
-            );
+            frame.put(format_args!(
+                "    {l:<20} CVA:{:>+8.2} DVA:{:>+8.2} FCA:{:>+7.2} FBA:{:>+7.2} Tot:{:>+8.2}",
+                a.cva, a.dva, a.fca, a.fba, a.total_xva
+            ));
         }
-        sep(&mut out, '-');
-        put(
-            &mut out,
-            &mut line,
-            format_args!("[3] COMPUTATION-GRAPH REVERSE-MODE AAD XVA GREEKS (CgXvaEngine)"),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  CG Valuation    | CVA:{:>8.2} DVA:{:>8.2} FCA:{:>7.2} MVA:{:>7.2} Tot:{:>+9.2}",
-                cg.cva, cg.dva, cg.fca, cg.mva, cg.total_xva
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  IR Delta (1bp)  | USD:{:>+9.2} EUR:{:>+9.2} | FX Delta:{:>+10.2} | TapeOps:{}",
-                dv.first().copied().unwrap_or(0.0),
-                dv.get(1).copied().unwrap_or(0.0),
-                self.cg_fx_delta(),
-                self.cg_xva_report.tape_ops
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  Credit/Funding  | Cpty CS01:{:>+8.2} | FundBorr(1bp):{:>+7.2} Lend:{:>+7.2} IM:{:>+6.2}",
-                self.cg_cpty_cs01_1bp(),
-                self.cg_funding_borrow_1bp(),
-                self.cg_funding_lend_1bp(),
-                self.cg_im_funding_1bp()
-            ),
-        );
-        sep(&mut out, '-');
-        put(
-            &mut out,
-            &mut line,
-            format_args!("[4] MULTICURVE DAG / P&L EXPLAIN / ZERO-TO-PAR / MARKET RISK BACKTEST"),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  DAG NPV:{:>+11.2} | CleanPnL:{:>+10.2} Delta:{:>+10.2} Gamma:{:>+9.2} Unexp:{:>+8.2}",
-                self.dag_total_npv,
-                p.full_reval_clean_pnl,
-                p.first_order_delta_pnl,
-                p.second_order_gamma_pnl,
-                p.unexplained_pnl
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  Zero->Par ({}p)  | CondInf:{:>6.2} ZeroDV01:{z_sum:>+9.2} ParDV01:{p_sum:>+9.2} RTErr:{:>7.1e}",
-                z.dim, z.condition_number_inf, z.round_trip_max_error
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  VaR/ES Backtest | Zone:{:<5?} Mult:{:.2}x Exc:{:>2}/{} Kupiec p:{:.3} CC p:{:.3} Z2:{:>+6.3}",
-                bt.basel.zone,
-                bt.basel.capital_multiplier,
-                bt.exceptions,
-                bt.observations,
-                bt.kupiec.p_value,
-                bt.christoffersen.p_value_cc,
-                bt.acerbi_szekely.map_or(0.0, |a| a.z2)
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  SIMM Backtest   | CallExc:{:>2}/{} PostExc:{:>2}/{} | VaR99:{:>9.2} ES99:{:>9.2}",
-                sb.call_exceptions,
-                sb.observations,
-                sb.post_exceptions,
-                sb.observations,
-                self.benchmark_var_99,
-                self.benchmark_es_99
-            ),
-        );
-        sep(&mut out, '-');
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "[5] LIVE STRUCTURED DESK QUOTES (DSF / RPA / DATED BOND REPO / PAIRWISE VARSWAP)"
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  DSF 2Y Recv     | DiscPx:{:>8.4} LgmPx:{:>8.4} CvxAdj:{:>+8.5} SwapPV:{:>+9.2}",
-                sq.dsf_discounting.quoted_price,
-                sq.dsf_lgm.quoted_price,
-                sq.dsf_lgm.convexity_adjustment * 100.0,
-                sq.dsf_lgm.swap_pv
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  RPA 2Y Swap     | NPV:{:>+10.2} ProtPV:{:>9.2} FeePV:{:>9.2} FairFee:{:>6.2}bp",
-                rpa.npv,
-                rpa.protection_leg_npv,
-                rpa.fee_leg_npv,
-                rpa.fair_fee_rate.unwrap_or(0.0) * 1e4
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  Bond Repo 3M    | DiscNPV:{:>+9.2} FwdClean:{:>7.3} ImpRepo:{:>6.3}% Spec:{:>+6.2}bp",
-                br.net_npv,
-                br.forward_bond_clean_price,
-                br.implied_repo_rate.unwrap_or(0.0) * 100.0,
-                br.specialness_spread_over_ois.unwrap_or(0.0) * 1e4
-            ),
-        );
-        put(
-            &mut out,
-            &mut line,
-            format_args!(
-                "  Pairwise VarSwp | NPV:{:>+10.2} FairK:{:>6.2}% ImpRho:{:>+6.3} Obs:{}/{}",
-                pv.npv,
-                pv.fair_basket_strike * 100.0,
-                pv.implied_pairwise_correlation,
-                pv.realized_observations,
-                pv.total_observations
-            ),
-        );
-        sep(&mut out, '=');
-        ensure(
-            out.is_ascii(),
-            "rendered frame must be strictly plain ASCII",
-        )?;
-        Ok(out)
+        frame.sep('-');
+        frame.put(format_args!(
+            "[3] COMPUTATION-GRAPH REVERSE-MODE AAD XVA GREEKS (CgXvaEngine)"
+        ));
+        frame.put(format_args!(
+            "  CG Valuation    | CVA:{:>8.2} DVA:{:>8.2} FCA:{:>7.2} MVA:{:>7.2} Tot:{:>+9.2}",
+            cg.cva, cg.dva, cg.fca, cg.mva, cg.total_xva
+        ));
+        frame.put(format_args!(
+            "  IR Delta (1bp)  | USD:{:>+9.2} EUR:{:>+9.2} | FX Delta:{:>+10.2} | TapeOps:{}",
+            dv.first().copied().unwrap_or(0.0),
+            dv.get(1).copied().unwrap_or(0.0),
+            self.cg_fx_delta(),
+            self.cg_xva_report.tape_ops
+        ));
+        frame.put(format_args!(
+            "  Credit/Funding  | Cpty CS01:{:>+8.2} | FundBorr(1bp):{:>+7.2} Lend:{:>+7.2} IM:{:>+6.2}",
+            self.cg_cpty_cs01_1bp(),
+            self.cg_funding_borrow_1bp(),
+            self.cg_funding_lend_1bp(),
+            self.cg_im_funding_1bp()
+        ));
+        frame.sep('-');
+        frame.put(format_args!(
+            "[4] MULTICURVE DAG / P&L EXPLAIN / ZERO-TO-PAR / MARKET RISK BACKTEST"
+        ));
+        frame.put(format_args!(
+            "  DAG NPV:{:>+11.2} | CleanPnL:{:>+10.2} Delta:{:>+10.2} Gamma:{:>+9.2} Unexp:{:>+8.2}",
+            self.dag_total_npv,
+            p.full_reval_clean_pnl,
+            p.first_order_delta_pnl,
+            p.second_order_gamma_pnl,
+            p.unexplained_pnl
+        ));
+        frame.put(format_args!(
+            "  Zero->Par ({}p)  | CondInf:{:>6.2} ZeroDV01:{z_sum:>+9.2} ParDV01:{p_sum:>+9.2} RTErr:{:>7.1e}",
+            z.dim, z.condition_number_inf, z.round_trip_max_error
+        ));
+        frame.put(format_args!(
+            "  VaR/ES Backtest | Zone:{:<5?} Mult:{:.2}x Exc:{:>2}/{} Kupiec p:{:.3} CC p:{:.3} Z2:{:>+6.3}",
+            bt.basel.zone,
+            bt.basel.capital_multiplier,
+            bt.exceptions,
+            bt.observations,
+            bt.kupiec.p_value,
+            bt.christoffersen.p_value_cc,
+            bt.acerbi_szekely.map_or(0.0, |a| a.z2)
+        ));
+        frame.put(format_args!(
+            "  SIMM Backtest   | CallExc:{:>2}/{} PostExc:{:>2}/{} | VaR99:{:>9.2} ES99:{:>9.2}",
+            sb.call_exceptions,
+            sb.observations,
+            sb.post_exceptions,
+            sb.observations,
+            self.benchmark_var_99,
+            self.benchmark_es_99
+        ));
+        frame.sep('-');
+        frame.put(format_args!(
+            "[5] LIVE STRUCTURED DESK QUOTES (DSF / RPA / DATED BOND REPO / PAIRWISE VARSWAP)"
+        ));
+        frame.put(format_args!(
+            "  DSF 2Y Recv     | DiscPx:{:>8.4} LgmPx:{:>8.4} CvxAdj:{:>+8.5} SwapPV:{:>+9.2}",
+            sq.dsf_discounting.quoted_price,
+            sq.dsf_lgm.quoted_price,
+            sq.dsf_lgm.convexity_adjustment * 100.0,
+            sq.dsf_lgm.swap_pv
+        ));
+        frame.put(format_args!(
+            "  RPA 2Y Swap     | NPV:{:>+10.2} ProtPV:{:>9.2} FeePV:{:>9.2} FairFee:{:>6.2}bp",
+            rpa.npv,
+            rpa.protection_leg_npv,
+            rpa.fee_leg_npv,
+            rpa.fair_fee_rate.unwrap_or(0.0) * 1e4
+        ));
+        frame.put(format_args!(
+            "  Bond Repo 3M    | DiscNPV:{:>+9.2} FwdClean:{:>7.3} ImpRepo:{:>6.3}% Spec:{:>+6.2}bp",
+            br.net_npv,
+            br.forward_bond_clean_price,
+            br.implied_repo_rate.unwrap_or(0.0) * 100.0,
+            br.specialness_spread_over_ois.unwrap_or(0.0) * 1e4
+        ));
+        frame.put(format_args!(
+            "  Pairwise VarSwp | NPV:{:>+10.2} FairK:{:>6.2}% ImpRho:{:>+6.3} Obs:{}/{}",
+            pv.npv,
+            pv.fair_basket_strike * 100.0,
+            pv.implied_pairwise_correlation,
+            pv.realized_observations,
+            pv.total_observations
+        ));
+        frame.sep('=');
+        frame.finish()
     }
 }
 

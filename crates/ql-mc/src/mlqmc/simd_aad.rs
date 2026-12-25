@@ -8,10 +8,7 @@
 //! adjoints back to `mark` and rewinding the tape after every chunk for
 //! strictly constant $O(N_{\text{prefix}} + N_{\text{chunk}})$ peak tape memory.
 
-use super::bridge::{
-    HierarchicalSobolStream, HierarchicalSobolTree, derive_mlqmc_scramble_seed,
-    shared_sobol_directions,
-};
+use super::bridge::{SobolLevelParams, for_each_replicate_tree};
 use super::gbm_local_vol::{
     GbmLocalVolMlqmcSpec, GbmWorkspace, MlqmcPayoff, eval_gbm_coupled_sample, map_gbm_payoff,
     prepare_gbm_market_generic, prepare_payoff_generic,
@@ -179,14 +176,8 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
     let mut total_price = 0.0;
     let mut total_var = 0.0;
 
+    let level_params = SobolLevelParams::from_alloc(spec.base_steps, d, alloc);
     for (level, &m_l) in alloc.log2_points_per_level.iter().enumerate() {
-        let dim = MlqmcConfig::check_dimension(d, spec.base_steps, level)?;
-        let dirs = shared_sobol_directions(
-            dim,
-            alloc.sobol_family,
-            alloc.direction_seed,
-            alloc.scramble_mode,
-        )?;
         let n_points = 1_u32 << m_l;
         let point_weight = 1.0 / ((alloc.replicates as f64) * (n_points as f64));
         let fine_steps = spec.base_steps << level;
@@ -195,19 +186,7 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
         let mut coarse_buf = coarse_steps.map(|cs| vec![F64x8::splat(0.0); cs * d]);
 
         let mut rep_means = Vec::with_capacity(alloc.replicates);
-        for r in 0..alloc.replicates {
-            let scramble_seed = derive_mlqmc_scramble_seed(alloc.seed, level, r);
-            let stream = HierarchicalSobolStream::from_shared_directions(
-                dim,
-                dirs.clone(),
-                alloc.sobol_family,
-                alloc.direction_seed,
-                scramble_seed,
-                alloc.scramble_mode,
-            )?;
-            let mut tree =
-                HierarchicalSobolTree::from_stream(spec.base_steps, level, d, 1.0, stream)?;
-
+        for_each_replicate_tree(level, level_params, |tree| {
             let mut rep_sum = 0.0;
             let mut start = 0_u32;
             while start < n_points {
@@ -253,7 +232,8 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
                 start += valid as u32;
             }
             rep_means.push(rep_sum / (n_points as f64));
-        }
+            Ok(())
+        })?;
         let (lvl_mean, lvl_var) = rqmc_mean_and_variance(&rep_means);
         total_price += lvl_mean;
         total_var += lvl_var;
@@ -371,14 +351,8 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
     let mut total_price = 0.0;
     let mut total_var = 0.0;
 
+    let level_params = SobolLevelParams::from_alloc(spec.base_steps, factors, alloc);
     for (level, &m_l) in alloc.log2_points_per_level.iter().enumerate() {
-        let dim = MlqmcConfig::check_dimension(factors, spec.base_steps, level)?;
-        let dirs = shared_sobol_directions(
-            dim,
-            alloc.sobol_family,
-            alloc.direction_seed,
-            alloc.scramble_mode,
-        )?;
         let n_points = 1_u32 << m_l;
         let point_weight = 1.0 / ((alloc.replicates as f64) * (n_points as f64));
         let fine_steps = spec.base_steps << level;
@@ -387,19 +361,7 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
         let mut coarse_buf = coarse_steps.map(|cs| vec![F64x8::splat(0.0); cs * factors]);
 
         let mut rep_means = Vec::with_capacity(alloc.replicates);
-        for r in 0..alloc.replicates {
-            let scramble_seed = derive_mlqmc_scramble_seed(alloc.seed, level, r);
-            let stream = HierarchicalSobolStream::from_shared_directions(
-                dim,
-                dirs.clone(),
-                alloc.sobol_family,
-                alloc.direction_seed,
-                scramble_seed,
-                alloc.scramble_mode,
-            )?;
-            let mut tree =
-                HierarchicalSobolTree::from_stream(spec.base_steps, level, factors, 1.0, stream)?;
-
+        for_each_replicate_tree(level, level_params, |tree| {
             let mut rep_sum = 0.0;
             let mut start = 0_u32;
             while start < n_points {
@@ -444,7 +406,8 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
                 start += valid as u32;
             }
             rep_means.push(rep_sum / (n_points as f64));
-        }
+            Ok(())
+        })?;
         let (lvl_mean, lvl_var) = rqmc_mean_and_variance(&rep_means);
         total_price += lvl_mean;
         total_var += lvl_var;

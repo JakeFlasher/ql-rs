@@ -1173,7 +1173,7 @@ fn listed_prereorg_round_two_register_closure_and_creditor_only_cramdown() {
         advance_listed_prereorg_v16(c, &s, &n1, &[]).unwrap().state
     };
 
-    // A. Round-2 register missing `c2` must fail denominator closure; adding `c2` closes it.
+    // A. Register missing `c2` must fail denominator closure; adding `c2` closes it.
     let mut incomplete_r2 = build_base();
     incomplete_r2.plans[0]
         .voting_register

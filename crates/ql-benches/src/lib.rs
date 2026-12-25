@@ -93,7 +93,7 @@ pub fn run_benchmark_cli(args: impl IntoIterator<Item = String>) -> std::process
         Ok(None) => {
             println!("{USAGE}");
             println!("  --scale N       set repetitions or fixture size by suite (default 5)");
-            println!("  --extended      run the 36 extended SOTA parity suites");
+            println!("  --extended      run the 36 extended parity suites");
             println!("  --write-report  write the canonical BENCHMARK_RESULTS.md");
             return ExitCode::SUCCESS;
         }

@@ -30,7 +30,7 @@ pub use nig_and_sato::*;
 pub use tclp_cir::*;
 
 use crate::fft::radix2_fft_in_place;
-pub(crate) use crate::proj::{GL5_UNIT_NODES, GL5_UNIT_WEIGHTS, asinh_smooth, softplus};
+pub(crate) use crate::proj::{GL5_UNIT_NODES, GL5_UNIT_WEIGHTS, softplus};
 use crate::{
     BlackScholesLevy, CgmyProcess, KouJumpDiffusion, LevyComponent, LevyModel, LevyProjError,
     MertonJumpDiffusion, ProjSplineOrder, QlError, VarianceGamma,
@@ -972,11 +972,18 @@ impl LevySimdCharExponent for LevyComponent<f64> {
 // 5. Dense Cholesky, Partial-Pivoting LU, and Complex [6/6] Padé Matrix Exp
 // ============================================================================
 
-pub(crate) fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+pub(crate) fn cholesky_factor(a: &[f64], n: usize) -> Option<Vec<f64>> {
+    if n == 0 || a.len() != n * n {
+        return None;
+    }
     let mut l = vec![0.0_f64; n * n];
     for i in 0..n {
         for j in 0..=i {
-            let mut sum = a[i * n + j];
+            let mut sum = if i == j {
+                a[i * n + i]
+            } else {
+                0.5 * (a[i * n + j] + a[j * n + i])
+            };
             for k in 0..j {
                 sum -= l[i * n + k] * l[j * n + k];
             }
@@ -990,6 +997,71 @@ pub(crate) fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>>
             }
         }
     }
+    Some(l)
+}
+
+/// Factor symmetric positive-definite `a` ($n \times n$) via diagonal-scaled Cholesky
+/// $D^{-1} A D^{-1} = L_s L_s^\top$, returning $L = D L_s$ iff every diagonal entry is
+/// strictly positive, $L_s$ succeeds, and $\min_i L_{s,ii} / \max_i L_{s,ii} \ge \text{min\_cond\_ratio}$.
+pub(crate) fn cholesky_factor_scaled_spd(
+    a: &[f64],
+    n: usize,
+    min_cond_ratio: f64,
+) -> Option<Vec<f64>> {
+    if n == 0 || a.len() != n * n {
+        return None;
+    }
+    let mut diag_scale = vec![0.0_f64; n];
+    for i in 0..n {
+        let hii = a[i * n + i];
+        if !hii.is_finite() || hii <= 0.0 {
+            return None;
+        }
+        diag_scale[i] = hii.sqrt();
+    }
+    let mut l_scaled = vec![0.0_f64; n * n];
+    let mut min_l = f64::INFINITY;
+    let mut max_l = 0.0_f64;
+    for i in 0..n {
+        for j in 0..=i {
+            let sym_ij = 0.5 * (a[i * n + j] + a[j * n + i]);
+            if !sym_ij.is_finite() {
+                return None;
+            }
+            let mut sum = sym_ij / (diag_scale[i] * diag_scale[j]);
+            for k in 0..j {
+                sum -= l_scaled[i * n + k] * l_scaled[j * n + k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 0.0 {
+                    return None;
+                }
+                let lii = sum.sqrt();
+                min_l = min_l.min(lii);
+                max_l = max_l.max(lii);
+                l_scaled[i * n + j] = lii;
+            } else {
+                l_scaled[i * n + j] = sum / l_scaled[j * n + j];
+            }
+        }
+    }
+    if !min_l.is_finite() || !max_l.is_finite() || max_l <= 0.0 || min_l / max_l < min_cond_ratio {
+        return None;
+    }
+    let mut l = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let val = diag_scale[i] * l_scaled[i * n + j];
+            if !val.is_finite() {
+                return None;
+            }
+            l[i * n + j] = val;
+        }
+    }
+    Some(l)
+}
+
+pub(crate) fn cholesky_solve_from_factor(l: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
     let mut y = vec![0.0_f64; n];
     for i in 0..n {
         let mut sum = b[i];
@@ -1007,6 +1079,11 @@ pub(crate) fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>>
         x[i] = sum / l[i * n + i];
     }
     x.iter().all(|v| v.is_finite()).then_some(x)
+}
+
+pub(crate) fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    let l = cholesky_factor(a, n)?;
+    cholesky_solve_from_factor(&l, b, n)
 }
 
 pub(crate) fn lu_factor(
@@ -1096,12 +1173,7 @@ pub(crate) fn cplx_mat_exp<T: Real>(
     a: &[Cx<T>],
     m: usize,
 ) -> Result<Vec<Cx<T>>, TimeChangedSatoError> {
-    let pairs: Vec<(T, T)> = a.iter().map(|z| (z.re, z.im)).collect();
-    let exp_pairs = crate::proj::cplx_mat_exp(&pairs, m)?;
-    Ok(exp_pairs
-        .into_iter()
-        .map(|(re, im)| Cx::new(re, im))
-        .collect())
+    Ok(crate::proj::cplx_mat_exp(a, m)?)
 }
 
 // ============================================================================
@@ -1247,33 +1319,9 @@ pub(crate) fn build_gl5_cubic_quadrature_nodes_and_masses<T: Real>(
     dx: T,
     betas: &[T],
 ) -> (Vec<T>, Vec<T>) {
-    let k_basis = betas.len();
-    let gl_phi = crate::proj::gl5_cubic_basis_weights();
-    let n_cells = k_basis + 3;
-    let mut z_pts = Vec::with_capacity(5 * n_cells);
-    let mut masses = Vec::with_capacity(5 * n_cells);
-    for cell_idx in 0..n_cells {
-        let n_signed = cell_idx as isize - 2;
-        let z_base = x_min + dx * n_signed as f64;
-        let mut local_b = [T::zero(); 4];
-        for (r_i, r_off) in [-1isize, 0, 1, 2].into_iter().enumerate() {
-            let j = n_signed + r_off;
-            if j >= 0 && (j as usize) < k_basis {
-                local_b[r_i] = betas[j as usize];
-            }
-        }
-        for q in 0..5 {
-            z_pts.push(z_base + dx * GL5_UNIT_NODES[q]);
-            let w = &gl_phi[q];
-            masses.push(
-                dx * (local_b[0] * w[0]
-                    + local_b[1] * w[1]
-                    + local_b[2] * w[2]
-                    + local_b[3] * w[3]),
-            );
-        }
-    }
-    (z_pts, masses)
+    let (z_pts, mut masses) =
+        crate::proj::build_gl5_spline_quadrature_nodes_and_masses(x_min, dx, &[betas], betas.len());
+    (z_pts, masses.pop().unwrap_or_default())
 }
 
 fn cubic_bspline_subintegral<T: Real>(u_a: T, u_b: T) -> T {

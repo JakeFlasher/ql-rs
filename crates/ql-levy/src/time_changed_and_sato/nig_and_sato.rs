@@ -649,19 +649,6 @@ pub(crate) fn certified_cos_half_width<T: Real>(
     (markov, width)
 }
 
-#[inline]
-pub(crate) fn cos_coeff_put<T: Real>(a: T, b: T, n: usize, om: T) -> T {
-    let c = a;
-    let d = b.min_val(T::zero());
-    if d.val() <= c.val() {
-        return T::zero();
-    }
-    let angle = om * (d - a);
-    let psi = if n == 0 { d - c } else { angle.sin() / om };
-    let chi = (d.exp() * (angle.cos() + om * angle.sin()) - c.exp()) / (T::one() + om * om);
-    (psi - chi) * 2.0 / (b - a)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cos_price_strip_from_cf<T: Real, F>(
     spot: T,
@@ -807,7 +794,7 @@ where
         if n + 1 == n_terms {
             last_mod = pr.val().hypot(pi.val());
         }
-        let cw = cos_coeff_put(a, b, n, u) * if n == 0 { 0.5 } else { 1.0 };
+        let cw = crate::cos::coeff_put(a, b, n, u) * if n == 0 { 0.5 } else { 1.0 };
         terms.push((u, pr * cw, pi * cw));
     }
     let df_r = (-rate * expiry).exp();

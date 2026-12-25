@@ -1669,8 +1669,9 @@ pub fn calibrate_sv_jy_smile<T: Real>(
             .sum::<f64>()
             .sqrt()
             .max(1e-12);
+        let grad_tol = cfg.tol.sqrt().max(cfg.tol);
         ensure(
-            g_opt.norm() <= 1e-4 * (mkt_norm + r_opt.norm()).max(1e-12),
+            g_opt.norm() <= grad_tol * (mkt_norm + r_opt.norm()).max(1e-12),
             SvJyInflationError::CalibrationFailed("did not converge to stationary point"),
         )?;
 

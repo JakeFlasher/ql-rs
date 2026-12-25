@@ -8,8 +8,8 @@ use super::adi_and_lsmc::{
 use super::simd_qe_mc::{
     Qg2fSvMcConfig, Qg2fSvPillarAdjoint, Qg2fSvSimdAadReport, SimdModelPrefix, SimdState6,
     SimdSteepenerCouponData, SimdSwapLegs, batch_antithetic_normals, build_primal_prefix_and_steps,
-    build_simd_step_coeffs, pair_se, qe_step_6state_simd, sample_err, simd_g_scalar,
-    train_bermudan_lsmc_policies, train_steepener_lsmc_policies,
+    build_simd_step_coeffs, check_simd_finite, pair_se, qe_step_6state_simd, sample_err,
+    simd_g_scalar, train_bermudan_lsmc_policies, train_steepener_lsmc_policies,
 };
 use super::{Qg2fSvError, Qg2fSvModel, checked_df};
 use ql_ad::{F64x8, SimdTapeScope, TapeVar8};
@@ -77,10 +77,10 @@ impl SimdAadModelVars {
         strike_var: Option<TapeVar8>,
         prefix_tape_ops: usize,
         peak_tape_ops: usize,
-    ) -> Qg2fSvSimdAadReport {
+    ) -> Result<Qg2fSvSimdAadReport, Qg2fSvError> {
         SimdTapeScope::propagate_mark_to_start();
         let g = |v: TapeVar8| SimdTapeScope::reduce_lanes_to_f64(v.idx);
-        Qg2fSvSimdAadReport {
+        let report = Qg2fSvSimdAadReport {
             price,
             std_error,
             d_kappa_1: g(self.kappa_1),
@@ -107,7 +107,41 @@ impl SimdAadModelVars {
             d_strike: strike_var.map(g).unwrap_or(0.0),
             prefix_tape_ops,
             peak_tape_ops,
+        };
+        let scalars_finite = [
+            report.price,
+            report.std_error,
+            report.d_kappa_1,
+            report.d_kappa_2,
+            report.d_theta_v,
+            report.d_epsilon_v,
+            report.d_rho_12,
+            report.d_rho_1v,
+            report.d_rho_2v,
+            report.d_v0,
+            report.d_notional,
+            report.d_strike,
+        ]
+        .iter()
+        .all(|x| x.is_finite());
+        let pillars_finite = report.d_pillars.iter().all(|p| {
+            [
+                p.d_sigma_1,
+                p.d_sigma_2,
+                p.d_b_11,
+                p.d_b_12,
+                p.d_b_21,
+                p.d_b_22,
+            ]
+            .iter()
+            .all(|x| x.is_finite())
+        });
+        if !scalars_finite || !pillars_finite {
+            return Err(Qg2fSvError::NumericalFailure(
+                "non-finite value or adjoint in 2F-SV SIMD AAD report".into(),
+            ));
         }
+        Ok(report)
     }
 }
 
@@ -232,16 +266,24 @@ pub fn price_qg2f_sv_cms_spread_simd_aad<
                 + gp2_sq_h * st.y22);
             let df_pay = TapeVar8::from_f64(p0_tp) * arg_pay.exp();
             let r1 = swap1.swap_rate(&st);
-            let idx_rate = match swap2.as_ref() {
-                Some(sw2) => g1_v * r1 - g2_v * sw2.swap_rate(&st) + margin_v,
+            let r2 = swap2.as_ref().map(|sw2| sw2.swap_rate(&st));
+            check_simd_finite(df_pay, "CMS AAD payment df")?;
+            check_simd_finite(r1, "CMS AAD swap rate 1")?;
+            if let Some(v2) = r2 {
+                check_simd_finite(v2, "CMS AAD swap rate 2")?;
+            }
+            let idx_rate = match r2 {
+                Some(v2) => g1_v * r1 - g2_v * v2 + margin_v,
                 None => g1_v * r1 + margin_v,
             };
+            check_simd_finite(idx_rate, "CMS AAD index rate")?;
             let payoff = if spec.is_cap {
                 (idx_rate - strike_v).max_val(TapeVar8::zero())
             } else {
                 (strike_v - idx_rate).max_val(TapeVar8::zero())
             };
             let pv = notional_v * TapeVar8::from_f64(spec.accrual_factor) * df_pay * payoff;
+            check_simd_finite(pv, "CMS AAD payoff PV")?;
             let pv_arr = pv.to_array();
             for &v in &pv_arr {
                 pv_sum += v;
@@ -258,14 +300,14 @@ pub fn price_qg2f_sv_cms_spread_simd_aad<
 
         let price = pv_sum * inv_n;
         let std_error = pair_se(&pv_pairs)?;
-        Ok(vars.build_report(
+        vars.build_report(
             price,
             std_error,
             notional_v,
             Some(strike_v),
             prefix_ops,
             peak_ops,
-        ))
+        )
     })
 }
 
@@ -413,10 +455,14 @@ pub fn price_qg2f_sv_bermudan_swaption_simd_aad<
                     let df = TapeVar8::from_f64(p0_ex[ei]) * (-st.int_x).exp();
                     let (fl, ann) = legs_t[ei].floating_and_annuity(&st);
                     let strike_k = TapeVar8::from_f64(spec.exercises[ei].strike) + strike_shift;
-                    let imm = notional_v
-                        * (TapeVar8::from_f64(omega) * (fl - strike_k * ann))
-                            .max_val(TapeVar8::zero());
+                    let raw_swap = TapeVar8::from_f64(omega) * (fl - strike_k * ann);
+                    check_simd_finite(df, "Bermudan AAD df")?;
+                    check_simd_finite(fl, "Bermudan AAD floating leg")?;
+                    check_simd_finite(ann, "Bermudan AAD annuity")?;
+                    check_simd_finite(raw_swap, "Bermudan AAD swap value")?;
+                    let imm = notional_v * raw_swap.max_val(TapeVar8::zero());
                     let pv_ei = df * imm;
+                    check_simd_finite(pv_ei, "Bermudan AAD exercise PV")?;
 
                     let x1_a = st.x1.to_array();
                     let x2_a = st.x2.to_array();
@@ -460,14 +506,14 @@ pub fn price_qg2f_sv_bermudan_swaption_simd_aad<
 
         let price = pv_sum * inv_n;
         let std_error = pair_se(&pv_pairs)?;
-        Ok(vars.build_report(
+        vars.build_report(
             price,
             std_error,
             notional_v,
             Some(strike_shift),
             prefix_ops,
             peak_ops,
-        ))
+        )
     })
 }
 
@@ -684,10 +730,16 @@ pub fn price_qg2f_sv_bermudan_steepener_simd_aad<
                         + gp12 * st.y12
                         + gp2_sq_h * st.y22);
                     let df_p = TapeVar8::from_f64(p0_tp_all[ci]) * arg_p.exp();
+                    let r1 = sw1_t[ci].swap_rate(&st);
+                    let r2 = sw2_t[ci].swap_rate(&st);
+                    check_simd_finite(df_p, "steepener AAD payment df")?;
+                    check_simd_finite(r1, "steepener AAD swap rate 1")?;
+                    check_simd_finite(r2, "steepener AAD swap rate 2")?;
                     let raw = TapeVar8::from_f64(spec.memory_weight) * c_run
-                        + TapeVar8::from_f64(c.gearing_1) * sw1_t[ci].swap_rate(&st)
-                        - TapeVar8::from_f64(c.gearing_2) * sw2_t[ci].swap_rate(&st)
+                        + TapeVar8::from_f64(c.gearing_1) * r1
+                        - TapeVar8::from_f64(c.gearing_2) * r2
                         + TapeVar8::from_f64(c.margin);
+                    check_simd_finite(raw, "steepener AAD raw coupon rate")?;
                     let col = raw
                         .max_val(TapeVar8::from_f64(c.floor))
                         .min_val(TapeVar8::from_f64(c.cap));
@@ -696,6 +748,7 @@ pub fn price_qg2f_sv_bermudan_steepener_simd_aad<
                         * TapeVar8::from_f64(c.accrual_factor * omega)
                         * (col - (TapeVar8::from_f64(c.fixed_rate) + fixed_shift))
                         * df_p;
+                    check_simd_finite(cf_pv, "steepener AAD coupon PV")?;
                     let mask = TapeVar8::from_array(std::array::from_fn(|l| {
                         if active[l] { 1.0 } else { -1.0 }
                     }));
@@ -719,13 +772,13 @@ pub fn price_qg2f_sv_bermudan_steepener_simd_aad<
 
         let price = pv_sum * inv_n;
         let std_error = pair_se(&pv_pairs)?;
-        Ok(vars.build_report(
+        vars.build_report(
             price,
             std_error,
             notional_v,
             Some(fixed_shift),
             prefix_ops,
             peak_ops,
-        ))
+        )
     })
 }

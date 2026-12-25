@@ -60,18 +60,18 @@ impl From<MathError> for ModelsError {
 // ============================================================================
 
 #[derive(Copy, Clone, Debug)]
-struct TaylorPoly<T: Real, const D: usize>([T; D]);
+pub(crate) struct TaylorPoly<T: Real, const D: usize>(pub(crate) [T; D]);
 
-type TaylorPoly9<T> = TaylorPoly<T, 9>;
+pub(crate) type TaylorPoly9<T> = TaylorPoly<T, 9>;
 
 impl<T: Real, const D: usize> TaylorPoly<T, D> {
     #[inline]
-    fn zero() -> Self {
+    pub(crate) fn zero() -> Self {
         Self([T::zero(); D])
     }
 
     #[inline]
-    fn constant(c0: T) -> Self {
+    pub(crate) fn constant(c0: T) -> Self {
         let mut c = [T::zero(); D];
         c[0] = c0;
         Self(c)
@@ -85,26 +85,65 @@ impl<T: Real, const D: usize> TaylorPoly<T, D> {
     }
 
     #[inline]
-    fn scale(self, s: T) -> Self {
+    pub(crate) fn scale(self, s: T) -> Self {
         Self(self.0.map(|x| x * s))
     }
 
     #[inline]
-    fn add(self, rhs: Self) -> Self {
+    pub(crate) fn add(self, rhs: Self) -> Self {
         Self(std::array::from_fn(|i| self.0[i] + rhs.0[i]))
     }
 
     #[inline]
-    fn sub(self, rhs: Self) -> Self {
+    pub(crate) fn sub(self, rhs: Self) -> Self {
         Self(std::array::from_fn(|i| self.0[i] - rhs.0[i]))
     }
 
     #[inline]
-    fn mul(self, rhs: Self) -> Self {
+    pub(crate) fn mul(self, rhs: Self) -> Self {
         let mut out = [T::zero(); D];
         for i in 0..D {
             let a = self.0[i];
             for j in 0..(D - i) {
+                out[i + j] += a * rhs.0[j];
+            }
+        }
+        Self(out)
+    }
+
+    /// Product `(a0 + a1*w) * rhs` for degree-1 left operands.
+    #[inline]
+    pub(crate) fn mul_deg1(a0: T, a1: T, rhs: Self) -> Self {
+        let mut out = [T::zero(); D];
+        if D > 0 {
+            out[0] = a0 * rhs.0[0];
+        }
+        for j in 1..D {
+            out[j] = a0 * rhs.0[j] + a1 * rhs.0[j - 1];
+        }
+        Self(out)
+    }
+
+    /// Product `lhs * rhs` where `rhs.0[0] == 0` identically.
+    #[inline]
+    pub(crate) fn mul_rhs_zero0(self, rhs: Self) -> Self {
+        let mut out = [T::zero(); D];
+        for i in 0..D.saturating_sub(1) {
+            let a = self.0[i];
+            for j in 1..(D - i) {
+                out[i + j] += a * rhs.0[j];
+            }
+        }
+        Self(out)
+    }
+
+    /// Product `lhs * rhs` where both `lhs.0[0] == 0` and `rhs.0[0] == 0`.
+    #[inline]
+    pub(crate) fn mul_both_zero0(self, rhs: Self) -> Self {
+        let mut out = [T::zero(); D];
+        for i in 1..D.saturating_sub(1) {
+            let a = self.0[i];
+            for j in 1..(D - i) {
                 out[i + j] += a * rhs.0[j];
             }
         }
@@ -274,28 +313,11 @@ fn heston_mgf_log_poly<T: Real, const D: usize>(p: &HestonParams<T>, tau: T) -> 
             .sub(ln_psi_tilde.scale(T::from_f64(2.0)))
             .scale(p.kappa * p.theta / sig2)
     } else {
-        const GL8_X: [f64; 8] = [
-            -0.960_289_856_497_536_3,
-            -0.796_666_477_413_626_7,
-            -0.525_532_409_916_329,
-            -0.183_434_642_495_649_8,
-            0.183_434_642_495_649_8,
-            0.525_532_409_916_329,
-            0.796_666_477_413_626_7,
-            0.960_289_856_497_536_3,
-        ];
-        const GL8_W: [f64; 8] = [
-            0.101_228_536_290_376_26,
-            0.222_381_034_453_374_48,
-            0.313_706_645_877_887_27,
-            0.362_683_783_378_362,
-            0.362_683_783_378_362,
-            0.313_706_645_877_887_27,
-            0.222_381_034_453_374_48,
-            0.101_228_536_290_376_26,
-        ];
         let mut int_b = TaylorPoly::zero();
-        for (&gx, &gw) in GL8_X.iter().zip(GL8_W.iter()) {
+        for (&gx, &gw) in crate::bergomi::GL8_NODES
+            .iter()
+            .zip(crate::bergomi::GL8_WEIGHTS.iter())
+        {
             let s = tau * (0.5 * (gx + 1.0));
             let (b_s, _) = b_at(s);
             int_b = int_b.add(b_s.scale(tau * (0.5 * gw)));
@@ -310,7 +332,7 @@ fn heston_mgf_log_poly9<T: Real>(p: &HestonParams<T>, tau: T) -> TaylorPoly9<T> 
     heston_mgf_log_poly::<T, 9>(p, tau)
 }
 
-fn poly9_to_cumulants8<T: Real>(poly: TaylorPoly9<T>) -> [T; 8] {
+pub(crate) fn poly9_to_cumulants8<T: Real>(poly: TaylorPoly9<T>) -> [T; 8] {
     const FACT: [f64; 8] = [1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0];
     std::array::from_fn(|idx| poly.0[idx + 1] * FACT[idx])
 }
@@ -466,6 +488,30 @@ pub(crate) fn step_phasor_32(
         let (s_k, c_k) = (k_idx as f64 * d_phase).sin_cos();
         *ph_c = c_k;
         *ph_s = s_k;
+    } else {
+        let nc = *ph_c * step_c - *ph_s * step_s;
+        let ns = *ph_s * step_c + *ph_c * step_s;
+        *ph_c = nc;
+        *ph_s = ns;
+    }
+}
+
+#[inline]
+pub(crate) fn step_phasor_real_32<T: Real>(
+    k_idx: usize,
+    d_phase: T,
+    step_c: T,
+    step_s: T,
+    ph_c: &mut T,
+    ph_s: &mut T,
+) {
+    if k_idx == 1 {
+        *ph_c = step_c;
+        *ph_s = step_s;
+    } else if k_idx & 31 == 0 {
+        let th = d_phase * (k_idx as f64);
+        *ph_c = th.cos();
+        *ph_s = th.sin();
     } else {
         let nc = *ph_c * step_c - *ph_s * step_s;
         let ns = *ph_s * step_c + *ph_c * step_s;
@@ -1320,18 +1366,7 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
                 for (k_idx, &ak) in a_coeffs.iter().enumerate().skip(1) {
                     let eta_k = k_idx as f64 * d_eta;
                     let theta = delta * eta_k;
-                    if k_idx == 1 {
-                        cos_t = step_tc;
-                        sin_t = step_ts;
-                    } else if k_idx & 31 == 0 {
-                        cos_t = theta.cos();
-                        sin_t = theta.sin();
-                    } else {
-                        let nc = cos_t * step_tc - sin_t * step_ts;
-                        let ns = sin_t * step_tc + cos_t * step_ts;
-                        cos_t = nc;
-                        sin_t = ns;
-                    }
+                    step_phasor_real_32(k_idx, d_theta, step_tc, step_ts, &mut cos_t, &mut sin_t);
                     let bracket = if theta.val().abs() < 1e-2 {
                         let sin_half = (theta * 0.5).sin();
                         let one_minus_cos = sin_half * sin_half * 2.0;

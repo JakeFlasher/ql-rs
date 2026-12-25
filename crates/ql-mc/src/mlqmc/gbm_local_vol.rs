@@ -4,16 +4,12 @@
 //! Brownian-bridge survival for 1D and 2-asset continuous knock-out barriers.
 
 use super::allocator::{MlqmcLevelEvaluator, adaptive_mlqmc};
-use super::bridge::{
-    HierarchicalSobolStream, HierarchicalSobolTree, derive_mlqmc_scramble_seed,
-    shared_sobol_directions,
-};
+use super::bridge::{SobolLevelParams, SobolTreeCache, for_each_replicate_tree};
 use super::{
     MlqmcConfig, MlqmcError, MlqmcFixedAllocation, MlqmcReport, MlqmcScalar, RealScalar,
     any_active_lane_le,
 };
 use ql_ad::{Real, TapeScope};
-use std::sync::Arc;
 
 const CHOLESKY_PIVOT_TOL: f64 = 1e-12;
 const CORR_SYMMETRY_TOL: f64 = 1e-12;
@@ -447,40 +443,50 @@ pub(crate) fn prepare_gbm_market_generic<S: MlqmcScalar>(
         }
     }
 
-    // Validate symmetry, unit diagonal, finiteness, and differentiable SPD Cholesky.
+    // Validate symmetry, unit diagonal (with zero AD derivative lane), finiteness, and differentiable SPD Cholesky.
+    let active_lanes = valid_lanes.min(S::LANES);
+    let mut sym_corr = vec![S::one(); d * d];
     for i in 0..d {
         let diag_v = corr[i * d + i];
         if !diag_v.all_lanes_finite(valid_lanes)
-            || (diag_v.primal_lanes()[0] - 1.0).abs() > CORR_SYMMETRY_TOL
+            || diag_v.has_nonzero_derivative_lanes()
+            || diag_v.primal_lanes()[..active_lanes]
+                .iter()
+                .any(|&v| (v - 1.0).abs() > CORR_SYMMETRY_TOL)
         {
             return Err(MlqmcError::InvalidCorrelation(
-                "correlation diagonal must equal 1",
+                "correlation diagonal must equal 1 with zero derivative",
             ));
         }
         for j in 0..i {
             let a = corr[i * d + j];
             let b = corr[j * d + i];
+            let pa = a.primal_lanes();
+            let pb = b.primal_lanes();
             if !a.all_lanes_finite(valid_lanes)
                 || !b.all_lanes_finite(valid_lanes)
-                || (a.primal_lanes()[0] - b.primal_lanes()[0]).abs() > CORR_SYMMETRY_TOL
+                || (0..active_lanes).any(|l| (pa[l] - pb[l]).abs() > CORR_SYMMETRY_TOL)
             {
                 return Err(MlqmcError::InvalidCorrelation(
                     "correlation matrix must be finite and symmetric",
                 ));
             }
+            let avg = (a + b).mul_f64(0.5);
+            sym_corr[i * d + j] = avg;
+            sym_corr[j * d + i] = avg;
         }
     }
 
     let mut chol_l = vec![S::zero(); d * d];
     for i in 0..d {
         for j in 0..i {
-            let mut sum = (corr[i * d + j] + corr[j * d + i]).mul_f64(0.5);
+            let mut sum = sym_corr[i * d + j];
             for k in 0..j {
                 sum -= chol_l[i * d + k] * chol_l[j * d + k];
             }
             chol_l[i * d + j] = sum / chol_l[j * d + j];
         }
-        let mut diag = corr[i * d + i];
+        let mut diag = S::one();
         for k in 0..i {
             diag -= chol_l[i * d + k] * chol_l[i * d + k];
         }
@@ -543,7 +549,7 @@ pub(crate) fn prepare_gbm_market_generic<S: MlqmcScalar>(
         log_weights,
         initial_basket,
         log_initial_basket,
-        corr,
+        corr: sym_corr,
         chol_l,
         u_pos,
         alpha_pos,
@@ -1258,7 +1264,7 @@ fn eval_preintegrated_basket<S: MlqmcScalar>(
 
 /// Exact intra-step 1D Brownian-bridge survival probability on `[t_k, t_{k+1}]`.
 #[inline]
-fn bridge_survival_1d<S: MlqmcScalar>(
+pub(crate) fn bridge_survival_1d<S: MlqmcScalar>(
     x_prev: S,
     x_next: S,
     log_barrier: S,
@@ -1964,10 +1970,8 @@ pub(crate) fn gbm_level_sample_steps(base_steps: usize, level: usize) -> f64 {
 struct GbmMlqmcEvaluator {
     market: PreparedGbmMarket<RealScalar<f64>>,
     payoff: PreparedPayoff<RealScalar<f64>>,
-    cfg: MlqmcConfig,
     ws: GbmWorkspace<RealScalar<f64>>,
-    directions: Vec<Option<Arc<Vec<[u32; 32]>>>>,
-    trees: Vec<Vec<Option<HierarchicalSobolTree>>>,
+    tree_cache: SobolTreeCache,
 }
 
 impl GbmMlqmcEvaluator {
@@ -1993,60 +1997,13 @@ impl GbmMlqmcEvaluator {
         let payoff_s = map_gbm_payoff(payoff, RealScalar);
         let prepared_payoff = prepare_payoff_generic(&market, &payoff_s, 1)?;
         let d = market.dim;
+        let tree_cache = SobolTreeCache::new(market.base_steps, d, cfg);
         Ok(Self {
             market,
             payoff: prepared_payoff,
-            cfg: cfg.clone(),
             ws: GbmWorkspace::new(d),
-            directions: Vec::new(),
-            trees: Vec::new(),
+            tree_cache,
         })
-    }
-
-    fn ensure_tree(
-        &mut self,
-        level: usize,
-        replicate: usize,
-        scramble_seed: u32,
-    ) -> Result<&mut HierarchicalSobolTree, MlqmcError> {
-        let d = self.market.dim;
-        let dim = MlqmcConfig::check_dimension(d, self.market.base_steps, level)?;
-        if self.directions.len() <= level {
-            self.directions.resize_with(level + 1, || None);
-            self.trees.resize_with(level + 1, Vec::new);
-        }
-        let dirs = if let Some(existing) = &self.directions[level] {
-            Some(Arc::clone(existing))
-        } else {
-            let built = shared_sobol_directions(
-                dim,
-                self.cfg.sobol_family,
-                self.cfg.direction_seed,
-                self.cfg.scramble_mode,
-            )?;
-            if let Some(arc) = &built {
-                self.directions[level] = Some(Arc::clone(arc));
-            }
-            built
-        };
-        if self.trees[level].len() <= replicate {
-            self.trees[level].resize_with(replicate + 1, || None);
-        }
-        if self.trees[level][replicate].is_none() {
-            let stream = HierarchicalSobolStream::from_shared_directions(
-                dim,
-                dirs,
-                self.cfg.sobol_family,
-                self.cfg.direction_seed,
-                scramble_seed,
-                self.cfg.scramble_mode,
-            )?;
-            // Unit-maturity tree: market.sqrt_maturity scales increments inside the kernel.
-            let tree =
-                HierarchicalSobolTree::from_stream(self.market.base_steps, level, d, 1.0, stream)?;
-            self.trees[level][replicate] = Some(tree);
-        }
-        Ok(self.trees[level][replicate].as_mut().unwrap())
     }
 }
 
@@ -2060,8 +2017,9 @@ impl MlqmcLevelEvaluator for GbmMlqmcEvaluator {
         count: u32,
     ) -> Result<(f64, f64), MlqmcError> {
         let cost_per = gbm_level_sample_steps(self.market.base_steps, level);
-        let _ = self.ensure_tree(level, replicate, scramble_seed)?;
-        let tree = self.trees[level][replicate].as_mut().unwrap();
+        let tree = self
+            .tree_cache
+            .get_or_build(level, replicate, scramble_seed)?;
         let mut sum = 0.0;
         for i in 0..count {
             let inc = tree.sample_increments_at(start_ordinal + i)?;
@@ -2209,28 +2167,11 @@ pub fn try_price_gbm_mlqmc_real<T: Real>(
         let mut ws = GbmWorkspace::<RealScalar<T>>::new(d);
         let mut total = RealScalar(T::zero());
 
+        let level_params = SobolLevelParams::from_alloc(market.base_steps, d, alloc);
         for (level, &m_l) in alloc.log2_points_per_level.iter().enumerate() {
-            let dim = MlqmcConfig::check_dimension(d, market.base_steps, level)?;
-            let dirs = shared_sobol_directions(
-                dim,
-                alloc.sobol_family,
-                alloc.direction_seed,
-                alloc.scramble_mode,
-            )?;
             let n_points = 1_u32 << m_l;
             let mut level_sum = RealScalar(T::zero());
-            for r in 0..alloc.replicates {
-                let scramble_seed = derive_mlqmc_scramble_seed(alloc.seed, level, r);
-                let stream = HierarchicalSobolStream::from_shared_directions(
-                    dim,
-                    dirs.clone(),
-                    alloc.sobol_family,
-                    alloc.direction_seed,
-                    scramble_seed,
-                    alloc.scramble_mode,
-                )?;
-                let mut tree =
-                    HierarchicalSobolTree::from_stream(market.base_steps, level, d, 1.0, stream)?;
+            for_each_replicate_tree(level, level_params, |tree| {
                 let mut rep_sum = RealScalar(T::zero());
                 for ordinal in 0..n_points {
                     let inc = tree.sample_increments_at(ordinal)?;
@@ -2251,7 +2192,8 @@ pub fn try_price_gbm_mlqmc_real<T: Real>(
                     rep_sum += y;
                 }
                 level_sum += rep_sum.div_f64(n_points as f64);
-            }
+                Ok(())
+            })?;
             total += level_sum.div_f64(alloc.replicates as f64);
         }
 
@@ -2301,26 +2243,13 @@ pub fn try_estimate_gbm_mlqmc_rates(
     let mut ws = GbmWorkspace::<RealScalar<f64>>::new(d);
     let mut stats = Vec::with_capacity(max_level + 1);
 
+    let level_params = SobolLevelParams::from_cfg(market.base_steps, d, cfg);
     for level in 0..=max_level {
-        let dim = MlqmcConfig::check_dimension(d, market.base_steps, level)?;
-        let dirs =
-            shared_sobol_directions(dim, cfg.sobol_family, cfg.direction_seed, cfg.scramble_mode)?;
         let mut rep_means = Vec::with_capacity(cfg.replicates);
         let mut all_m2 = 0.0;
         let mut all_mean = 0.0;
         let mut all_n = 0_usize;
-        for r in 0..cfg.replicates {
-            let scramble_seed = derive_mlqmc_scramble_seed(cfg.seed, level, r);
-            let stream = HierarchicalSobolStream::from_shared_directions(
-                dim,
-                dirs.clone(),
-                cfg.sobol_family,
-                cfg.direction_seed,
-                scramble_seed,
-                cfg.scramble_mode,
-            )?;
-            let mut tree =
-                HierarchicalSobolTree::from_stream(market.base_steps, level, d, 1.0, stream)?;
+        for_each_replicate_tree(level, level_params, |tree| {
             let mut sum = 0.0;
             for ordinal in 0..n_points {
                 let inc = tree.sample_increments_at(ordinal)?;
@@ -2346,7 +2275,8 @@ pub fn try_estimate_gbm_mlqmc_rates(
                 all_m2 += delta * (y - all_mean);
             }
             rep_means.push(sum / (n_points as f64));
-        }
+            Ok(())
+        })?;
         let (mean, rqmc_variance) = super::rqmc_mean_and_variance(&rep_means);
         let sample_variance = if all_n > 1 {
             all_m2 / ((all_n - 1) as f64)
@@ -2375,23 +2305,6 @@ pub fn try_estimate_gbm_mlqmc_rates(
         });
     }
 
-    let ols_slope = |pairs: &[(f64, f64)]| -> f64 {
-        if pairs.len() < 2 {
-            return 0.0;
-        }
-        let n = pairs.len() as f64;
-        let mx = pairs.iter().map(|&(x, _)| x).sum::<f64>() / n;
-        let my = pairs.iter().map(|&(_, y)| y).sum::<f64>() / n;
-        let mut num = 0.0;
-        let mut den = 0.0;
-        for &(x, y) in pairs {
-            let dx = x - mx;
-            num += dx * (y - my);
-            den += dx * dx;
-        }
-        if den > 0.0 { num / den } else { 0.0 }
-    };
-
     let alpha_pts: Vec<(f64, f64)> = stats[1..]
         .iter()
         .filter(|s| s.mean.abs() > 0.0)
@@ -2407,9 +2320,9 @@ pub fn try_estimate_gbm_mlqmc_rates(
         .map(|s| (s.level as f64, s.cost_per_sample.log2()))
         .collect();
 
-    let alpha = -ols_slope(&alpha_pts);
-    let beta = -ols_slope(&beta_pts);
-    let gamma = ols_slope(&gamma_pts);
+    let alpha = -super::ols_slope(&alpha_pts).unwrap_or(0.0);
+    let beta = -super::ols_slope(&beta_pts).unwrap_or(0.0);
+    let gamma = super::ols_slope(&gamma_pts).unwrap_or(0.0);
     if !alpha.is_finite() || !beta.is_finite() || !gamma.is_finite() {
         return Err(MlqmcError::Numerical(
             "non-finite convergence rate in GBM MLQMC rate estimation",

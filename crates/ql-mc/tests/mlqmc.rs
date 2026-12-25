@@ -145,7 +145,7 @@ fn exact_iyengar_metzler_2d_survival(log_b: [f64; 2], vars: [f64; 2], rho: f64) 
 }
 
 // ===========================================================================
-// Pillar 1: Deterministic Prefix-Coordinate Telescoping & Exact Stratification
+// 1. Deterministic Prefix-Coordinate Telescoping & Exact Stratification
 // ===========================================================================
 
 #[test]
@@ -355,7 +355,7 @@ fn multilevel_telescoping_expectation_identity_gbm_local_vol_and_heston() {
 }
 
 // ===========================================================================
-// Pillar 2: RQMC Variance Decay Rate & Work Dominance over mlmc.rs
+// 2. RQMC Variance Decay Rate & Work Dominance over Standard MLMC
 // ===========================================================================
 
 struct PseudoRandomMcAsianEval {
@@ -653,7 +653,7 @@ fn mlqmc_total_work_dominates_mlmc_at_2e_minus_4_tolerance() {
 }
 
 // ===========================================================================
-// Pillar 3: Analytical & Cross-Engine Parity
+// 3. Analytical & Cross-Engine Pricing Parity
 // ===========================================================================
 
 #[test]
@@ -1202,8 +1202,7 @@ fn heston_smooth_qe_c2_blending_positivity_and_exact_cos_parity() {
 }
 
 // ===========================================================================
-// Pillar 4: Dual, Dual2, TapeVar, and 8-Lane TapeVar8 Sensitivities vs FD
-//           + Failure Contracts & Zero Tape Leaks
+// 4. Dual, Dual2, TapeVar, and 8-Lane TapeVar8 Sensitivities vs FD & Failure Contracts
 // ===========================================================================
 
 #[test]
@@ -2759,4 +2758,194 @@ fn mlqmc_max_replicates_dim_zero_batch8_and_rate_contracts() {
     )
     .unwrap();
     assert!(heston_b.price.is_finite() && heston_b.price > 0.0);
+}
+
+#[test]
+fn correlation_diagonal_ad_lane_rejection_symmetric_storage_and_tape_rollback() {
+    let alloc = MlqmcFixedAllocation {
+        log2_points_per_level: vec![4, 3],
+        replicates: 8,
+        seed: 55,
+        sobol_family: SobolFamily::JoeKuoD6,
+        direction_seed: 1,
+        scramble_mode: MlqmcScrambleMode::OwenDigitalNet,
+    };
+    let local_vol = MlqmcLocalVol::ParametricSmile {
+        skew: -0.2,
+        convexity: 0.15,
+        basket_coupling: 0.25,
+    };
+
+    // 1. Reject nonzero AD derivative lane on correlation diagonal for Dual, Dual2, and TapeVar
+    //    (verifying zero TapeScope leaks on error).
+    let bad_dual_spec = GbmLocalVolMlqmcSpec {
+        spots: vec![Dual::<1>::from_value(100.0), Dual::from_value(102.0)],
+        vols: vec![Dual::from_value(0.22), Dual::from_value(0.25)],
+        dividends: vec![Dual::from_value(0.01), Dual::from_value(0.015)],
+        weights: vec![Dual::from_value(0.5), Dual::from_value(0.5)],
+        corr: vec![
+            Dual::variable(1.0, 0),
+            Dual::from_value(0.4),
+            Dual::from_value(0.4),
+            Dual::from_value(1.0),
+        ],
+        rate: Dual::from_value(0.03),
+        maturity: Dual::from_value(1.0),
+        base_steps: 4,
+        scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+        local_vol,
+        pre_integrate: true,
+    };
+    assert!(matches!(
+        try_price_gbm_mlqmc_real(
+            &bad_dual_spec,
+            &MlqmcPayoff::BasketCall {
+                strike: Dual::from_value(100.0)
+            },
+            &alloc,
+        ),
+        Err(MlqmcError::InvalidCorrelation(_))
+    ));
+
+    let bad_d2_spec = GbmLocalVolMlqmcSpec {
+        spots: vec![Dual2::<1>::from_value(100.0), Dual2::from_value(102.0)],
+        vols: vec![Dual2::from_value(0.22), Dual2::from_value(0.25)],
+        dividends: vec![Dual2::from_value(0.01), Dual2::from_value(0.015)],
+        weights: vec![Dual2::from_value(0.5), Dual2::from_value(0.5)],
+        corr: vec![
+            Dual2::from_value(1.0),
+            Dual2::from_value(0.4),
+            Dual2::from_value(0.4),
+            Dual2::variable(1.0, 0),
+        ],
+        rate: Dual2::from_value(0.03),
+        maturity: Dual2::from_value(1.0),
+        base_steps: 4,
+        scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+        local_vol,
+        pre_integrate: true,
+    };
+    assert!(matches!(
+        try_price_gbm_mlqmc_real(
+            &bad_d2_spec,
+            &MlqmcPayoff::BasketCall {
+                strike: Dual2::from_value(100.0)
+            },
+            &alloc,
+        ),
+        Err(MlqmcError::InvalidCorrelation(_))
+    ));
+
+    {
+        let _guard = TapeScope::guard();
+        let diag_var = TapeScope::with_active(|t| t.input(1.0));
+        let len_before = TapeScope::with_active(|t| t.len());
+        let bad_tape_spec = GbmLocalVolMlqmcSpec {
+            spots: vec![TapeVar::from_f64(100.0), TapeVar::from_f64(102.0)],
+            vols: vec![TapeVar::from_f64(0.22), TapeVar::from_f64(0.25)],
+            dividends: vec![TapeVar::from_f64(0.01), TapeVar::from_f64(0.015)],
+            weights: vec![TapeVar::from_f64(0.5), TapeVar::from_f64(0.5)],
+            corr: vec![
+                diag_var,
+                TapeVar::from_f64(0.4),
+                TapeVar::from_f64(0.4),
+                TapeVar::from_f64(1.0),
+            ],
+            rate: TapeVar::from_f64(0.03),
+            maturity: TapeVar::from_f64(1.0),
+            base_steps: 4,
+            scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+            local_vol,
+            pre_integrate: true,
+        };
+        assert!(matches!(
+            try_price_gbm_mlqmc_real(
+                &bad_tape_spec,
+                &MlqmcPayoff::BasketCall {
+                    strike: TapeVar::from_f64(100.0)
+                },
+                &alloc,
+            ),
+            Err(MlqmcError::InvalidCorrelation(_))
+        ));
+        assert_eq!(
+            TapeScope::with_active(|t| t.len()),
+            len_before,
+            "TapeScope leaked ops on diagonal correlation AD lane rejection"
+        );
+    }
+
+    // 2. Verify symmetrized corr storage in both Cholesky and cross-coupled ParametricSmile
+    //    Milstein: differentiating corr[0,1] alone and corr[1,0] alone must yield identical
+    //    half-derivatives whose sum equals both symmetric Dual and central FD.
+    let rho = 0.35;
+    let make_dual_spec = |c01: Dual<1>, c10: Dual<1>| GbmLocalVolMlqmcSpec {
+        spots: vec![Dual::from_value(100.0), Dual::from_value(102.0)],
+        vols: vec![Dual::from_value(0.22), Dual::from_value(0.25)],
+        dividends: vec![Dual::from_value(0.01), Dual::from_value(0.015)],
+        weights: vec![Dual::from_value(0.5), Dual::from_value(0.5)],
+        corr: vec![Dual::from_value(1.0), c01, c10, Dual::from_value(1.0)],
+        rate: Dual::from_value(0.03),
+        maturity: Dual::from_value(1.0),
+        base_steps: 4,
+        scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+        local_vol,
+        pre_integrate: true,
+    };
+    let payoff_d = MlqmcPayoff::BasketCall {
+        strike: Dual::from_value(100.0),
+    };
+    let d_sym = try_price_gbm_mlqmc_real(
+        &make_dual_spec(Dual::variable(rho, 0), Dual::variable(rho, 0)),
+        &payoff_d,
+        &alloc,
+    )
+    .unwrap();
+    let d_upper = try_price_gbm_mlqmc_real(
+        &make_dual_spec(Dual::variable(rho, 0), Dual::from_value(rho)),
+        &payoff_d,
+        &alloc,
+    )
+    .unwrap();
+    let d_lower = try_price_gbm_mlqmc_real(
+        &make_dual_spec(Dual::from_value(rho), Dual::variable(rho, 0)),
+        &payoff_d,
+        &alloc,
+    )
+    .unwrap();
+
+    let eval_f64 = |r_val: f64| {
+        let s = GbmLocalVolMlqmcSpec {
+            spots: vec![100.0, 102.0],
+            vols: vec![0.22, 0.25],
+            dividends: vec![0.01, 0.015],
+            weights: vec![0.5, 0.5],
+            corr: vec![1.0, r_val, r_val, 1.0],
+            rate: 0.03,
+            maturity: 1.0,
+            base_steps: 4,
+            scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+            local_vol,
+            pre_integrate: true,
+        };
+        try_price_gbm_mlqmc_real(&s, &MlqmcPayoff::BasketCall { strike: 100.0 }, &alloc).unwrap()
+    };
+    let h = 1e-5;
+    let fd_rho = (eval_f64(rho + h) - eval_f64(rho - h)) / (2.0 * h);
+
+    assert!(
+        (d_upper.d[0] - d_lower.d[0]).abs() < 1e-12,
+        "corr[0,1] vs corr[1,0] derivative asymmetry: upper={} vs lower={}",
+        d_upper.d[0],
+        d_lower.d[0]
+    );
+    assert!(
+        (d_upper.d[0] + d_lower.d[0] - d_sym.d[0]).abs() < 1e-12,
+        "sum of half-derivatives must equal symmetric dV/drho"
+    );
+    assert!(
+        (d_sym.d[0] - fd_rho).abs() < 1e-6 * (1.0 + fd_rho.abs()),
+        "symmetric ParametricSmile dV/drho mismatch: ad={} vs fd={fd_rho}",
+        d_sym.d[0]
+    );
 }
