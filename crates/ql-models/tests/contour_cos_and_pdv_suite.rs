@@ -2175,3 +2175,249 @@ fn pdv_beta12_zero_ad_sensitivities_nonfinite_lanes_and_tape_rollback() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard_err.stop());
 }
+
+#[test]
+fn cos_phasor_heston_adjoint_and_bergomi_strip_hoisting_ad_parity() {
+    use ql_ad::TapeVar;
+
+    // 1. Single-strike Heston COS holomorphic adjoint (Dual & TapeVar) vs generic Dual2 & central FD
+    //    across all 10 inputs (v0, kappa, theta, sigma_v, rho, spot, strike, rate, div, expiry),
+    //    including multiple 32-term re-anchor windows (n_terms = 256) and small-ry regimes.
+    for &(v0, kap, theta, sig, rho, spot, strike, rate, div, expiry, n_terms, is_call) in &[
+        (
+            0.04, 1.8, 0.045, 0.35, -0.65, 100.0, 95.0, 0.03, 0.01, 1.0, 256usize, true,
+        ),
+        (
+            0.06, 2.5, 0.05, 0.02, -0.4, 100.0, 105.0, 0.02, 0.005, 0.25, 160usize, false,
+        ),
+    ] {
+        let p_d1 = HestonParams {
+            v0: Dual::<10>::variable(v0, 0),
+            kappa: Dual::variable(kap, 1),
+            theta: Dual::variable(theta, 2),
+            sigma_v: Dual::variable(sig, 3),
+            rho: Dual::variable(rho, 4),
+        };
+        let c_d1 = heston_cos_price(
+            Dual::variable(spot, 5),
+            Dual::variable(strike, 6),
+            Dual::variable(expiry, 9),
+            Dual::variable(rate, 7),
+            Dual::variable(div, 8),
+            &p_d1,
+            n_terms,
+            10.0,
+            is_call,
+        );
+        let p_d2 = HestonParams {
+            v0: Dual2::<10>::variable(v0, 0),
+            kappa: Dual2::variable(kap, 1),
+            theta: Dual2::variable(theta, 2),
+            sigma_v: Dual2::variable(sig, 3),
+            rho: Dual2::variable(rho, 4),
+        };
+        let c_d2 = heston_cos_price(
+            Dual2::variable(spot, 5),
+            Dual2::variable(strike, 6),
+            Dual2::variable(expiry, 9),
+            Dual2::variable(rate, 7),
+            Dual2::variable(div, 8),
+            &p_d2,
+            n_terms,
+            10.0,
+            is_call,
+        );
+        assert!((c_d1.val - c_d2.val).abs() < 1e-13);
+        for lane in 0..10 {
+            assert!(
+                (c_d1.d[lane] - c_d2.d1[lane]).abs() < 1e-11 * (1.0 + c_d2.d1[lane].abs()),
+                "Heston COS Dual vs Dual2 lane {lane}: {} vs {}",
+                c_d1.d[lane],
+                c_d2.d1[lane]
+            );
+        }
+
+        // TapeVar reverse-AD parity.
+        let guard = TapeScope::guard_with_capacity(65_536);
+        let tv = [v0, kap, theta, sig, rho, spot, strike, rate, div, expiry]
+            .map(|x| TapeScope::with_active(|t| t.input(x)));
+        let p_tv = HestonParams {
+            v0: tv[0],
+            kappa: tv[1],
+            theta: tv[2],
+            sigma_v: tv[3],
+            rho: tv[4],
+        };
+        let c_tv = heston_cos_price(
+            tv[5], tv[6], tv[9], tv[7], tv[8], &p_tv, n_terms, 10.0, is_call,
+        );
+        let g = TapeScope::gradient_from(c_tv);
+        assert!((c_tv.val() - c_d1.val).abs() < 1e-13);
+        for lane in 0..10 {
+            assert!(
+                (g.gradient(tv[lane]) - c_d1.d[lane]).abs() < 1e-11 * (1.0 + c_d1.d[lane].abs()),
+                "Heston COS TapeVar vs Dual lane {lane}: {} vs {}",
+                g.gradient(tv[lane]),
+                c_d1.d[lane]
+            );
+        }
+        drop(guard.stop());
+    }
+
+    // 2. Certified COS phasor recurrence + hoisted payoff loop across Dual, Dual2, TapeVar.
+    let h_d1 = HestonParams {
+        v0: Dual::<3>::variable(0.04, 0),
+        kappa: Dual::from_value(1.8),
+        theta: Dual::from_value(0.045),
+        sigma_v: Dual::variable(0.4, 1),
+        rho: Dual::from_value(-0.7),
+    };
+    let h_d2 = HestonParams {
+        v0: Dual2::<3>::variable(0.04, 0),
+        kappa: Dual2::from_value(1.8),
+        theta: Dual2::from_value(0.045),
+        sigma_v: Dual2::variable(0.4, 1),
+        rho: Dual2::from_value(-0.7),
+    };
+    let strikes_f = [85.0, 95.0, 100.0, 105.0, 115.0];
+    let strikes_d1 = strikes_f.map(Dual::<3>::from_value);
+    let strikes_d2 = strikes_f.map(Dual2::<3>::from_value);
+    let (cert_d1, diag1) = try_certified_cos_price_strip(
+        &h_d1,
+        Dual::variable(100.0, 2),
+        &strikes_d1,
+        Dual::from_value(0.03),
+        Dual::from_value(0.01),
+        Dual::from_value(0.5),
+        true,
+        &CertifiedCosConfig::default(),
+    )
+    .unwrap();
+    let (cert_d2, diag2) = try_certified_cos_price_strip(
+        &h_d2,
+        Dual2::variable(100.0, 2),
+        &strikes_d2,
+        Dual2::from_value(0.03),
+        Dual2::from_value(0.01),
+        Dual2::from_value(0.5),
+        true,
+        &CertifiedCosConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(diag1, diag2);
+    for (p1, p2) in cert_d1.iter().zip(&cert_d2) {
+        assert!((p1.val - p2.val).abs() < 1e-13);
+        for lane in 0..3 {
+            assert!((p1.d[lane] - p2.d1[lane]).abs() < 1e-12);
+        }
+    }
+
+    // 3. Bergomi 2F strip hoisting & GL8-symmetry kernel parity across f64, Dual, Dual2, TapeVar
+    //    for both passive and active (k1, k2, expiry).
+    let strikes_bg: Vec<f64> = (0..16).map(|i| 100.0 * (0.7 + 0.04 * i as f64)).collect();
+    let p_bg_passive = Bergomi2FParams {
+        xi0: Dual2::<4>::variable(0.04, 0),
+        omega: Dual2::variable(0.45, 1),
+        theta: Dual2::from_value(0.5),
+        k1: Dual2::from_value(1.0),
+        k2: Dual2::from_value(2.5),
+        rho12: Dual2::from_value(0.25),
+        rho_s1: Dual2::variable(-0.55, 2),
+        rho_s2: Dual2::variable(-0.30, 3),
+    };
+    let strikes_bg_d2: Vec<Dual2<4>> = strikes_bg.iter().copied().map(Dual2::from_value).collect();
+    let strip_p = bergomi_2f_implied_vol_strip_bg(
+        &p_bg_passive,
+        Dual2::from_value(100.0),
+        &strikes_bg_d2,
+        Dual2::from_value(1.0),
+    );
+    for (&k, &sv) in strikes_bg_d2.iter().zip(&strip_p) {
+        let single = bergomi_2f_implied_vol_bg(
+            &p_bg_passive,
+            Dual2::from_value(100.0),
+            k,
+            Dual2::from_value(1.0),
+        );
+        assert_eq!(sv.val, single.val);
+        assert_eq!(sv.d1, single.d1);
+        assert_eq!(sv.d2, single.d2);
+    }
+
+    // Active (k1, k2, expiry, xi0) Dual2 + TapeVar vs central FD.
+    let p_bg_act = Bergomi2FParams {
+        xi0: Dual2::<4>::variable(0.04, 0),
+        omega: Dual2::from_value(0.45),
+        theta: Dual2::from_value(0.5),
+        k1: Dual2::variable(1.2, 1),
+        k2: Dual2::variable(3.1, 2),
+        rho12: Dual2::from_value(0.25),
+        rho_s1: Dual2::from_value(-0.55),
+        rho_s2: Dual2::from_value(-0.30),
+    };
+    let t_act = Dual2::<4>::variable(1.25, 3);
+    let strip_act = bergomi_2f_implied_vol_strip_bg(
+        &p_bg_act,
+        Dual2::from_value(100.0),
+        &[Dual2::from_value(90.0), Dual2::from_value(110.0)],
+        t_act,
+    );
+    let eval_bg_f64 = |x: [f64; 4], k: f64| {
+        bergomi_2f_implied_vol_bg(
+            &Bergomi2FParams {
+                xi0: x[0],
+                omega: 0.45,
+                theta: 0.5,
+                k1: x[1],
+                k2: x[2],
+                rho12: 0.25,
+                rho_s1: -0.55,
+                rho_s2: -0.30,
+            },
+            100.0,
+            k,
+            x[3],
+        )
+    };
+    let x0 = [0.04, 1.2, 3.1, 1.25];
+    let h = 1e-5;
+    for (s_idx, &kf) in [90.0_f64, 110.0_f64].iter().enumerate() {
+        for lane in 0..4 {
+            let (mut xp, mut xm) = (x0, x0);
+            xp[lane] += h;
+            xm[lane] -= h;
+            let fd = (eval_bg_f64(xp, kf) - eval_bg_f64(xm, kf)) / (2.0 * h);
+            assert!(
+                (strip_act[s_idx].d1[lane] - fd).abs() < 1e-8 * (1.0 + fd.abs()),
+                "Bergomi active lane {lane}: ad={} fd={fd}",
+                strip_act[s_idx].d1[lane]
+            );
+        }
+    }
+
+    let guard = TapeScope::guard_with_capacity(4096);
+    let tv = x0.map(|x| TapeScope::with_active(|t| t.input(x)));
+    let p_bg_tv = Bergomi2FParams {
+        xi0: tv[0],
+        omega: TapeVar::from_f64(0.45),
+        theta: TapeVar::from_f64(0.5),
+        k1: tv[1],
+        k2: tv[2],
+        rho12: TapeVar::from_f64(0.25),
+        rho_s1: TapeVar::from_f64(-0.55),
+        rho_s2: TapeVar::from_f64(-0.30),
+    };
+    let strip_tv = bergomi_2f_implied_vol_strip_bg(
+        &p_bg_tv,
+        TapeVar::from_f64(100.0),
+        &[TapeVar::from_f64(90.0), TapeVar::from_f64(110.0)],
+        tv[3],
+    );
+    for s_idx in 0..2 {
+        let g = TapeScope::gradient_from(strip_tv[s_idx]);
+        for lane in 0..4 {
+            assert!((g.gradient(tv[lane]) - strip_act[s_idx].d1[lane]).abs() < 1e-13);
+        }
+    }
+    drop(guard.stop());
+}

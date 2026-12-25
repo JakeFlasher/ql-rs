@@ -2111,3 +2111,1036 @@ fn test_08_error_contracts_grid_caps_and_zero_tape_leaks() {
         Err(MarkovLossSmileError::GridCapExceeded(_))
     ));
 }
+
+// ============================================================================
+// Test 9: CFL-Refined Frozen Grid in Smile Calibration & Repricing Parity
+// ============================================================================
+
+#[test]
+fn test_09_cfl_frozen_grid_smile_calibration_and_repricing_parity() {
+    let n_pool = 50usize;
+    let true_sig = 0.55_f64;
+    let true_jmp = 0.14_f64;
+    let true_model = MarkovLossSmileModel {
+        pool_size: n_pool,
+        spread_factor: SpreadFactorParams {
+            mean_reversion: 0.40,
+            volatility: true_sig,
+            default_jump: true_jmp,
+            initial_factor: 0.0,
+            link: SpreadFactorLink::Exponential,
+        },
+        downturn_lgd: DownturnLgdSpec::constant(0.40),
+        slices: vec![LocalIntensitySlice {
+            maturity: 3.0,
+            rates_by_default_count: vec![0.015; n_pool],
+        }],
+    };
+    let disc = MarkovDiscountCurve::Flat { rate: 0.03 };
+    let expiry = 1.0_f64;
+    let payments = vec![1.5, 2.0, 2.5, 3.0];
+    let strikes = vec![0.008, 0.014, 0.022];
+
+    // Coarse base step (dt = 0.25) with DIRK2 and default positivity_cfl_cap = Some(2.2)
+    // guarantees strong CFL refinement (dt * q_max >> 2.2) and a visible price gap vs unrefined.
+    let cfl_solver = MarkovLossSolverConfig {
+        x_grid_points: 11,
+        time_steps_per_year: 4,
+        integrator: MarkovTimeIntegrator::LawsonSwayneDirk2,
+        positivity_cfl_cap: Some(2.2),
+        ..Default::default()
+    };
+    let unrefined_solver = MarkovLossSolverConfig {
+        positivity_cfl_cap: None,
+        ..cfl_solver.clone()
+    };
+    let spec = MarkovCdxOptionSmileSpec {
+        expiry,
+        payment_times: payments.clone(),
+        accrual_fractions: Vec::new(),
+        strikes: strikes.clone(),
+        notional: 100.0,
+        include_fep: true,
+        settles_accrual: true,
+    };
+    let true_cfl = price_markov_cdx_option_smile(&true_model, &spec, &disc, &cfl_solver).unwrap();
+    let true_unref =
+        price_markov_cdx_option_smile(&true_model, &spec, &disc, &unrefined_solver).unwrap();
+    let cfl_gap = (true_cfl.points[1].payer_price - true_unref.points[1].payer_price).abs();
+    assert!(
+        cfl_gap > 1e-4,
+        "expected CFL refinement to change option price materially, got gap={cfl_gap:.3e}"
+    );
+
+    let quotes = vec![
+        MarkovCdxOptionQuote {
+            side: MarkovOptionSide::Receiver,
+            strike_spread: strikes[0],
+            target_price: true_cfl.points[0].receiver_price,
+            weight: 1.0,
+        },
+        MarkovCdxOptionQuote {
+            side: MarkovOptionSide::Payer,
+            strike_spread: strikes[1],
+            target_price: true_cfl.points[1].payer_price,
+            weight: 1.0,
+        },
+        MarkovCdxOptionQuote {
+            side: MarkovOptionSide::Payer,
+            strike_spread: strikes[2],
+            target_price: true_cfl.points[2].payer_price,
+            weight: 1.0,
+        },
+    ];
+    let mut init_model = true_model.clone();
+    init_model.spread_factor.volatility = 0.38;
+    init_model.spread_factor.default_jump = 0.06;
+
+    let sm_cfg = MarkovSmileCalibrationConfig {
+        slice_cfg: MarkovSliceCalibrationConfig {
+            solver: cfl_solver.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // 9A. Uncoupled calibration recovers true (sigma_X, gamma_J) and reprices identically under CFL.
+    let rep = calibrate_markov_cdx_option_smile(
+        &init_model,
+        expiry,
+        &payments,
+        &[],
+        100.0,
+        true,
+        true,
+        &quotes,
+        &disc,
+        None,
+        &sm_cfg,
+    )
+    .unwrap();
+    assert!(
+        (rep.calibrated_volatility - true_sig).abs() < 1e-7,
+        "uncoupled CFL sigma mismatch: got {} vs {}",
+        rep.calibrated_volatility,
+        true_sig
+    );
+    assert!(
+        (rep.calibrated_default_jump - true_jmp).abs() < 1e-7,
+        "uncoupled CFL jump mismatch: got {} vs {}",
+        rep.calibrated_default_jump,
+        true_jmp
+    );
+    assert!(rep.option_max_abs_error < 1e-10);
+
+    let repriced =
+        price_markov_cdx_option_smile(&rep.calibrated_model, &spec, &disc, &cfl_solver).unwrap();
+    for (i, q) in quotes.iter().enumerate() {
+        let p = if q.side == MarkovOptionSide::Payer {
+            repriced.points[i].payer_price
+        } else {
+            repriced.points[i].receiver_price
+        };
+        assert!(
+            (p - rep.model_option_prices[i]).abs() < 1e-10,
+            "repricing parity mismatch on quote {i}: {p:.8e} vs {:.8e}",
+            rep.model_option_prices[i]
+        );
+        assert!(
+            (p - q.target_price).abs() < 1e-10,
+            "repricing vs target mismatch on quote {i}: {p:.8e} vs {:.8e}",
+            q.target_price
+        );
+    }
+
+    // 9B. Coupled mode (etl_slices = Some) reprices BOTH ETLs and CDX options under CFL.
+    let snap_3y = solve_markov_loss_distribution(&true_model, 3.0, &cfl_solver).unwrap();
+    let etl_target = MarkovEtlSliceTarget {
+        maturity: 3.0,
+        detachments: vec![0.05, 0.15],
+        base_expected_tranche_losses: vec![
+            snap_3y.expected_base_tranche_loss(0.05),
+            snap_3y.expected_base_tranche_loss(0.15),
+        ],
+        index_expected_loss: Some(snap_3y.expected_portfolio_loss),
+    };
+    let mut init_coupled = true_model.clone();
+    init_coupled.spread_factor.volatility = 0.45;
+    init_coupled.spread_factor.default_jump = 0.10;
+    let rep_c = calibrate_markov_cdx_option_smile(
+        &init_coupled,
+        expiry,
+        &payments,
+        &[],
+        100.0,
+        true,
+        true,
+        &quotes,
+        &disc,
+        Some(std::slice::from_ref(&etl_target)),
+        &sm_cfg,
+    )
+    .unwrap();
+    assert!(rep_c.option_max_abs_error < 1e-9);
+    assert!(rep_c.slice_max_abs_error.unwrap() < 1e-9);
+    let repriced_c =
+        price_markov_cdx_option_smile(&rep_c.calibrated_model, &spec, &disc, &cfl_solver).unwrap();
+    for (i, q) in quotes.iter().enumerate() {
+        let p = if q.side == MarkovOptionSide::Payer {
+            repriced_c.points[i].payer_price
+        } else {
+            repriced_c.points[i].receiver_price
+        };
+        assert!(
+            (p - q.target_price).abs() < 1e-9,
+            "coupled CFL repricing mismatch on quote {i}: {p:.8e} vs {:.8e}",
+            q.target_price
+        );
+    }
+    let snap_re =
+        solve_markov_loss_distribution(&rep_c.calibrated_model, 3.0, &cfl_solver).unwrap();
+    assert!(
+        (snap_re.expected_portfolio_loss - snap_3y.expected_portfolio_loss).abs() < 1e-9,
+        "coupled CFL index EL mismatch"
+    );
+
+    // 9C. Dual<1> IFT sensitivity under active CFL freeze matches central FD & IftSystemSensitivity.
+    let m_d1 = MarkovLossSmileModel {
+        pool_size: true_model.pool_size,
+        spread_factor: SpreadFactorParams {
+            mean_reversion: Dual::<1>::from_value(true_model.spread_factor.mean_reversion),
+            volatility: Dual::<1>::from_value(true_model.spread_factor.volatility),
+            default_jump: Dual::<1>::from_value(true_model.spread_factor.default_jump),
+            initial_factor: Dual::<1>::from_value(true_model.spread_factor.initial_factor),
+            link: true_model.spread_factor.link,
+        },
+        downturn_lgd: DownturnLgdSpec::constant(Dual::<1>::from_value(0.40)),
+        slices: vec![LocalIntensitySlice {
+            maturity: 3.0,
+            rates_by_default_count: vec![Dual::<1>::from_value(0.015); n_pool],
+        }],
+    };
+    let q_d1: Vec<MarkovCdxOptionQuote<Dual<1>>> = quotes
+        .iter()
+        .enumerate()
+        .map(|(i, q)| MarkovCdxOptionQuote {
+            side: q.side,
+            strike_spread: Dual::from_value(q.strike_spread),
+            target_price: if i == 1 {
+                Dual::variable(q.target_price, 0)
+            } else {
+                Dual::from_value(q.target_price)
+            },
+            weight: Dual::from_value(q.weight),
+        })
+        .collect();
+    let rep_d1 = calibrate_markov_cdx_option_smile(
+        &m_d1,
+        expiry,
+        &payments,
+        &[],
+        Dual::from_value(100.0),
+        true,
+        true,
+        &q_d1,
+        &MarkovDiscountCurve::Flat {
+            rate: Dual::from_value(0.03),
+        },
+        None,
+        &sm_cfg,
+    )
+    .unwrap();
+    let h = 1e-5_f64;
+    let eval_bump = |dp: f64| {
+        let mut qb = quotes.clone();
+        qb[1].target_price += dp;
+        let r = calibrate_markov_cdx_option_smile(
+            &true_model,
+            expiry,
+            &payments,
+            &[],
+            100.0,
+            true,
+            true,
+            &qb,
+            &disc,
+            None,
+            &sm_cfg,
+        )
+        .unwrap();
+        (r.calibrated_volatility, r.calibrated_default_jump)
+    };
+    let (sp, jp) = eval_bump(h);
+    let (sm, jm) = eval_bump(-h);
+    let fd_sig = (sp - sm) / (2.0 * h);
+    let fd_jmp = (jp - jm) / (2.0 * h);
+    assert!(
+        (rep_d1.calibrated_volatility.d[0] - fd_sig).abs() < 1e-4 * fd_sig.abs().max(1.0),
+        "CFL IFT dsigma/dp1 mismatch: ad={:.6e} fd={fd_sig:.6e}",
+        rep_d1.calibrated_volatility.d[0]
+    );
+    assert!(
+        (rep_d1.calibrated_default_jump.d[0] - fd_jmp).abs() < 1e-4 * fd_jmp.abs().max(1.0),
+        "CFL IFT dgamma/dp1 mismatch: ad={:.6e} fd={fd_jmp:.6e}",
+        rep_d1.calibrated_default_jump.d[0]
+    );
+    let dphi_dq = rep_d1.ift_sensitivity.jacobian_dtheta_dq();
+    assert!(
+        (dphi_dq[(0, 1)] - rep_d1.calibrated_volatility.d[0]).abs()
+            < 1e-8 * dphi_dq[(0, 1)].abs().max(1.0),
+        "dphi_dq[0,1]={:.12e} ad={:.12e} diff={:.3e} cond={:.3e}",
+        dphi_dq[(0, 1)],
+        rep_d1.calibrated_volatility.d[0],
+        (dphi_dq[(0, 1)] - rep_d1.calibrated_volatility.d[0]).abs(),
+        rep_d1.jacobian_condition_number
+    );
+    assert!(
+        (dphi_dq[(1, 1)] - rep_d1.calibrated_default_jump.d[0]).abs()
+            < 1e-8 * dphi_dq[(1, 1)].abs().max(1.0),
+        "dphi_dq[1,1]={:.12e} ad={:.12e} diff={:.3e} cond={:.3e}",
+        dphi_dq[(1, 1)],
+        rep_d1.calibrated_default_jump.d[0],
+        (dphi_dq[(1, 1)] - rep_d1.calibrated_default_jump.d[0]).abs(),
+        rep_d1.jacobian_condition_number
+    );
+}
+
+// ============================================================================
+// Test 10: Slice Calibration Narrow Bounds & max_iterations Contract
+// ============================================================================
+
+#[test]
+fn test_10_slice_calibration_narrow_bounds_and_iteration_cap() {
+    let n_pool = 20usize;
+    let true_log_a = -4.5_f64;
+    let true_rate = true_log_a.exp();
+    let solver = MarkovLossSolverConfig {
+        x_grid_points: 11,
+        time_steps_per_year: 12,
+        ..Default::default()
+    };
+    let model = MarkovLossSmileModel {
+        pool_size: n_pool,
+        spread_factor: SpreadFactorParams {
+            mean_reversion: 0.4,
+            volatility: 0.30,
+            default_jump: 0.08,
+            initial_factor: 0.0,
+            link: SpreadFactorLink::Exponential,
+        },
+        downturn_lgd: DownturnLgdSpec::constant(0.40),
+        slices: vec![LocalIntensitySlice {
+            maturity: 3.0,
+            rates_by_default_count: vec![true_rate; n_pool],
+        }],
+    };
+    let snap = solve_markov_loss_distribution(&model, 3.0, &solver).unwrap();
+    let slice = MarkovEtlSliceTarget {
+        maturity: 3.0,
+        detachments: vec![0.05, 0.15],
+        base_expected_tranche_losses: vec![
+            snap.expected_base_tranche_loss(0.05),
+            snap.expected_base_tranche_loss(0.15),
+        ],
+        index_expected_loss: Some(snap.expected_portfolio_loss),
+    };
+    let base = MarkovLossBaseSpec {
+        pool_size: n_pool,
+        spread_factor: model.spread_factor,
+        downturn_lgd: model.downturn_lgd,
+    };
+
+    // 10A. max_iterations == 0 returns InvalidInput with zero tape leak.
+    {
+        let _guard = TapeScope::guard_with_capacity(65_536);
+        let sig_tv = TapeScope::with_active(|t| t.input(0.30));
+        let base_tv = MarkovLossBaseSpec {
+            pool_size: n_pool,
+            spread_factor: SpreadFactorParams {
+                mean_reversion: TapeVar::from_f64(0.4),
+                volatility: sig_tv,
+                default_jump: TapeVar::from_f64(0.08),
+                initial_factor: TapeVar::zero(),
+                link: SpreadFactorLink::Exponential,
+            },
+            downturn_lgd: DownturnLgdSpec::constant(TapeVar::from_f64(0.40)),
+        };
+        let slice_tv = MarkovEtlSliceTarget {
+            maturity: 3.0,
+            detachments: slice.detachments.clone(),
+            base_expected_tranche_losses: slice
+                .base_expected_tranche_losses
+                .iter()
+                .map(|&v| TapeVar::from_f64(v))
+                .collect(),
+            index_expected_loss: slice.index_expected_loss.map(TapeVar::from_f64),
+        };
+        let before = TapeScope::with_active(|t| t.len());
+        let err = calibrate_markov_local_contagion_slices(
+            &base_tv,
+            &[slice_tv],
+            &MarkovSliceCalibrationConfig {
+                solver: solver.clone(),
+                max_iterations: 0,
+                ..Default::default()
+            },
+        );
+        let after = TapeScope::with_active(|t| t.len());
+        assert!(matches!(err, Err(MarkovLossSmileError::InvalidInput(_))));
+        assert_eq!(before, after, "tape leak on max_iterations == 0");
+    }
+
+    // 10B. Caller max_iterations = 1 is respected (not silently bumped to 40).
+    let err_cap = calibrate_markov_local_contagion_slices(
+        &base,
+        std::slice::from_ref(&slice),
+        &MarkovSliceCalibrationConfig {
+            solver: solver.clone(),
+            max_iterations: 1,
+            residual_tol: 1e-13,
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(err_cap, Err(MarkovLossSmileError::ConvergenceFailure(_))),
+        "expected ConvergenceFailure with max_iterations = 1, got {err_cap:?}"
+    );
+
+    // 10C. Narrow log_rate_bounds (width < 1.0) never panic and converge accurately.
+    for &(lo_b, hi_b) in &[(-5.0, -4.2), (-4.65, -4.35)] {
+        let rep = calibrate_markov_local_contagion_slices(
+            &base,
+            std::slice::from_ref(&slice),
+            &MarkovSliceCalibrationConfig {
+                solver: solver.clone(),
+                log_rate_bounds: (lo_b, hi_b),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            rep.max_abs_error < 1e-10,
+            "narrow bounds ({lo_b}, {hi_b}) max_abs_error = {:.3e}",
+            rep.max_abs_error
+        );
+        for &th in &rep.knot_log_intensities[0] {
+            assert!(
+                (th - true_log_a).abs() < 1e-7,
+                "narrow bounds ({lo_b}, {hi_b}) recovered theta={th} vs {true_log_a}"
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Test 11: Spatial C^2 Floor Primal/AD Parity & Endpoint Jump/X0 Derivatives
+// ============================================================================
+
+#[test]
+fn test_11_spatial_c2_floor_primal_ad_parity_and_boundary_jump_derivative() {
+    let n_pool = 12usize;
+    let solver = MarkovLossSolverConfig {
+        x_grid_points: 11,
+        time_steps_per_year: 12,
+        integrator: MarkovTimeIntegrator::LawsonSwayneDirk2,
+        positivity_cfl_cap: None,
+        ..Default::default()
+    };
+    let make_small_model = |sig: f64, jmp: f64| MarkovLossSmileModel {
+        pool_size: n_pool,
+        spread_factor: SpreadFactorParams {
+            mean_reversion: 0.80,
+            volatility: sig,
+            default_jump: jmp,
+            initial_factor: 0.15,
+            link: SpreadFactorLink::Exponential,
+        },
+        downturn_lgd: DownturnLgdSpec::constant(0.40),
+        slices: vec![LocalIntensitySlice {
+            maturity: 2.0,
+            rates_by_default_count: vec![0.025; n_pool],
+        }],
+    };
+    let eval_f64 = |sig: f64, jmp: f64| {
+        solve_markov_loss_distribution(&make_small_model(sig, jmp), 2.0, &solver)
+            .unwrap()
+            .expected_portfolio_loss
+    };
+
+    // 11A. At (sigma_X, gamma_J) = (0.0, 0.0) with kappa_X * X_0 != 0, primal matches identically
+    //      across f64, Dual, Dual2, and TapeVar.
+    let v0_f64 = eval_f64(0.0, 0.0);
+    let m0_d2 = MarkovLossSmileModel {
+        pool_size: n_pool,
+        spread_factor: SpreadFactorParams {
+            mean_reversion: Dual2::<2>::from_value(0.80),
+            volatility: Dual2::<2>::variable(0.0, 0),
+            default_jump: Dual2::<2>::variable(0.0, 1),
+            initial_factor: Dual2::<2>::from_value(0.15),
+            link: SpreadFactorLink::Exponential,
+        },
+        downturn_lgd: DownturnLgdSpec::constant(Dual2::<2>::from_value(0.40)),
+        slices: vec![LocalIntensitySlice {
+            maturity: 2.0,
+            rates_by_default_count: vec![Dual2::<2>::from_value(0.025); n_pool],
+        }],
+    };
+    let v0_d2 = solve_markov_loss_distribution(&m0_d2, 2.0, &solver)
+        .unwrap()
+        .expected_portfolio_loss;
+    assert!(
+        (v0_d2.val() - v0_f64).abs() < 1e-14,
+        "Dual2 primal diverged from f64 at (0, 0): ad={:.12e} vs f64={:.12e}",
+        v0_d2.val(),
+        v0_f64
+    );
+    {
+        let _guard = TapeScope::guard_with_capacity(524_288);
+        let (s_tv, j_tv) = TapeScope::with_active(|t| (t.input(0.0), t.input(0.0)));
+        let m0_tv = MarkovLossSmileModel {
+            pool_size: n_pool,
+            spread_factor: SpreadFactorParams {
+                mean_reversion: TapeVar::from_f64(0.80),
+                volatility: s_tv,
+                default_jump: j_tv,
+                initial_factor: TapeVar::from_f64(0.15),
+                link: SpreadFactorLink::Exponential,
+            },
+            downturn_lgd: DownturnLgdSpec::constant(TapeVar::from_f64(0.40)),
+            slices: vec![LocalIntensitySlice {
+                maturity: 2.0,
+                rates_by_default_count: vec![TapeVar::from_f64(0.025); n_pool],
+            }],
+        };
+        let v0_tv = solve_markov_loss_distribution(&m0_tv, 2.0, &solver)
+            .unwrap()
+            .expected_portfolio_loss;
+        assert!((v0_tv.val() - v0_f64).abs() < 1e-14);
+        let g = TapeScope::gradient_from(v0_tv);
+        assert!((g.gradient(s_tv) - v0_d2.d1[0]).abs() < 1e-12);
+        assert!((g.gradient(j_tv) - v0_d2.d1[1]).abs() < 1e-12);
+    }
+
+    // 11B. Interior of C^2 floor region (half_raw < 1e-3): Dual2 1st & 2nd derivatives match FD.
+    let (sig_s, jmp_s) = (4e-5_f64, 2e-5_f64);
+    let m_small_d2 = MarkovLossSmileModel {
+        pool_size: n_pool,
+        spread_factor: SpreadFactorParams {
+            mean_reversion: Dual2::<2>::from_value(0.80),
+            volatility: Dual2::<2>::variable(sig_s, 0),
+            default_jump: Dual2::<2>::variable(jmp_s, 1),
+            initial_factor: Dual2::<2>::from_value(0.15),
+            link: SpreadFactorLink::Exponential,
+        },
+        downturn_lgd: DownturnLgdSpec::constant(Dual2::<2>::from_value(0.40)),
+        slices: vec![LocalIntensitySlice {
+            maturity: 2.0,
+            rates_by_default_count: vec![Dual2::<2>::from_value(0.025); n_pool],
+        }],
+    };
+    let vs_d2 = solve_markov_loss_distribution(&m_small_d2, 2.0, &solver)
+        .unwrap()
+        .expected_portfolio_loss;
+    let vs_f64 = eval_f64(sig_s, jmp_s);
+    assert!((vs_d2.val() - vs_f64).abs() < 1e-14);
+    let hs = 1e-7_f64;
+    let fd_dsig = (eval_f64(sig_s + hs, jmp_s) - eval_f64(sig_s - hs, jmp_s)) / (2.0 * hs);
+    let fd_djmp = (eval_f64(sig_s, jmp_s + hs) - eval_f64(sig_s, jmp_s - hs)) / (2.0 * hs);
+    let fd_d2sig =
+        (eval_f64(sig_s + hs, jmp_s) - 2.0 * vs_f64 + eval_f64(sig_s - hs, jmp_s)) / (hs * hs);
+    let fd_d2jmp =
+        (eval_f64(sig_s, jmp_s + hs) - 2.0 * vs_f64 + eval_f64(sig_s, jmp_s - hs)) / (hs * hs);
+    assert!(
+        (vs_d2.d1[0] - fd_dsig).abs() < 1e-6 * fd_dsig.abs().max(1e-3),
+        "C^2 floor d1[sigma] mismatch: ad={:.8e} fd={fd_dsig:.8e}",
+        vs_d2.d1[0]
+    );
+    assert!(
+        (vs_d2.d1[1] - fd_djmp).abs() < 1e-6 * fd_djmp.abs().max(1e-3),
+        "C^2 floor d1[jump] mismatch: ad={:.8e} fd={fd_djmp:.8e}",
+        vs_d2.d1[1]
+    );
+    assert!(
+        (vs_d2.d2[0][0] - fd_d2sig).abs() < 1e-3 * fd_d2sig.abs().max(1.0),
+        "C^2 floor d2[sigma,sigma] mismatch: ad={:.8e} fd={fd_d2sig:.8e}",
+        vs_d2.d2[0][0]
+    );
+    assert!(
+        (vs_d2.d2[1][1] - fd_d2jmp).abs() < 1e-3 * fd_d2jmp.abs().max(1.0),
+        "C^2 floor d2[jump,jump] mismatch: ad={:.8e} fd={fd_d2jmp:.8e}",
+        vs_d2.d2[1][1]
+    );
+
+    // 11C. Preserved right-derivative d/d(gamma_J) at gamma_J = 0^+ when mass sits at j = 0,
+    //      plus endpoint d/d(X_0) derivatives at both x_bounds endpoints.
+    let bounded_cfg = MarkovLossSolverConfig {
+        x_grid_points: 11,
+        x_bounds: Some((-1.0, 1.0)),
+        time_steps_per_year: 12,
+        integrator: MarkovTimeIntegrator::LawsonSwayneDirk2,
+        positivity_cfl_cap: None,
+        ..Default::default()
+    };
+    let eval_bounded = |x0: f64, jmp: f64| {
+        let m = MarkovLossSmileModel {
+            pool_size: n_pool,
+            spread_factor: SpreadFactorParams {
+                mean_reversion: 0.0,
+                volatility: 0.0,
+                default_jump: jmp,
+                initial_factor: x0,
+                link: SpreadFactorLink::Exponential,
+            },
+            downturn_lgd: DownturnLgdSpec::constant(0.40),
+            slices: vec![LocalIntensitySlice {
+                maturity: 2.0,
+                rates_by_default_count: vec![0.05; n_pool],
+            }],
+        };
+        solve_markov_loss_distribution(&m, 2.0, &bounded_cfg)
+            .unwrap()
+            .expected_portfolio_loss
+    };
+    let m_j0 = MarkovLossSmileModel {
+        pool_size: n_pool,
+        spread_factor: SpreadFactorParams {
+            mean_reversion: Dual::<1>::from_value(0.0),
+            volatility: Dual::<1>::from_value(0.0),
+            default_jump: Dual::<1>::variable(0.0, 0),
+            initial_factor: Dual::<1>::from_value(-1.0),
+            link: SpreadFactorLink::Exponential,
+        },
+        downturn_lgd: DownturnLgdSpec::constant(Dual::<1>::from_value(0.40)),
+        slices: vec![LocalIntensitySlice {
+            maturity: 2.0,
+            rates_by_default_count: vec![Dual::<1>::from_value(0.05); n_pool],
+        }],
+    };
+    let loss_j0 = solve_markov_loss_distribution(&m_j0, 2.0, &bounded_cfg)
+        .unwrap()
+        .expected_portfolio_loss;
+    let hj = 1e-6_f64;
+    let fd_jmp_right = (eval_bounded(-1.0, hj) - eval_bounded(-1.0, 0.0)) / hj;
+    assert!(
+        loss_j0.d[0] > 1e-4 && (loss_j0.d[0] - fd_jmp_right).abs() < 1e-4 * fd_jmp_right,
+        "j=0 right-derivative d/d(gamma_J) at 0^+ mismatch: ad={:.8e} fd={fd_jmp_right:.8e}",
+        loss_j0.d[0]
+    );
+
+    for &(x0_end, sign) in &[(-1.0_f64, 1.0_f64), (1.0_f64, -1.0_f64)] {
+        let m_x0 = MarkovLossSmileModel {
+            pool_size: n_pool,
+            spread_factor: SpreadFactorParams {
+                mean_reversion: Dual::<1>::from_value(0.0),
+                volatility: Dual::<1>::from_value(0.0),
+                default_jump: Dual::<1>::from_value(0.0),
+                initial_factor: Dual::<1>::variable(x0_end, 0),
+                link: SpreadFactorLink::Exponential,
+            },
+            downturn_lgd: DownturnLgdSpec::constant(Dual::<1>::from_value(0.40)),
+            slices: vec![LocalIntensitySlice {
+                maturity: 2.0,
+                rates_by_default_count: vec![Dual::<1>::from_value(0.05); n_pool],
+            }],
+        };
+        let loss_x0 = solve_markov_loss_distribution(&m_x0, 2.0, &bounded_cfg)
+            .unwrap()
+            .expected_portfolio_loss;
+        let fd_x0 = sign * (eval_bounded(x0_end + sign * hj, 0.0) - eval_bounded(x0_end, 0.0)) / hj;
+        assert!(
+            loss_x0.d[0] > 1e-4 && (loss_x0.d[0] - fd_x0).abs() < 1e-4 * fd_x0,
+            "x_bounds endpoint X_0={x0_end} d/d(X_0) mismatch: ad={:.8e} fd={fd_x0:.8e}",
+            loss_x0.d[0]
+        );
+    }
+}
+
+// ============================================================================
+// Test 12: MarkovEtlSliceTarget Constructors Rollback & Validation
+// ============================================================================
+
+#[test]
+fn test_12_etl_slice_target_constructors_rollback_and_validation() {
+    let _guard = TapeScope::guard_with_capacity(262_144);
+    let (e1_tv, e2_tv, el_tv) =
+        TapeScope::with_active(|t| (t.input(0.012), t.input(0.008), t.input(0.030)));
+
+    let assert_zero_leak = |label: &str, f: &dyn Fn() -> bool| {
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(f(), "expected InvalidInput for case: {label}");
+        let after = TapeScope::with_active(|t| t.len());
+        assert_eq!(
+            before, after,
+            "tape leak on '{label}': before={before} after={after}"
+        );
+    };
+
+    // 12A. from_mezzanine_tranches validation and rollback after active acc += etl.
+    assert_zero_leak("from_mezzanine_tranches maturity <= 0", &|| {
+        matches!(
+            MarkovEtlSliceTarget::from_mezzanine_tranches(0.0, &[(0.0, 0.05, e1_tv)], None),
+            Err(MarkovLossSmileError::InvalidInput(_))
+        )
+    });
+    assert_zero_leak(
+        "from_mezzanine_tranches failure on 2nd tranche rolls back 1st",
+        &|| {
+            matches!(
+                MarkovEtlSliceTarget::from_mezzanine_tranches(
+                    3.0,
+                    &[(0.0, 0.05, e1_tv), (0.05, 0.15, TapeVar::from_f64(-0.001))],
+                    None,
+                ),
+                Err(MarkovLossSmileError::InvalidInput(_))
+            )
+        },
+    );
+    assert_zero_leak(
+        "from_mezzanine_tranches index_expected_loss <= top base ETL",
+        &|| {
+            matches!(
+                MarkovEtlSliceTarget::from_mezzanine_tranches(
+                    3.0,
+                    &[(0.0, 0.05, e1_tv), (0.05, 0.15, e2_tv)],
+                    Some(TapeVar::from_f64(0.015)),
+                ),
+                Err(MarkovLossSmileError::InvalidInput(_))
+            )
+        },
+    );
+    assert_zero_leak(
+        "from_mezzanine_tranches non-finite index_expected_loss",
+        &|| {
+            matches!(
+                MarkovEtlSliceTarget::from_mezzanine_tranches(
+                    3.0,
+                    &[(0.0, 0.05, e1_tv)],
+                    Some(TapeVar::from_f64(f64::NAN)),
+                ),
+                Err(MarkovLossSmileError::InvalidInput(_))
+            )
+        },
+    );
+    let ok_slice = MarkovEtlSliceTarget::from_mezzanine_tranches(
+        3.0,
+        &[(0.0, 0.05, e1_tv), (0.05, 0.15, e2_tv)],
+        Some(el_tv),
+    )
+    .unwrap();
+    let g = TapeScope::gradient_from(ok_slice.base_expected_tranche_losses[1]);
+    assert!((g.gradient(e1_tv) - 1.0).abs() < 1e-14);
+    assert!((g.gradient(e2_tv) - 1.0).abs() < 1e-14);
+
+    // 12B. from_arbitrage_free_etl_surface validation and rollback after spline TapeVar eval.
+    let (y1, y2, y3) = TapeScope::with_active(|t| (t.input(0.018), t.input(0.032), t.input(0.042)));
+    let spline = ql_credit::MonotoneConcaveHermiteSpline::try_new(
+        vec![0.0, 0.05, 0.15, 0.60],
+        vec![TapeVar::zero(), y1, y2, y3],
+    )
+    .unwrap();
+    let active_surf = ql_credit::ArbitrageFreeEtlSurface {
+        detachments: vec![0.05, 0.15],
+        base_correlations: vec![TapeVar::from_f64(0.25), TapeVar::from_f64(0.40)],
+        base_expected_tranche_losses: vec![y1, y2],
+        secant_slopes: vec![y1 / 0.05, (y2 - y1) / 0.10],
+        index_expected_loss: y3,
+        max_loss_fraction: TapeVar::from_f64(0.60),
+        maturity: 3.0,
+        payment_times: vec![1.0, 2.0, 3.0],
+        accrual_fractions: vec![1.0, 1.0, 1.0],
+        settles_accrual: true,
+        etl_spline: spline,
+    };
+    assert_zero_leak("from_arbitrage_free_etl_surface maturity <= 0", &|| {
+        let mut bad = active_surf.clone();
+        bad.maturity = 0.0;
+        matches!(
+            MarkovEtlSliceTarget::from_arbitrage_free_etl_surface(&bad, &[0.05, 0.10], true),
+            Err(MarkovLossSmileError::InvalidInput(_))
+        )
+    });
+    assert_zero_leak(
+        "from_arbitrage_free_etl_surface index EL <= top base rolls back spline",
+        &|| {
+            let mut bad = active_surf.clone();
+            bad.index_expected_loss = TapeVar::from_f64(1e-9);
+            matches!(
+                MarkovEtlSliceTarget::from_arbitrage_free_etl_surface(&bad, &[0.05, 0.10], true),
+                Err(MarkovLossSmileError::InvalidInput(_))
+            )
+        },
+    );
+    let ok_surf =
+        MarkovEtlSliceTarget::from_arbitrage_free_etl_surface(&active_surf, &[0.05, 0.10], true)
+            .unwrap();
+    assert_eq!(ok_surf.base_expected_tranche_losses.len(), 2);
+    assert!(ok_surf.base_expected_tranche_losses[1].has_nonzero_derivative_lanes());
+}
+
+// ============================================================================
+// Test 13: Bermudan Alignment, Small Horizons, Smile Config Validation & MC OU Decay
+// ============================================================================
+
+#[test]
+fn test_13_bermudan_alignment_small_horizons_config_validation_and_mc_ou_decay() {
+    let model = rich_2d_model(16);
+    let disc = MarkovDiscountCurve::Flat { rate: 0.03 };
+    let cfg = MarkovLossSolverConfig {
+        x_grid_points: 11,
+        time_steps_per_year: 12,
+        ..Default::default()
+    };
+
+    // 13A. Bermudan tranche swaption requires exercise dates aligned within 1e-12 to period boundaries.
+    let make_swaption = |ex: Vec<f64>, pay: Vec<f64>| MarkovTrancheSwaptionSpec {
+        side: MarkovOptionSide::Payer,
+        notional: 100.0,
+        attachment: 0.03,
+        detachment: 0.10,
+        forward_convention: ForwardTrancheConvention::SpotAttachmentForwardWindow,
+        exercise_times: ex,
+        payment_times: pay,
+        accrual_fractions: Vec::new(),
+        strike_spread: 0.02,
+        strike_upfront_fraction: 0.0,
+        settles_accrual: true,
+    };
+    // Mid-coupon exercise before first payment (0.75 inside (0.5, 1.0)).
+    assert!(matches!(
+        price_markov_tranche_swaption(
+            &model,
+            &make_swaption(vec![0.5, 0.75], vec![1.0, 1.5, 2.0]),
+            &disc,
+            &cfg
+        ),
+        Err(MarkovLossSmileError::InvalidInput(_))
+    ));
+    // 5e-10-offset exercise knot near payment boundary.
+    assert!(matches!(
+        price_markov_tranche_swaption(
+            &model,
+            &make_swaption(vec![1.0 - 5e-10], vec![0.5, 1.0, 1.5, 2.0]),
+            &disc,
+            &cfg
+        ),
+        Err(MarkovLossSmileError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        price_markov_tranche_swaption(
+            &model,
+            &make_swaption(vec![0.5, 1.0 - 5e-10], vec![1.0, 1.5, 2.0]),
+            &disc,
+            &cfg
+        ),
+        Err(MarkovLossSmileError::InvalidInput(_))
+    ));
+    // Cleanly aligned Bermudan succeeds.
+    let berm = price_markov_tranche_swaption(
+        &model,
+        &make_swaption(vec![0.5, 1.0, 1.5], vec![1.0, 1.5, 2.0]),
+        &disc,
+        &cfg,
+    )
+    .unwrap();
+    assert!(berm.npv.is_finite() && berm.npv > 0.0);
+
+    // 13B. Small horizons (1e-13) and nearest-knot selection (expiry = 5e-12 in (1e-12, 1e-11]).
+    let snap_tiny = solve_markov_loss_distribution(&model, 1e-13, &cfg).unwrap();
+    assert!((snap_tiny.total_mass - 1.0).abs() < 1e-14);
+    let snaps_multi =
+        solve_markov_loss_distributions_at_times(&model, &[1e-13, 1.0], &cfg).unwrap();
+    let snap_1y = solve_markov_loss_distribution(&model, 1.0, &cfg).unwrap();
+    assert_eq!(snaps_multi.len(), 2);
+    assert!((snaps_multi[0].time - 1e-13).abs() < 1e-20);
+    assert!(
+        (snaps_multi[1].expected_portfolio_loss - snap_1y.expected_portfolio_loss).abs() < 1e-14
+    );
+
+    let (_, cum_losses) = model.downturn_lgd.loss_schedule(model.pool_size);
+    let mut payoff = Vec::with_capacity((model.pool_size + 1) * cfg.x_grid_points);
+    for &ln in &cum_losses {
+        for _ in 0..cfg.x_grid_points {
+            payoff.push(ln);
+        }
+    }
+    let bwd_tiny = evaluate_markov_backward_terminal(&model, &disc, 1e-13, &payoff, &cfg).unwrap();
+    assert!(bwd_tiny.tower_law_error < 1e-13);
+    assert!(
+        bwd_tiny.value_at_zero > 0.0,
+        "expected non-zero 1-step loss expectation over [0, 1e-13], got {}",
+        bwd_tiny.value_at_zero
+    );
+
+    let tiny_expiry = 5e-12_f64;
+    let tiny_smile = price_markov_cdx_option_smile(
+        &model,
+        &MarkovCdxOptionSmileSpec {
+            expiry: tiny_expiry,
+            payment_times: vec![0.5, 1.0],
+            accrual_fractions: Vec::new(),
+            strikes: vec![0.01],
+            notional: 100.0,
+            include_fep: true,
+            settles_accrual: true,
+        },
+        &disc,
+        &cfg,
+    )
+    .unwrap();
+    assert!(
+        tiny_smile.points[0].tower_law_error < 1e-12,
+        "tiny expiry CDX smile tower error {:.3e}",
+        tiny_smile.points[0].tower_law_error
+    );
+    let tiny_swpt = price_markov_tranche_swaption(
+        &model,
+        &make_swaption(vec![tiny_expiry], vec![0.5, 1.0]),
+        &disc,
+        &cfg,
+    )
+    .unwrap();
+    assert!(tiny_swpt.tower_law_error.unwrap() < 1e-12);
+
+    // 13C. MarkovSmileCalibrationConfig validation (step_tol, initial_lm_damping, jump_bounds).
+    let base_smile = price_markov_cdx_option_smile(
+        &model,
+        &MarkovCdxOptionSmileSpec {
+            expiry: 1.0,
+            payment_times: vec![1.5, 2.0],
+            accrual_fractions: Vec::new(),
+            strikes: vec![0.008, 0.015],
+            notional: 100.0,
+            include_fep: true,
+            settles_accrual: true,
+        },
+        &disc,
+        &cfg,
+    )
+    .unwrap();
+    let q2 = vec![
+        MarkovCdxOptionQuote {
+            side: MarkovOptionSide::Receiver,
+            strike_spread: 0.008,
+            target_price: base_smile.points[0].receiver_price,
+            weight: 1.0,
+        },
+        MarkovCdxOptionQuote {
+            side: MarkovOptionSide::Payer,
+            strike_spread: 0.015,
+            target_price: base_smile.points[1].payer_price,
+            weight: 1.0,
+        },
+    ];
+    let base_sm_cfg = MarkovSmileCalibrationConfig {
+        slice_cfg: MarkovSliceCalibrationConfig {
+            solver: cfg.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let bad_cfgs = [
+        MarkovSmileCalibrationConfig {
+            step_tol: -1e-6,
+            ..base_sm_cfg.clone()
+        },
+        MarkovSmileCalibrationConfig {
+            step_tol: f64::NAN,
+            ..base_sm_cfg.clone()
+        },
+        MarkovSmileCalibrationConfig {
+            initial_lm_damping: 0.0,
+            ..base_sm_cfg.clone()
+        },
+        MarkovSmileCalibrationConfig {
+            initial_lm_damping: f64::INFINITY,
+            ..base_sm_cfg.clone()
+        },
+        MarkovSmileCalibrationConfig {
+            calibrate_jump: true,
+            jump_bounds: (0.14, 0.14),
+            ..base_sm_cfg.clone()
+        },
+    ];
+    for (idx, bad) in bad_cfgs.iter().enumerate() {
+        let r = calibrate_markov_cdx_option_smile(
+            &model,
+            1.0,
+            &[1.5, 2.0],
+            &[],
+            100.0,
+            true,
+            true,
+            &q2,
+            &disc,
+            None,
+            bad,
+        );
+        assert!(
+            matches!(r, Err(MarkovLossSmileError::InvalidInput(_))),
+            "bad smile config case {idx} should fail with InvalidInput, got {r:?}"
+        );
+    }
+    // Zero-width jump_bounds + step_tol == 0.0 is valid when calibrate_jump == false.
+    let ok_1d = calibrate_markov_cdx_option_smile(
+        &model,
+        1.0,
+        &[1.5, 2.0],
+        &[],
+        100.0,
+        true,
+        true,
+        &q2[1..],
+        &disc,
+        None,
+        &MarkovSmileCalibrationConfig {
+            calibrate_jump: false,
+            jump_bounds: (0.0, 0.0),
+            step_tol: 0.0,
+            ..base_sm_cfg
+        },
+    )
+    .unwrap();
+    assert!((ok_1d.calibrated_volatility - model.spread_factor.volatility).abs() < 1e-8);
+
+    // 13D. ContinuousJumpDiffusion MC intra-step OU decay matches exact Duhamel analytical E[X_T]
+    //      even on a single coarse macro-step (time_steps_per_year = 1, dt = 1.0).
+    let (n_ou, lam_ou, kappa_ou, gamma_ou, t_ou) = (20usize, 0.05_f64, 2.0_f64, 0.5_f64, 1.0_f64);
+    let ou_model = MarkovLossSmileModel {
+        pool_size: n_ou,
+        spread_factor: SpreadFactorParams {
+            mean_reversion: kappa_ou,
+            volatility: 0.0,
+            default_jump: gamma_ou,
+            initial_factor: 0.0,
+            link: SpreadFactorLink::ScaledExponential { beta_x: 1e-12 },
+        },
+        downturn_lgd: DownturnLgdSpec::constant(0.40),
+        slices: vec![LocalIntensitySlice {
+            maturity: t_ou,
+            rates_by_default_count: vec![lam_ou; n_ou],
+        }],
+    };
+    let mc_ou = simulate_markov_loss_mc(
+        &ou_model,
+        &MarkovMcConfig {
+            mode: MarkovMcMode::ContinuousJumpDiffusion {
+                time_steps_per_year: 1,
+            },
+            num_paths: 100_000,
+            seed: 987_654,
+            horizon: t_ou,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let exact_ex =
+        (n_ou as f64) * gamma_ou * lam_ou * ((-lam_ou * t_ou).exp() - (-kappa_ou * t_ou).exp())
+            / (kappa_ou - lam_ou);
+    assert!(
+        (mc_ou.mean_spread_factor - exact_ex).abs() < 4.0 * mc_ou.se_spread_factor,
+        "MC ContinuousJumpDiffusion OU jump decay mismatch: mc={:.6} +/- {:.6} vs exact={:.6}",
+        mc_ou.mean_spread_factor,
+        mc_ou.se_spread_factor,
+        exact_ex
+    );
+}

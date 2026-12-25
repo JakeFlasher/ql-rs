@@ -239,7 +239,7 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
 
     #[inline]
     pub(crate) fn time_scale(&self, t: T) -> T {
-        if t.val() <= 0.0 {
+        if t.val() <= 0.0 && !t.has_nonzero_derivative_lanes() {
             T::zero()
         } else {
             t.pow(self.gamma)
@@ -288,7 +288,7 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
     pub fn martingale_drift_omega(&self, expiry: T) -> Result<T, TimeChangedSatoError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.validate_at_expiry(expiry)?;
-            if expiry.val() == 0.0 {
+            if expiry.val() == 0.0 && !expiry.has_nonzero_derivative_lanes() {
                 return Ok(T::zero());
             }
             let omega = -self
@@ -323,7 +323,7 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
                     "Sato log-CF inputs must be finite",
                 ));
             }
-            if expiry.val() == 0.0 {
+            if expiry.val() == 0.0 && !expiry.has_nonzero_derivative_lanes() {
                 return Ok((T::zero(), T::zero()));
             }
             let s = self.time_scale(expiry);
@@ -331,7 +331,7 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
                 && self
                     .base
                     .exponential_moment_is_finite(eta.val() * s.val())?
-                    == Some(false)
+                    != Some(true)
             {
                 return Err(TimeChangedSatoError::MomentStripViolated(
                     "shifted Sato contour eta * T^gamma lies outside base moment strip",
@@ -392,20 +392,24 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
                 ));
             }
             self.validate_at_expiry(t_end)?;
-            if t_end.val() == t_start.val() {
+            if t_end.val() == t_start.val()
+                && !t_start.has_nonzero_derivative_lanes()
+                && !t_end.has_nonzero_derivative_lanes()
+            {
                 return Ok((T::zero(), T::zero()));
             }
             let s_end = self.time_scale(t_end);
             let omega_end = -self.base.char_exponent_shifted(T::zero(), s_end).0;
             let (psi_end_re, psi_end_im) = self.base.char_exponent(s_end * u);
-            let (omega_start, psi_start_re, psi_start_im) = if t_start.val() == 0.0 {
-                (T::zero(), T::zero(), T::zero())
-            } else {
-                let s_start = self.time_scale(t_start);
-                let om0 = -self.base.char_exponent_shifted(T::zero(), s_start).0;
-                let (p0r, p0i) = self.base.char_exponent(s_start * u);
-                (om0, p0r, p0i)
-            };
+            let (omega_start, psi_start_re, psi_start_im) =
+                if t_start.val() == 0.0 && !t_start.has_nonzero_derivative_lanes() {
+                    (T::zero(), T::zero(), T::zero())
+                } else {
+                    let s_start = self.time_scale(t_start);
+                    let om0 = -self.base.char_exponent_shifted(T::zero(), s_start).0;
+                    let (p0r, p0i) = self.base.char_exponent(s_start * u);
+                    (om0, p0r, p0i)
+                };
             let drift = (rate - div_yield) * (t_end - t_start) + (omega_end - omega_start);
             let (re, im) = (
                 psi_end_re - psi_start_re,
@@ -455,7 +459,7 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
                     "rate and div_yield must be finite",
                 ));
             }
-            if expiry.val() == 0.0 {
+            if expiry.val() == 0.0 && !expiry.has_nonzero_derivative_lanes() {
                 return Ok((T::zero(), T::zero(), T::zero(), T::zero()));
             }
             let (k1, k2, k3, k4) = levy_unit_raw_cumulants(&self.base)?;
@@ -500,7 +504,7 @@ impl<T: Real, L: LevyModel<T>> SatoProcess<T, L> {
                 ));
             }
             let (e1, e2, e3, e4) = self.cumulants(rate, div_yield, t_end)?;
-            if t_start.val() == 0.0 {
+            if t_start.val() == 0.0 && !t_start.has_nonzero_derivative_lanes() {
                 return Ok((e1, e2, e3, e4));
             }
             let (s1, s2, s3, s4) = self.cumulants(rate, div_yield, t_start)?;
@@ -662,11 +666,13 @@ pub(crate) fn cos_coeff_put<T: Real>(a: T, b: T, n: usize, om: T) -> T {
 pub(crate) fn cos_price_strip_from_cf<T: Real, F>(
     spot: T,
     strikes: &[T],
+    option_type: OptionType,
+    option_types: Option<&[OptionType]>,
     rate: T,
     div_yield: T,
     expiry: T,
-    option_type: OptionType,
     cumulants: (T, T, T),
+    gaussian_diffusion_vol: Option<T>,
     cfg: &MomentCertifiedCosConfig,
     cf_eval: F,
 ) -> Result<MomentCertifiedCosReport<T>, TimeChangedSatoError>
@@ -679,9 +685,10 @@ where
         .any(|x| !x.all_lanes_finite())
         || spot.val() <= 0.0
         || expiry.val() < 0.0
+        || option_types.is_some_and(|ots| ots.len() != strikes.len())
     {
         return Err(TimeChangedSatoError::InvalidInput(
-            "COS requires finite inputs, spot > 0, and expiry >= 0",
+            "COS requires finite inputs, spot > 0, expiry >= 0, and matching option_types length",
         ));
     }
     for &k in strikes {
@@ -705,9 +712,15 @@ where
             bounds: zero_bounds,
         });
     }
+    let ot_at = |idx: usize| option_types.map_or(option_type, |ots| ots[idx]);
     if expiry.val() == 0.0 {
+        let prices = strikes
+            .iter()
+            .enumerate()
+            .map(|(idx, &k)| crate::intrinsic_value(spot, k, ot_at(idx)))
+            .collect();
         return Ok(MomentCertifiedCosReport {
-            prices: crate::intrinsic_strip(spot, strikes, option_type),
+            prices,
             bounds: zero_bounds,
         });
     }
@@ -716,16 +729,35 @@ where
         return Err(TimeChangedSatoError::InvalidModel("invalid COS cumulants"));
     }
     if c2.val() <= 1e-18 {
+        let sigma = gaussian_diffusion_vol.unwrap_or(T::zero());
+        let prices = if let Some(ots) = option_types {
+            let fwd = spot * ((rate - div_yield) * expiry).exp();
+            let df_r = (-rate * expiry).exp();
+            if !fwd.all_lanes_finite()
+                || !df_r.all_lanes_finite()
+                || !sigma.all_lanes_finite()
+                || sigma.val() < 0.0
+            {
+                return Err(TimeChangedSatoError::InvalidInput(
+                    "invalid zero-variance COS inputs",
+                ));
+            }
+            let mut out = Vec::with_capacity(strikes.len());
+            for (&k, &ot) in strikes.iter().zip(ots.iter()) {
+                let p = ql_vol::black76_price(fwd, k, sigma, expiry, df_r, ot.is_call());
+                if !p.all_lanes_finite() {
+                    return Err(TimeChangedSatoError::NumericalFailure(
+                        "non-finite zero-variance COS price",
+                    ));
+                }
+                out.push(p);
+            }
+            out
+        } else {
+            crate::fft::gaussian_strip(spot, strikes, rate, div_yield, expiry, option_type, sigma)?
+        };
         return Ok(MomentCertifiedCosReport {
-            prices: crate::fft::gaussian_strip(
-                spot,
-                strikes,
-                rate,
-                div_yield,
-                expiry,
-                option_type,
-                T::zero(),
-            )?,
+            prices,
             bounds: zero_bounds,
         });
     }
@@ -781,7 +813,7 @@ where
     let df_r = (-rate * expiry).exp();
     let spot_df_q = spot * (-div_yield * expiry).exp();
     let mut prices = Vec::with_capacity(strikes.len());
-    for &k in strikes {
+    for (idx, &k) in strikes.iter().enumerate() {
         let x0 = (spot / k).ln();
         let delta = T::from_f64(std::f64::consts::PI) * (x0 - a) / w;
         let (d_re, d_im) = (delta.cos(), delta.sin());
@@ -801,7 +833,7 @@ where
             sum += cr * ph_re - ci * ph_im;
         }
         let put = k * df_r * sum;
-        let price = if option_type.is_call() {
+        let price = if ot_at(idx).is_call() {
             put + spot_df_q - k * df_r
         } else {
             put
@@ -853,6 +885,13 @@ where
             "invalid SIMD COS inputs",
         ));
     }
+    for &k in strikes {
+        if !k.is_finite() || k <= 0.0 {
+            return Err(TimeChangedSatoError::InvalidInput(
+                "strikes must be finite and positive",
+            ));
+        }
+    }
     let zero_bounds = MomentCertifiedCosBounds {
         lower_a: 0.0,
         upper_b: 0.0,
@@ -873,24 +912,44 @@ where
         return Ok((prices, zero_bounds));
     }
     let (c1, c2, c4) = cumulants;
-    if ![c1, c2, c4].iter().all(|x| x.is_finite()) || c2 <= 1e-18 {
+    if ![c1, c2, c4].iter().all(|x| x.is_finite()) || c2 < 0.0 {
         return Err(TimeChangedSatoError::InvalidModel(
             "invalid SIMD COS cumulants",
         ));
     }
+    if c2 <= 1e-18 {
+        let fwd = spot * ((rate - div_yield) * expiry).exp();
+        let df_r = (-rate * expiry).exp();
+        if !fwd.is_finite() || !df_r.is_finite() {
+            return Err(TimeChangedSatoError::NumericalFailure(
+                "non-finite zero-variance SIMD COS forward or discount",
+            ));
+        }
+        let mut prices = Vec::with_capacity(strikes.len());
+        for (&k, &ot) in strikes.iter().zip(option_types.iter()) {
+            let p = ql_vol::black76_price(fwd, k, 0.0, expiry, df_r, ot.is_call());
+            if !p.is_finite() {
+                return Err(TimeChangedSatoError::NumericalFailure(
+                    "non-finite zero-variance SIMD COS price",
+                ));
+            }
+            prices.push(p);
+        }
+        return Ok((prices, zero_bounds));
+    }
     let (markov_hw, width) = certified_cos_half_width(c2, c4, cfg);
     let (mut a, mut b) = (0.0_f64, 0.0_f64);
     for &k in strikes {
-        if !k.is_finite() || k <= 0.0 {
-            return Err(TimeChangedSatoError::InvalidInput(
-                "strikes must be finite and positive",
-            ));
-        }
         let center = (spot / k).ln() + c1;
         a = a.min(center - width);
         b = b.max(center + width);
     }
     let w = b - a;
+    if !w.is_finite() || w <= 1e-15 {
+        return Err(TimeChangedSatoError::NumericalFailure(
+            "degenerate COS truncation interval",
+        ));
+    }
     let n_raw = if let Some(fixed) = cfg.fixed_terms {
         fixed
     } else {
@@ -1050,11 +1109,13 @@ pub fn try_cos_levy_certified_price_strip<T: Real, M: LevyModel<T>>(
         cos_price_strip_from_cf(
             spot,
             strikes,
+            option_type,
+            None,
             rate,
             div_yield,
             expiry,
-            option_type,
             cum,
+            model.gaussian_diffusion_vol(),
             cfg,
             |u| {
                 let (re, im) = model.char_exponent(u);
@@ -1084,11 +1145,13 @@ pub fn try_cos_sato_price_strip<T: Real, L: LevyModel<T>>(
             return cos_price_strip_from_cf(
                 spot,
                 strikes,
+                option_type,
+                None,
                 rate,
                 div_yield,
                 expiry,
-                option_type,
                 (T::zero(), T::zero(), T::zero()),
+                None,
                 cfg,
                 |_| Ok((T::one(), T::zero())),
             );
@@ -1097,14 +1160,20 @@ pub fn try_cos_sato_price_strip<T: Real, L: LevyModel<T>>(
         let s = model.time_scale(expiry);
         let omega = -model.base.char_exponent_shifted(T::zero(), s).0;
         let drift = (rate - div_yield) * expiry + omega;
+        let gvol = model
+            .base
+            .gaussian_diffusion_vol()
+            .map(|sig| sig * (s / expiry.sqrt()));
         cos_price_strip_from_cf(
             spot,
             strikes,
+            option_type,
+            None,
             rate,
             div_yield,
             expiry,
-            option_type,
             (c1, c2, c4),
+            gvol,
             cfg,
             |u| {
                 let (re_psi, im_psi) = model.base.char_exponent(s * u);
@@ -1558,6 +1627,192 @@ impl<T: Real> AlignedBarrierGrid<T> {
             *slot = slot.max_val(crate::intrinsic_value(s_j, strike, option_type));
         }
     }
+
+    pub(crate) fn run_bproj_rollback<F>(
+        &self,
+        spec: &BarrierBermudanSpec<T>,
+        barrier_info: Option<&ParsedBarrierInfo<T>>,
+        m0: usize,
+        s0: usize,
+        mut propagate_pair: F,
+    ) -> Result<T, TimeChangedSatoError>
+    where
+        F: FnMut(
+            usize,
+            &[Vec<T>],
+            Option<&[Vec<T>]>,
+        ) -> Result<(Vec<Vec<T>>, Option<Vec<Vec<T>>>), TimeChangedSatoError>,
+    {
+        let m_steps = spec.monitoring_dates;
+        let is_berm = spec.exercise_style == ExerciseStyle::Bermudan;
+        let zero_vec = vec![T::zero(); self.k_basis];
+        match barrier_info {
+            None => {
+                let (mut states, _) =
+                    propagate_pair(m_steps, &vec![self.theta_left_m.clone(); m0], None)?;
+                for step in (1..m_steps).rev() {
+                    let mut next = Vec::with_capacity(m0);
+                    for v_s in &mut states {
+                        if is_berm {
+                            self.apply_bermudan_exercise(
+                                v_s,
+                                spec.spot,
+                                spec.strike,
+                                spec.option_type,
+                            );
+                        }
+                        next.push(self.full_quadrature(v_s));
+                    }
+                    states = propagate_pair(step, &next, None)?.0;
+                }
+                Ok(states[s0][self.n0])
+            }
+            Some(ParsedBarrierInfo {
+                is_down,
+                is_knock_in: false,
+                ..
+            }) => {
+                let th_m = if *is_down {
+                    &self.theta_right_m
+                } else {
+                    &self.theta_left_m
+                };
+                let (mut states, _) = propagate_pair(m_steps, &vec![th_m.clone(); m0], None)?;
+                for step in (1..m_steps).rev() {
+                    let mut next = Vec::with_capacity(m0);
+                    for v_s in &mut states {
+                        if is_berm {
+                            self.apply_bermudan_exercise(
+                                v_s,
+                                spec.spot,
+                                spec.strike,
+                                spec.option_type,
+                            );
+                        }
+                        next.push(if *is_down {
+                            self.split_quadrature(&zero_vec, v_s)
+                        } else {
+                            self.split_quadrature(v_s, &zero_vec)
+                        });
+                    }
+                    states = propagate_pair(step, &next, None)?.0;
+                }
+                Ok(states[s0][self.n0])
+            }
+            Some(ParsedBarrierInfo {
+                is_down,
+                is_knock_in: true,
+                ..
+            }) => {
+                let theta_van_m: Vec<T> = self
+                    .theta_left_m
+                    .iter()
+                    .zip(self.theta_right_m.iter())
+                    .map(|(&l, &r)| l + r)
+                    .collect();
+                let th_b = if *is_down {
+                    &self.theta_left_m
+                } else {
+                    &self.theta_right_m
+                };
+                let (mut v_ki, v_van_opt) = propagate_pair(
+                    m_steps,
+                    &vec![th_b.clone(); m0],
+                    Some(&vec![theta_van_m; m0]),
+                )?;
+                let mut v_van = v_van_opt.expect("vanilla batch requested");
+                for step in (1..m_steps).rev() {
+                    if is_berm {
+                        for v_s in &mut v_van {
+                            self.apply_bermudan_exercise(
+                                v_s,
+                                spec.spot,
+                                spec.strike,
+                                spec.option_type,
+                            );
+                        }
+                    }
+                    let next_ki: Vec<Vec<T>> = (0..m0)
+                        .map(|s| {
+                            if *is_down {
+                                self.split_quadrature(&v_van[s], &v_ki[s])
+                            } else {
+                                self.split_quadrature(&v_ki[s], &v_van[s])
+                            }
+                        })
+                        .collect();
+                    let next_van_opt = (step > 1).then(|| {
+                        v_van
+                            .iter()
+                            .map(|v_s| self.split_quadrature(v_s, v_s))
+                            .collect::<Vec<_>>()
+                    });
+                    let (ki_out, van_out) =
+                        propagate_pair(step, &next_ki, next_van_opt.as_deref())?;
+                    v_ki = ki_out;
+                    if let Some(vo) = van_out {
+                        v_van = vo;
+                    }
+                }
+                Ok(v_ki[s0][self.n0])
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn integrate_forward_start_proj_payoff<T: Real>(
+    cf_samples: &[(T, T)],
+    x_min: T,
+    dx: T,
+    spot: T,
+    rate: T,
+    div_yield: T,
+    t_start: T,
+    expiry: T,
+    relative_strike: T,
+    option_type: OptionType,
+    spot_proportional: bool,
+) -> Result<ForwardStartCliquetReport<T>, TimeChangedSatoError> {
+    let k_basis = cf_samples.len() / 2;
+    let delta = expiry - t_start;
+    let expected_exp = ((rate - div_yield) * delta).exp();
+    let (betas, mass_err, _) = project_cubic_from_cf(cf_samples, x_min, dx, expected_exp)?;
+    let (neg_big, pos_big) = (T::from_f64(-8.0), T::from_f64(8.0));
+    let j_lim = if option_type.is_call() {
+        ((k_basis * 7) / 8).max(4).min(k_basis)
+    } else {
+        k_basis
+    };
+    let mut sum = T::zero();
+    for (j, &b_j) in betas.iter().enumerate().take(j_lim) {
+        sum += b_j
+            * cubic_clipped_vanilla_inner_product(
+                T::one(),
+                relative_strike,
+                x_min + dx * j as f64,
+                dx,
+                option_type,
+                neg_big,
+                pos_big,
+            );
+    }
+    let scale = if spot_proportional {
+        spot * (-div_yield * t_start).exp() * (-rate * delta).exp()
+    } else {
+        spot * (-rate * expiry).exp()
+    };
+    let price = scale * dx * sum;
+    if !price.all_lanes_finite() {
+        return Err(TimeChangedSatoError::NumericalFailure(
+            "non-finite forward-start PROJ price",
+        ));
+    }
+    Ok(ForwardStartCliquetReport {
+        price,
+        basis_size: k_basis,
+        prob_mass_error: mass_err,
+    })
 }
 
 /// Price discrete barrier and/or Bermudan options under an inhomogeneous self-decomposable
@@ -1590,7 +1845,6 @@ pub fn price_sato_bproj_barrier_bermudan<T: Real, L: LevyModel<T>>(
         let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / grid.dx;
         let df_dt = (-spec.rate * dt).exp();
         let expected_exp_dt = ((spec.rate - spec.div_yield) * dt).exp();
-        let zero_vec = vec![T::zero(); k_basis];
         let (mut max_mass_err, mut max_mart_err) = (T::zero(), T::zero());
 
         let build_step_symbol = |step_m: usize,
@@ -1635,98 +1889,18 @@ pub fn price_sato_bproj_barrier_bermudan<T: Real, L: LevyModel<T>>(
             out
         };
 
-        let is_berm = spec.exercise_style == ExerciseStyle::Bermudan;
-        let price = match barrier_info {
-            None => {
-                let sym_m = build_step_symbol(m_steps, &mut max_mass_err, &mut max_mart_err)?;
-                let mut v = apply_step(&sym_m, &grid.theta_left_m);
-                for step in (1..m_steps).rev() {
-                    if is_berm {
-                        grid.apply_bermudan_exercise(
-                            &mut v,
-                            spec.spot,
-                            spec.strike,
-                            spec.option_type,
-                        );
-                    }
-                    let sym = build_step_symbol(step, &mut max_mass_err, &mut max_mart_err)?;
-                    v = apply_step(&sym, &grid.full_quadrature(&v));
-                }
-                v[grid.n0]
-            }
-            Some(ParsedBarrierInfo {
-                is_down,
-                is_knock_in: false,
-                ..
-            }) => {
-                let th_m = if is_down {
-                    &grid.theta_right_m
-                } else {
-                    &grid.theta_left_m
-                };
-                let sym_m = build_step_symbol(m_steps, &mut max_mass_err, &mut max_mart_err)?;
-                let mut v = apply_step(&sym_m, th_m);
-                for step in (1..m_steps).rev() {
-                    if is_berm {
-                        grid.apply_bermudan_exercise(
-                            &mut v,
-                            spec.spot,
-                            spec.strike,
-                            spec.option_type,
-                        );
-                    }
-                    let theta = if is_down {
-                        grid.split_quadrature(&zero_vec, &v)
-                    } else {
-                        grid.split_quadrature(&v, &zero_vec)
-                    };
-                    let sym = build_step_symbol(step, &mut max_mass_err, &mut max_mart_err)?;
-                    v = apply_step(&sym, &theta);
-                }
-                v[grid.n0]
-            }
-            Some(ParsedBarrierInfo {
-                is_down,
-                is_knock_in: true,
-                ..
-            }) => {
-                let theta_van_m: Vec<T> = grid
-                    .theta_left_m
-                    .iter()
-                    .zip(grid.theta_right_m.iter())
-                    .map(|(&l, &r)| l + r)
-                    .collect();
-                let th_b = if is_down {
-                    &grid.theta_left_m
-                } else {
-                    &grid.theta_right_m
-                };
-                let sym_m = build_step_symbol(m_steps, &mut max_mass_err, &mut max_mart_err)?;
-                let mut v_van = apply_step(&sym_m, &theta_van_m);
-                let mut v_ki = apply_step(&sym_m, th_b);
-                for step in (1..m_steps).rev() {
-                    if is_berm {
-                        grid.apply_bermudan_exercise(
-                            &mut v_van,
-                            spec.spot,
-                            spec.strike,
-                            spec.option_type,
-                        );
-                    }
-                    let theta_ki = if is_down {
-                        grid.split_quadrature(&v_van, &v_ki)
-                    } else {
-                        grid.split_quadrature(&v_ki, &v_van)
-                    };
-                    let sym = build_step_symbol(step, &mut max_mass_err, &mut max_mart_err)?;
-                    v_ki = apply_step(&sym, &theta_ki);
-                    if step > 1 {
-                        v_van = apply_step(&sym, &grid.split_quadrature(&v_van, &v_van));
-                    }
-                }
-                v_ki[grid.n0]
-            }
-        };
+        let price = grid.run_bproj_rollback(
+            spec,
+            barrier_info.as_ref(),
+            1,
+            0,
+            |step, batch_a, batch_b| {
+                let sym = build_step_symbol(step, &mut max_mass_err, &mut max_mart_err)?;
+                let out_a = vec![apply_step(&sym, &batch_a[0])];
+                let out_b = batch_b.map(|b| vec![apply_step(&sym, &b[0])]);
+                Ok((out_a, out_b))
+            },
+        )?;
         if !price.all_lanes_finite() {
             return Err(TimeChangedSatoError::NumericalFailure(
                 "non-finite Sato BPROJ option price",
@@ -1959,46 +2133,19 @@ pub fn price_sato_forward_start_cliquet<T: Real, L: LevyModel<T>>(
                         spec.expiry,
                     )?);
                 }
-                let expected_exp = ((spec.rate - spec.div_yield) * (spec.expiry - t_start)).exp();
-                let (betas, mass_err, _) =
-                    project_cubic_from_cf(&cf_samples, x_min, dx, expected_exp)?;
-                let (neg_big, pos_big) = (T::from_f64(-8.0), T::from_f64(8.0));
-                let j_lim = if option_type.is_call() {
-                    ((k_basis * 7) / 8).max(4).min(k_basis)
-                } else {
-                    k_basis
-                };
-                let mut sum = T::zero();
-                for (j, &b_j) in betas.iter().enumerate().take(j_lim) {
-                    sum += b_j
-                        * cubic_clipped_vanilla_inner_product(
-                            T::one(),
-                            relative_strike,
-                            x_min + dx * j as f64,
-                            dx,
-                            option_type,
-                            neg_big,
-                            pos_big,
-                        );
-                }
-                let scale = if spot_proportional {
-                    spec.spot
-                        * (-spec.div_yield * t_start).exp()
-                        * (-spec.rate * (spec.expiry - t_start)).exp()
-                } else {
-                    spec.spot * (-spec.rate * spec.expiry).exp()
-                };
-                let price = scale * dx * sum;
-                if !price.all_lanes_finite() {
-                    return Err(TimeChangedSatoError::NumericalFailure(
-                        "non-finite Sato forward-start price",
-                    ));
-                }
-                Ok(ForwardStartCliquetReport {
-                    price,
-                    basis_size: k_basis,
-                    prob_mass_error: mass_err,
-                })
+                integrate_forward_start_proj_payoff(
+                    &cf_samples,
+                    x_min,
+                    dx,
+                    spec.spot,
+                    spec.rate,
+                    spec.div_yield,
+                    t_start,
+                    spec.expiry,
+                    relative_strike,
+                    option_type,
+                    spot_proportional,
+                )
             }
             ForwardStartCliquetKind::Cliquet {
                 reset_dates,

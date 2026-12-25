@@ -6,16 +6,17 @@ use ql_curves::{FlatForwardCurve, SwapPayment, SwapValuationDates};
 use ql_inflation::{
     AnalyticJy3fEngine, CpiCouponBase, CpiInterpolation, CpiLegRedemption,
     DatedFlooredInflationBond, DatedJy3fModel, DatedLpiSwap, DatedLpiSwapKind, DatedLpiSwapTerms,
-    DatedMultiplicativeSeasonality, DatedYoyCapFloor, DatedYoyCapFloorTerms, DatedYoyStrike,
-    DatedZciis, DatedZciisTerms, InflationSwapSide, Jy3fFactorVol, Jy3fMarket, Jy3fMcConfig,
-    Jy3fParams, MonthlyCpiHistory, MonthlyCpiIndex, MonthlyZeroCurve, MonthlyZeroExtrapolation,
-    MonthlyZeroTerms, SvJyAdiConfig, SvJyBermudanYyiisSwaption, SvJyBermudanZciisSwaption,
-    SvJyCalibrationConfig, SvJyCalibrationInstrument, SvJyCalibrationQuote,
-    SvJyCallableFlooredLinker, SvJyComplex, SvJyCorrelation, SvJyFactorVol, SvJyFourierConfig,
-    SvJyInflationError, SvJyLinkerCoupon, SvJyLinkerExerciseEvent, SvJyLinkerStrikeType,
-    SvJyLpiSwapKind, SvJyLpiSwapSpec, SvJyLsmcConfig, SvJyMcConfig, SvJyModel, SvJyParams,
-    SvJyRiccatiConfig, YoyHistory, YoySwapIndex, ZciisSide, calibrate_sv_jy_smile,
-    cpi_month_offset, price_bermudan_yyiis_swaption_adi, price_bermudan_yyiis_swaption_lsmc,
+    DatedMultiplicativeSeasonality, DatedYoyCapFloor, DatedYoyCapFloorTerms, DatedYoyError,
+    DatedYoyStrike, DatedZciis, DatedZciisTerms, InflationSwapSide, Jy3fFactorVol, Jy3fMarket,
+    Jy3fMcConfig, Jy3fParams, MonthlyCpiHistory, MonthlyCpiIndex, MonthlyYoyHistory,
+    MonthlyZeroCurve, MonthlyZeroExtrapolation, MonthlyZeroTerms, SvJyAdiConfig,
+    SvJyBermudanYyiisSwaption, SvJyBermudanZciisSwaption, SvJyCalibrationConfig,
+    SvJyCalibrationInstrument, SvJyCalibrationQuote, SvJyCallableFlooredLinker, SvJyComplex,
+    SvJyCorrelation, SvJyFactorVol, SvJyFourierConfig, SvJyInflationError, SvJyLinkerCoupon,
+    SvJyLinkerExerciseEvent, SvJyLinkerStrikeType, SvJyLpiSwapKind, SvJyLpiSwapSpec,
+    SvJyLsmcConfig, SvJyMcConfig, SvJyModel, SvJyParams, SvJyRiccatiConfig, YoyHistory,
+    YoySwapIndex, ZciisSide, calibrate_sv_jy_smile, cpi_month_offset,
+    price_bermudan_yyiis_swaption_adi, price_bermudan_yyiis_swaption_lsmc,
     price_bermudan_zciis_swaption_adi, price_bermudan_zciis_swaption_lsmc,
     price_callable_floored_linker_adi, price_callable_floored_linker_lsmc, price_dated_lpi_swap_mc,
     price_european_ratio_option_mc, price_lpi_swap_mc, solve_callable_floored_linker_oas,
@@ -1583,5 +1584,1078 @@ fn test_4c_ad_dual_dual2_tapevar_oas_ift_and_zero_tape_leaks() {
         1.10,
         1e-14,
         "TapeScope integrity after rolled-back errors",
+    );
+}
+
+// ============================================================================
+// Regression Test 5: Bermudan YYIIS Convexity No-Arbitrage Identity
+// (sigma_r = sigma_I = 0, sigma_n > 0 => conv == 1 identically) & Tower Law
+// ============================================================================
+
+#[test]
+fn test_5_bermudan_yyiis_convexity_no_arbitrage_and_tower_law() {
+    // 5a. Pure nominal-rate volatility (sigma_r = sigma_I = 0, sigma_n > 0):
+    // I(t) = I_0 P_r(0, t) B_n(t), so PV_{T_k}(I(T_{j+1})/I(T_j) at T_{j+1})
+    // = P_n(T_k, T_j) * P_r(0, T_{j+1}) / P_r(0, T_j) with conv == 1 identically!
+    // (Under the old t_pay = T_j bug, spurious nominal variance inflated PV by ~+0.16 per 100.)
+    let make_nom_only = |xi_v: f64, rho_nv: f64| {
+        SvJyModel::new(SvJyParams::continuous(
+            0.03,
+            0.04,
+            SvJyFactorVol::constant(0.025),
+            SvJyFactorVol::constant(0.0),
+            SvJyFactorVol::constant(0.0),
+            1.1,
+            1.0,
+            xi_v,
+            1.0,
+            SvJyCorrelation {
+                rho_nr: 0.0,
+                rho_ni: 0.0,
+                rho_nv,
+                rho_ri: 0.0,
+                rho_rv: 0.0,
+                rho_iv: 0.0,
+            },
+        ))
+        .unwrap()
+    };
+    let nom_det_v = make_nom_only(0.0, 0.0);
+    let nom_sv = make_nom_only(0.60, -0.35);
+
+    let period_times = vec![0.0, 1.0, 2.0, 3.0, 4.0];
+    let (dfs, fwds): (Vec<f64>, Vec<f64>) = period_times
+        .iter()
+        .map(|&t| flat_curve_factors(0.035, 0.012, t))
+        .unzip();
+    let fixed_rate = 0.022;
+    let notional = 100.0;
+
+    // Exact no-arbitrage forward-starting YYIIS PV on [T_1, T_4] with conv == 1 identically.
+    let mut exact_fwd_swap_pv = 0.0;
+    for j in 1..4 {
+        let tau = period_times[j + 1] - period_times[j];
+        let pr0_j = dfs[j] * fwds[j];
+        let pr0_j1 = dfs[j + 1] * fwds[j + 1];
+        exact_fwd_swap_pv +=
+            notional * tau * (dfs[j] * (pr0_j1 / pr0_j) - (1.0 + fixed_rate) * dfs[j + 1]);
+    }
+
+    let payer = SvJyBermudanYyiisSwaption {
+        notional,
+        fixed_rate,
+        period_times: period_times.clone(),
+        exercise_period_indices: vec![1],
+        nominal_discounts: dfs.clone(),
+        forward_cpi_ratios: fwds.clone(),
+        is_payer: true,
+    };
+    let receiver = SvJyBermudanYyiisSwaption {
+        is_payer: false,
+        ..payer.clone()
+    };
+
+    // With xi_v = 0, Cheyette y_n(t) is deterministic so 3D ADI has zero projection error.
+    let adi_det_cfg = SvJyAdiConfig {
+        n_x: 31,
+        n_y: 7,
+        n_v: 7,
+        steps_per_year: 24,
+        ..SvJyAdiConfig::default()
+    };
+    let p_det_adi = price_bermudan_yyiis_swaption_adi(&nom_det_v, &payer, &adi_det_cfg).unwrap();
+    let r_det_adi = price_bermudan_yyiis_swaption_adi(&nom_det_v, &receiver, &adi_det_cfg).unwrap();
+    near(
+        p_det_adi - r_det_adi,
+        exact_fwd_swap_pv,
+        5e-4,
+        "sigma_r=sigma_I=0, xi_v=0 YYIIS ADI Payer-Receiver == exact conv=1 PV",
+    );
+
+    // With full stochastic variance (xi_v = 0.60, rho_nV = -0.35), 6-state LSMC evolves exact
+    // stochastic y_n and matches conv == 1 within MC SE, and 3D ADI stays tightly aligned.
+    let adi_sv_cfg = SvJyAdiConfig {
+        n_x: 21,
+        n_y: 11,
+        n_v: 13,
+        steps_per_year: 16,
+        ..SvJyAdiConfig::default()
+    };
+    let p_adi = price_bermudan_yyiis_swaption_adi(&nom_sv, &payer, &adi_sv_cfg).unwrap();
+    let r_adi = price_bermudan_yyiis_swaption_adi(&nom_sv, &receiver, &adi_sv_cfg).unwrap();
+    near(
+        p_adi - r_adi,
+        exact_fwd_swap_pv,
+        5e-3,
+        "sigma_r=sigma_I=0, xi_v>0 YYIIS ADI Payer-Receiver vs exact conv=1 PV",
+    );
+
+    let lsmc_cfg = SvJyLsmcConfig {
+        train_paths: 4_096,
+        eval_paths: 16_384,
+        steps_per_year: 24,
+        seed: 2026_0505,
+        antithetic: true,
+    };
+    let p_mc = price_bermudan_yyiis_swaption_lsmc(&nom_sv, &payer, lsmc_cfg).unwrap();
+    let r_mc = price_bermudan_yyiis_swaption_lsmc(&nom_sv, &receiver, lsmc_cfg).unwrap();
+    let se_comb = (p_mc.std_error.powi(2) + r_mc.std_error.powi(2)).sqrt();
+    assert!(
+        ((p_mc.npv - r_mc.npv) - exact_fwd_swap_pv).abs() <= 3.0 * se_comb + 1e-3,
+        "sigma_r=sigma_I=0 YYIIS LSMC Payer-Receiver ({:.6}) vs exact conv=1 ({:.6}), SE={:.6}",
+        p_mc.npv - r_mc.npv,
+        exact_fwd_swap_pv,
+        se_comb
+    );
+
+    // 5b. Full 4-factor SV-JY tower-law identity:
+    // Single-date Payer(T_1) - Receiver(T_1) == sum_{j=1}^{3} N*tau_j*P_n(0, T_{j+1})*(adj_fwd_j - (1+K)).
+    let full = sample_sv_jy(0.60_f64, -0.50_f64);
+    let riccati = SvJyRiccatiConfig::default();
+    let mut exact_full_pv = 0.0;
+    for j in 1..4 {
+        let tau = period_times[j + 1] - period_times[j];
+        let raw_r = fwds[j + 1] / fwds[j];
+        let adj_r = full
+            .adjusted_forward_ratio(
+                period_times[j],
+                period_times[j + 1],
+                period_times[j + 1],
+                raw_r,
+                riccati,
+            )
+            .unwrap();
+        exact_full_pv += notional * tau * dfs[j + 1] * (adj_r - (1.0 + fixed_rate));
+    }
+    let adi_full = SvJyAdiConfig {
+        n_x: 15,
+        n_y: 25,
+        n_v: 13,
+        steps_per_year: 16,
+        ..SvJyAdiConfig::default()
+    };
+    let pf_adi = price_bermudan_yyiis_swaption_adi(&full, &payer, &adi_full).unwrap();
+    let rf_adi = price_bermudan_yyiis_swaption_adi(&full, &receiver, &adi_full).unwrap();
+    near(
+        pf_adi - rf_adi,
+        exact_full_pv,
+        5e-3,
+        "Full SV-JY YYIIS ADI tower-law Payer-Receiver parity",
+    );
+}
+
+// ============================================================================
+// Regression Test 6: CpiInterpolation::Linear, Seasoned/Unentitled & Straddle
+// Parity vs DatedJy3fModel (ZCIIS, YoY Cap/Floor, Floored Inflation Bond)
+// ============================================================================
+
+#[test]
+fn test_6_dated_linear_interpolation_seasoned_unentitled_and_straddle_parity() {
+    let as_of = d(2025, 4, 15);
+    let (idx, _, zero_curve, seasonality, discount, dc, dates) = build_dated_fixture(as_of);
+
+    // Build non-uniform CPI history so linear level interpolation (a - b) / b differs strictly
+    // from ratio interpolation (1 - w) * r1 + w * r2 on historical dates.
+    let avail_m = idx.availability_month(as_of).unwrap(); // 2025-03-01
+    let mut rows = Vec::new();
+    for k in -36..=0 {
+        let m = cpi_month_offset(avail_m, k).unwrap();
+        let jump = if k == -2 || k == -14 {
+            1.025
+        } else if k == -1 {
+            0.992
+        } else {
+            1.0
+        };
+        let lvl = 100.0 * (1.023_f64).powf((k + 36) as f64 / 12.0) * jump;
+        rows.push((m, lvl));
+    }
+    let history = MonthlyCpiHistory::try_new(&idx, rows).unwrap();
+
+    let market = Jy3fMarket {
+        as_of,
+        zero_curve: &zero_curve,
+        seasonality: Some(&seasonality),
+        discount: &discount,
+        discount_clock: &dc,
+        dates,
+    };
+
+    let jy_params = Jy3fParams {
+        reference_date: as_of,
+        clock: dc.clone(),
+        a_nom: 0.045,
+        a_real: 0.060,
+        sigma_nom: Jy3fFactorVol::constant(0.0085),
+        sigma_real: Jy3fFactorVol::constant(0.0060),
+        sigma_cpi: Jy3fFactorVol::constant(0.022),
+        rho_nom_real: 0.55,
+        rho_nom_cpi: -0.22,
+        rho_real_cpi: 0.28,
+    };
+    let jy_model = DatedJy3fModel::new(jy_params.clone()).unwrap();
+    let jy_engine = AnalyticJy3fEngine::new(&jy_model);
+    let sv_gauss = SvJyModel::new(
+        SvJyParams::from_jy3f(&jy_params, 1.1, 1.0, 0.0, 1.0, -0.1, -0.05, -0.45).unwrap(),
+    )
+    .unwrap();
+    let sv_skew = SvJyModel::new(
+        SvJyParams::from_jy3f(&jy_params, 1.1, 1.0, 0.55, 1.0, -0.1, -0.05, -0.45).unwrap(),
+    )
+    .unwrap();
+    let riccati = SvJyRiccatiConfig::default();
+    let cos_cfg = SvJyFourierConfig::cos(256, 12.0);
+    let cal = Arc::new(BitsetCalendar::weekends_only());
+
+    // 6a. Expired/unentitled DatedZciis returns zero NPV cleanly (not Err(InvalidDates)).
+    let expired_zciis = DatedZciis::resolve(
+        idx.clone(),
+        DatedZciisTerms {
+            side: ZciisSide::PayFixed,
+            notional: 1_000_000.0,
+            start: d(2020, 4, 15),
+            maturity: d(2024, 4, 15),
+            fixed_payment: d(2024, 4, 15),
+            inflation_payment: d(2024, 4, 15),
+            day_counter: dc.clone(),
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+        },
+    )
+    .unwrap();
+    let sv_exp = sv_gauss
+        .price_dated_zciis(&expired_zciis, &history, &market, 0.025, riccati)
+        .unwrap();
+    near(sv_exp.npv, 0.0, 1e-14, "Expired DatedZciis zero NPV");
+
+    // Active Linear DatedZciis matches DatedJy3fModel.
+    let lin_zciis = DatedZciis::resolve(
+        idx.clone(),
+        DatedZciisTerms {
+            side: ZciisSide::PayFixed,
+            notional: 1_000_000.0,
+            start: as_of,
+            maturity: d(2030, 4, 15),
+            fixed_payment: d(2030, 4, 15),
+            inflation_payment: d(2030, 5, 15),
+            day_counter: dc.clone(),
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+        },
+    )
+    .unwrap();
+    let jy_lz = jy_engine
+        .price_zciis(&lin_zciis, d(2030, 5, 15), &history, &market, 0.025)
+        .unwrap();
+    let sv_lz = sv_gauss
+        .price_dated_zciis(&lin_zciis, &history, &market, 0.025, riccati)
+        .unwrap();
+    near(sv_lz.npv, jy_lz.npv, 1e-5, "Linear DatedZciis parity");
+
+    // 6b. DatedYoyCapFloor with CpiInterpolation::Linear:
+    //     unentitled (is_fixed == false), historical level-interp, future ATM collar == 0,
+    //     straddle fix1 ^ fix2 put-call parity, and Quoted MissingCpiProjection.
+    let yoy_sched = build_sched(
+        d(2023, 3, 15),
+        d(2027, 3, 15),
+        Period::Years(1),
+        &cal,
+        Unadjusted,
+    );
+    let yoy_cf = DatedYoyCapFloor::from_schedule(
+        &yoy_sched,
+        DatedYoyCapFloorTerms {
+            index: YoySwapIndex::Ratio(idx.clone()),
+            notional: 1_000_000.0,
+            yoy_tenor: Period::Years(1),
+            yoy_clock: dc.clone(),
+            yoy_payment: SwapPayment {
+                calendar: cal.as_ref(),
+                convention: ModifiedFollowing,
+                lag_business_days: 25,
+            },
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+            gearing: 1.0,
+            spread: 0.0,
+            strikes: DatedYoyStrike::Cap(0.02),
+        },
+    )
+    .unwrap();
+    let jy_yoy = jy_engine
+        .price_yoy_capfloor(&yoy_cf, YoyHistory::Ratio(&history), &market)
+        .unwrap();
+    let sv_yoy = sv_gauss
+        .price_dated_yoy_capfloor(&yoy_cf, YoyHistory::Ratio(&history), &market, cos_cfg)
+        .unwrap();
+
+    // Optionlet 0: unentitled => is_fixed == false, forward == None, npv == 0.
+    assert!(!sv_yoy.optionlets[0].is_fixed);
+    assert!(sv_yoy.optionlets[0].forward.is_none());
+    near(sv_yoy.optionlets[0].npv, 0.0, 1e-14, "Unentitled YoY NPV");
+
+    // Optionlet 1: historical contract month (2025-03-15 == avail_m) => exact CPI level ratio!
+    assert!(sv_yoy.optionlets[1].is_fixed);
+    near(
+        sv_yoy.optionlets[1].forward.unwrap(),
+        jy_yoy.optionlets[1].forward.unwrap(),
+        1e-12,
+        "Historical Linear YoY CPI-level forward parity",
+    );
+    near(
+        sv_yoy.optionlets[1].npv,
+        jy_yoy.optionlets[1].npv,
+        1e-9,
+        "Historical Linear YoY NPV parity",
+    );
+
+    // Future Linear ATM swap rate parity & exact zero-cost Collar { cap: atm, floor: atm }!
+    let fut_sched = build_sched(
+        d(2025, 6, 15),
+        d(2028, 6, 15),
+        Period::Years(1),
+        &cal,
+        Unadjusted,
+    );
+    let fut_probe = DatedYoyCapFloor::from_schedule(
+        &fut_sched,
+        DatedYoyCapFloorTerms {
+            index: YoySwapIndex::Ratio(idx.clone()),
+            notional: 1_000_000.0,
+            yoy_tenor: Period::Years(1),
+            yoy_clock: dc.clone(),
+            yoy_payment: SwapPayment {
+                calendar: cal.as_ref(),
+                convention: ModifiedFollowing,
+                lag_business_days: 0,
+            },
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+            gearing: 1.0,
+            spread: 0.0,
+            strikes: DatedYoyStrike::Cap(0.025),
+        },
+    )
+    .unwrap();
+    let jy_fut = jy_engine
+        .price_yoy_capfloor(&fut_probe, YoyHistory::Ratio(&history), &market)
+        .unwrap();
+    let sv_fut = sv_gauss
+        .price_dated_yoy_capfloor(&fut_probe, YoyHistory::Ratio(&history), &market, cos_cfg)
+        .unwrap();
+    let atm = sv_fut.atm_yoy_swap_rate.unwrap();
+    near(
+        atm,
+        jy_fut.atm_yoy_swap_rate.unwrap(),
+        1e-10,
+        "Future Linear ATM YoY swap rate parity",
+    );
+    let atm_collar = DatedYoyCapFloor::from_schedule(
+        &fut_sched,
+        DatedYoyCapFloorTerms {
+            index: YoySwapIndex::Ratio(idx.clone()),
+            notional: 1_000_000.0,
+            yoy_tenor: Period::Years(1),
+            yoy_clock: dc.clone(),
+            yoy_payment: SwapPayment {
+                calendar: cal.as_ref(),
+                convention: ModifiedFollowing,
+                lag_business_days: 0,
+            },
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+            gearing: 1.0,
+            spread: 0.0,
+            strikes: DatedYoyStrike::Collar {
+                cap: atm,
+                floor: atm,
+            },
+        },
+    )
+    .unwrap();
+    let sv_collar = sv_gauss
+        .price_dated_yoy_capfloor(&atm_collar, YoyHistory::Ratio(&history), &market, cos_cfg)
+        .unwrap();
+    near(
+        sv_collar.npv,
+        0.0,
+        1e-7,
+        "Future Linear YoY ATM Collar put-call-swap parity",
+    );
+
+    // Straddling Linear YoY optionlet (contract 2025-06-15 => m1=2025-03 fixed, m2=2025-04 future):
+    let straddle_sched = build_sched(
+        d(2024, 6, 15),
+        d(2025, 6, 15),
+        Period::Years(1),
+        &cal,
+        Unadjusted,
+    );
+    let straddle_cap = DatedYoyCapFloor::from_schedule(
+        &straddle_sched,
+        DatedYoyCapFloorTerms {
+            index: YoySwapIndex::Ratio(idx.clone()),
+            notional: 1_000_000.0,
+            yoy_tenor: Period::Years(1),
+            yoy_clock: dc.clone(),
+            yoy_payment: SwapPayment {
+                calendar: cal.as_ref(),
+                convention: ModifiedFollowing,
+                lag_business_days: 0,
+            },
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+            gearing: 1.0,
+            spread: 0.0,
+            strikes: DatedYoyStrike::Cap(0.025),
+        },
+    )
+    .unwrap();
+    let straddle_flr = DatedYoyCapFloor::from_schedule(
+        &straddle_sched,
+        DatedYoyCapFloorTerms {
+            index: YoySwapIndex::Ratio(idx.clone()),
+            notional: 1_000_000.0,
+            yoy_tenor: Period::Years(1),
+            yoy_clock: dc.clone(),
+            yoy_payment: SwapPayment {
+                calendar: cal.as_ref(),
+                convention: ModifiedFollowing,
+                lag_business_days: 0,
+            },
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+            gearing: 1.0,
+            spread: 0.0,
+            strikes: DatedYoyStrike::Floor(0.025),
+        },
+    )
+    .unwrap();
+    let sc = sv_skew
+        .price_dated_yoy_capfloor(&straddle_cap, YoyHistory::Ratio(&history), &market, cos_cfg)
+        .unwrap();
+    let sf = sv_skew
+        .price_dated_yoy_capfloor(&straddle_flr, YoyHistory::Ratio(&history), &market, cos_cfg)
+        .unwrap();
+    let straddle_fwd = sc.optionlets[0].forward.unwrap();
+    near(
+        sc.npv - sf.npv,
+        sc.yoy_annuity * (straddle_fwd - 0.025),
+        1e-7,
+        "Straddling Linear YoY fix1^fix2 exact put-call parity",
+    );
+
+    // YoyHistory::Quoted with m_prev < zero_curve.base_month returns MissingCpiProjection.
+    let quoted_cf = DatedYoyCapFloor::from_schedule(
+        &straddle_sched,
+        DatedYoyCapFloorTerms {
+            index: YoySwapIndex::Quoted(idx.clone()),
+            notional: 1_000_000.0,
+            yoy_tenor: Period::Years(1),
+            yoy_clock: dc.clone(),
+            yoy_payment: SwapPayment {
+                calendar: cal.as_ref(),
+                convention: ModifiedFollowing,
+                lag_business_days: 0,
+            },
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+            gearing: 1.0,
+            spread: 0.0,
+            strikes: DatedYoyStrike::Cap(0.025),
+        },
+    )
+    .unwrap();
+    let empty_q = MonthlyYoyHistory::empty(&idx);
+    let quoted_err = sv_gauss.price_dated_yoy_capfloor(
+        &quoted_cf,
+        YoyHistory::Quoted(&empty_q),
+        &market,
+        cos_cfg,
+    );
+    assert!(
+        matches!(
+            quoted_err,
+            Err(SvJyInflationError::YoyObs(
+                DatedYoyError::MissingCpiProjection(_)
+            ))
+        ),
+        "Expected MissingCpiProjection for Quoted history before base_month, got {quoted_err:?}"
+    );
+
+    // 6c. DatedFlooredInflationBond with CpiInterpolation::Linear:
+    //     future month-by-month vanilla parity + straddling fix1 ^ fix2 floor & coupon parity!
+    let lin_bond_sched = build_sched(as_of, d(2030, 4, 15), Period::Years(1), &cal, Unadjusted);
+    let lin_bond = DatedFlooredInflationBond::from_schedule(
+        &lin_bond_sched,
+        ql_inflation::DatedCpiLegTerms {
+            index: idx.clone(),
+            tenor: Period::Years(1),
+            day_counter: dc.clone(),
+            payment: SwapPayment {
+                calendar: cal.as_ref(),
+                convention: ModifiedFollowing,
+                lag_business_days: 0,
+            },
+            ex_coupon: None,
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+            base: CpiCouponBase::ContractBaseDate(as_of),
+            notionals: vec![1_000_000.0],
+            real_rates: vec![0.0125],
+            gearings: vec![1.0],
+            spreads: vec![0.0],
+            caps: vec![None],
+            floors: vec![None],
+            strike_mode: ql_inflation::CpiCouponStrikeMode::IndexRatio,
+            redemption: CpiLegRedemption::Full,
+        },
+        1.0,
+    )
+    .unwrap();
+    let jy_lb = jy_engine
+        .price_floored_inflation_bond(&lin_bond, &history, &market)
+        .unwrap();
+    let sv_lb = sv_gauss
+        .price_dated_floored_inflation_bond(&lin_bond, &history, &market, cos_cfg)
+        .unwrap();
+    near(
+        sv_lb.vanilla_bond_npv,
+        jy_lb.vanilla_bond_npv,
+        1e-5,
+        "Linear floored bond month-by-month vanilla parity",
+    );
+    near(
+        sv_lb.floored_bond_npv,
+        sv_lb.vanilla_bond_npv + sv_lb.deflation_floor_npv,
+        1e-10,
+        "Linear floored bond decomposition",
+    );
+
+    // Straddling spot-base Linear bond (maturity 2025-06-15 => m1=2025-03 fixed, m2=2025-04 future)
+    // with BOTH a floored coupon and a principal deflation floor near ATM!
+    let straddle_bond = DatedFlooredInflationBond::from_schedule(
+        &straddle_sched,
+        ql_inflation::DatedCpiLegTerms {
+            index: idx.clone(),
+            tenor: Period::Years(1),
+            day_counter: dc.clone(),
+            payment: SwapPayment {
+                calendar: cal.as_ref(),
+                convention: ModifiedFollowing,
+                lag_business_days: 0,
+            },
+            ex_coupon: None,
+            observation_lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+            base: CpiCouponBase::ContractBaseDate(d(2024, 6, 15)),
+            notionals: vec![1_000_000.0],
+            real_rates: vec![0.02],
+            gearings: vec![1.0],
+            spreads: vec![0.0],
+            caps: vec![None],
+            floors: vec![Some(1.02)],
+            strike_mode: ql_inflation::CpiCouponStrikeMode::IndexRatio,
+            redemption: CpiLegRedemption::Full,
+        },
+        1.02,
+    )
+    .unwrap();
+    let jy_sb = jy_engine
+        .price_floored_inflation_bond(&straddle_bond, &history, &market)
+        .unwrap();
+    let sv_sb = sv_gauss
+        .price_dated_floored_inflation_bond(&straddle_bond, &history, &market, cos_cfg)
+        .unwrap();
+    near(
+        sv_sb.vanilla_bond_npv,
+        jy_sb.vanilla_bond_npv,
+        1e-4,
+        "Straddling Linear spot-base bond vanilla+floored-coupon parity",
+    );
+    near(
+        sv_sb.deflation_floor_npv,
+        jy_sb.deflation_floor_npv,
+        1e-4,
+        "Straddling Linear spot-base deflation floor shifted-strike parity",
+    );
+    near(
+        sv_sb.floored_bond_npv,
+        jy_sb.floored_bond_npv,
+        2e-4,
+        "Straddling Linear spot-base total bond parity",
+    );
+}
+
+// ============================================================================
+// Regression Test 7: D -> 0 Conical Singularity Dual2 Continuity &
+// SvJyComplex::log1p_ratio Splice Smoothness
+// ============================================================================
+
+#[test]
+fn test_7_riccati_conical_d_zero_dual2_and_log1p_ratio_splice_continuity() {
+    // Pure CPI vol with w = 2 (u = -2i), sigma_I = 0.5, xi_v = 1.0, rho_IV = 0.0, h = 2.0:
+    // A = 0.5 * 2 * 1 * 0.25 = 0.25, C = 0.5 => 4 A C = 0.5.
+    // At kappa_v* = sqrt(0.5): B = -sqrt(0.5) => D^2 = B^2 - 4 A C == 0 identically,
+    // while |B| * h = sqrt(2) ~ 1.414 > 0.16!
+    let zero_corr = || SvJyCorrelation {
+        rho_nr: 0.0,
+        rho_ni: 0.0,
+        rho_nv: 0.0,
+        rho_ri: 0.0,
+        rho_rv: 0.0,
+        rho_iv: 0.0,
+    };
+    let make_model = |kv: f64| {
+        SvJyModel::new(SvJyParams::continuous(
+            0.0,
+            0.0,
+            SvJyFactorVol::constant(0.0),
+            SvJyFactorVol::constant(0.0),
+            SvJyFactorVol::constant(0.5),
+            kv,
+            1.0,
+            1.0,
+            1.0,
+            zero_corr(),
+        ))
+        .unwrap()
+    };
+    let make_model_d2 = |kv: Dual2<1>| {
+        SvJyModel::new(SvJyParams::continuous(
+            Dual2::from_value(0.0),
+            Dual2::from_value(0.0),
+            SvJyFactorVol::constant(Dual2::from_value(0.0)),
+            SvJyFactorVol::constant(Dual2::from_value(0.0)),
+            SvJyFactorVol::constant(Dual2::from_value(0.5)),
+            kv,
+            Dual2::from_value(1.0),
+            Dual2::from_value(1.0),
+            Dual2::from_value(1.0),
+            SvJyCorrelation {
+                rho_nr: Dual2::from_value(0.0),
+                rho_ni: Dual2::from_value(0.0),
+                rho_nv: Dual2::from_value(0.0),
+                rho_ri: Dual2::from_value(0.0),
+                rho_rv: Dual2::from_value(0.0),
+                rho_iv: Dual2::from_value(0.0),
+            },
+        ))
+        .unwrap()
+    };
+
+    let kv_star = 0.5_f64.sqrt();
+    let riccati = SvJyRiccatiConfig::default();
+    let eval_f64 = |kv: f64| {
+        make_model(kv)
+            .normalized_characteristic_function(
+                0.0,
+                2.0,
+                2.0,
+                SvJyComplex::from_f64(0.0, -2.0),
+                riccati,
+            )
+            .unwrap()
+            .log_transform
+            .re
+    };
+
+    // Check exact D^2 = 0 (kv_star), near-zero D^2 < 0 / > 0, and splice boundary d*h ~ 0.08.
+    let eps1 = 1e-5;
+    let eps2 = 1e-4;
+    for &kv in &[
+        kv_star,
+        kv_star - 1e-7,
+        kv_star + 1e-7,
+        (0.5 + 0.039_9_f64.powi(2)).sqrt(), // d*h = 0.0798 (even-series branch)
+        (0.5 + 0.040_1_f64.powi(2)).sqrt(), // d*h = 0.0802 (AMS sqrt_rhp branch)
+    ] {
+        let res = make_model_d2(Dual2::<1>::variable(kv, 0))
+            .normalized_characteristic_function(
+                0.0,
+                2.0,
+                2.0,
+                SvJyComplex::from_f64(0.0, -2.0),
+                riccati,
+            )
+            .unwrap()
+            .log_transform
+            .re;
+        let f0 = eval_f64(kv);
+        let fd1 = (eval_f64(kv + eps1) - eval_f64(kv - eps1)) / (2.0 * eps1);
+        let fd2 = (eval_f64(kv + eps2) - 2.0 * f0 + eval_f64(kv - eps2)) / (eps2 * eps2);
+        near(res.val, f0, 1e-13, "D->0 primal");
+        near(res.d1[0], fd1, 1e-8, "D->0 Dual2 d1 vs FD");
+        near(res.d2[0][0], fd2, 1e-6, "D->0 Dual2 d2 vs FD");
+    }
+
+    // Verify TapeVar reverse-mode matches Dual2 d1 right at exact D^2 = 0.
+    let (tv_v, tv_g) = TapeScope::value_and_gradient(&[kv_star], |vars| {
+        let m = SvJyModel::new(SvJyParams::continuous(
+            TapeVar::from_f64(0.0),
+            TapeVar::from_f64(0.0),
+            SvJyFactorVol::constant(TapeVar::from_f64(0.0)),
+            SvJyFactorVol::constant(TapeVar::from_f64(0.0)),
+            SvJyFactorVol::constant(TapeVar::from_f64(0.5)),
+            vars[0],
+            TapeVar::from_f64(1.0),
+            TapeVar::from_f64(1.0),
+            TapeVar::from_f64(1.0),
+            SvJyCorrelation {
+                rho_nr: TapeVar::from_f64(0.0),
+                rho_ni: TapeVar::from_f64(0.0),
+                rho_nv: TapeVar::from_f64(0.0),
+                rho_ri: TapeVar::from_f64(0.0),
+                rho_rv: TapeVar::from_f64(0.0),
+                rho_iv: TapeVar::from_f64(0.0),
+            },
+        ))
+        .unwrap();
+        m.normalized_characteristic_function(
+            0.0,
+            2.0,
+            2.0,
+            SvJyComplex::from_f64(0.0, -2.0),
+            riccati,
+        )
+        .unwrap()
+        .log_transform
+        .re
+    });
+    let fd1_star = (eval_f64(kv_star + eps1) - eval_f64(kv_star - eps1)) / (2.0 * eps1);
+    near(tv_v, eval_f64(kv_star), 1e-13, "D=0 TapeVar primal");
+    near(tv_g[0], fd1_star, 1e-8, "D=0 TapeVar d1 vs FD");
+
+    // Verify SvJyComplex::log1p_ratio Dual2 continuity right across the 0.15 splice.
+    let z_lo = SvJyComplex::new(Dual2::<1>::variable(0.149_999, 0), Dual2::from_value(0.0));
+    let z_hi = SvJyComplex::new(Dual2::<1>::variable(0.150_001, 0), Dual2::from_value(0.0));
+    let f_lo = z_lo.log1p_ratio().re;
+    let f_hi = z_hi.log1p_ratio().re;
+    // Compare extrapolated d2 across the 2e-6 gap (exact d3 of ln(1+z)/z at 0.15 is ~O(1)).
+    near(f_lo.d1[0], f_hi.d1[0], 1e-5, "log1p_ratio d1 splice");
+    near(f_lo.d2[0][0], f_hi.d2[0][0], 5e-5, "log1p_ratio d2 splice");
+    // Exact check against analytic d2/dz2 (ln(1+z)/z) at z = 0.149999 and 0.150001:
+    for (z, f) in [(0.149_999_f64, f_lo), (0.150_001_f64, f_hi)] {
+        let opz = 1.0 + z;
+        let ln1pz = z.ln_1p();
+        let exact_d1 = (z / opz - ln1pz) / (z * z);
+        let exact_d2 = (-z * (2.0 + 3.0 * z) / (opz * opz) + 2.0 * ln1pz) / (z * z * z);
+        near(f.d1[0], exact_d1, 1e-12, "log1p_ratio exact d1");
+        near(f.d2[0][0], exact_d2, 1e-11, "log1p_ratio exact d2");
+    }
+}
+
+// ============================================================================
+// Regression Test 8: Outward-Drift Boundary M-Matrix Stability in HV-ADI
+// ============================================================================
+
+#[test]
+fn test_8_adi_outward_boundary_drift_m_matrix_stability() {
+    // High sigma_I + high V_max + uniform grid (stretch_xy = 0) + coarse steps_per_year = 2
+    // forces th_dt * |drift| / h >> 1 on outward boundaries (z = -z_max and y = +/- y_max).
+    // Clamping outward boundary drift to homogeneous Neumann outflow keeps (I - th_dt A)
+    // unconditionally an M-matrix (zero NaN / pivot breakdown / blowup).
+    let stress_model = SvJyModel::new(SvJyParams::continuous(
+        0.04,
+        0.03,
+        SvJyFactorVol::constant(0.015),
+        SvJyFactorVol::constant(0.010),
+        SvJyFactorVol::constant(0.12),
+        0.8,
+        1.0,
+        1.2,
+        1.0,
+        SvJyCorrelation {
+            rho_nr: 0.4,
+            rho_ni: -0.2,
+            rho_nv: -0.1,
+            rho_ri: 0.2,
+            rho_rv: -0.1,
+            rho_iv: -0.4,
+        },
+    ))
+    .unwrap();
+    let (df5, fwd5) = flat_curve_factors(0.035, 0.012, 5.0);
+
+    // 8a. 2D ZCIIS ADI on uniform fine grid with coarse time steps (drift_z = -0.5 * var_f * V < 0).
+    let stress_2d = SvJyAdiConfig {
+        n_y: 81,
+        n_v: 25,
+        steps_per_year: 2,
+        rannacher_steps: 2,
+        stretch_xy: 0.0,
+        stretch_v: 0.0,
+        fixed_domain: Some((0.0, 1.2, 20.0)),
+        ..SvJyAdiConfig::default_2d()
+    };
+    let berm = SvJyBermudanZciisSwaption {
+        notional: 100.0,
+        strike_ratio: 1.10,
+        exercise_times: vec![2.0],
+        maturity_time: 5.0,
+        discount_factor_tm: df5,
+        forward_cpi_ratio_tm: fwd5,
+        is_payer: true,
+    };
+    let eur_ref = stress_model
+        .price_european_zciis_swaption(
+            100.0,
+            df5,
+            2.0,
+            5.0,
+            fwd5,
+            1.10,
+            true,
+            SvJyFourierConfig::cos(256, 12.0),
+        )
+        .unwrap()
+        .npv;
+    let adi_2d_px = price_bermudan_zciis_swaption_adi(&stress_model, &berm, &stress_2d).unwrap();
+    assert!(
+        adi_2d_px.is_finite() && adi_2d_px > 0.0 && (adi_2d_px - eur_ref).abs() < 1.0,
+        "2D ADI outward-drift stress failed: adi={adi_2d_px:.6}, ref={eur_ref:.6}"
+    );
+
+    // 8b. 3D Linker ADI on uniform grid with coarse time steps (outward drift on y = +/- y_max).
+    let (df3, fwd3) = flat_curve_factors(0.035, 0.012, 3.0);
+    let linker = SvJyCallableFlooredLinker {
+        notional: 100.0,
+        maturity_time: 3.0,
+        maturity_discount_factor: df3,
+        maturity_forward_cpi_ratio: fwd3,
+        deflation_floor_ratio: 1.0,
+        accrued_at_valuation: 0.0,
+        coupons: Vec::new(),
+        events: Vec::new(),
+    };
+    let stress_3d = SvJyAdiConfig {
+        n_x: 13,
+        n_y: 41,
+        n_v: 13,
+        steps_per_year: 2,
+        rannacher_steps: 2,
+        stretch_xy: 0.0,
+        stretch_v: 0.0,
+        fixed_domain: Some((0.25, 1.0, 20.0)),
+        ..SvJyAdiConfig::default()
+    };
+    let linker_px = price_callable_floored_linker_adi(&stress_model, &linker, 0.0, &stress_3d)
+        .unwrap()
+        .dirty_npv;
+    let exact_bullet = 100.0 * df3 * fwd3
+        + stress_model
+            .price_deflation_floor(
+                100.0,
+                df3,
+                3.0,
+                3.0,
+                fwd3,
+                1.0,
+                SvJyFourierConfig::cos(256, 12.0),
+            )
+            .unwrap()
+            .npv;
+    assert!(
+        linker_px.is_finite() && linker_px > 0.0 && (linker_px - exact_bullet).abs() < 1.5,
+        "3D ADI outward-drift stress failed: adi={linker_px:.6}, exact={exact_bullet:.6}"
+    );
+}
+
+// ============================================================================
+// Regression Test 9: Smooth MC d/d(xi_v) at xi_v = 0+, Linker Event Validation
+// & MC Output Finiteness / TapeScope Rollback Guards
+// ============================================================================
+
+#[test]
+fn test_9_mc_smooth_xi_v_zero_ad_linker_event_validation_and_finiteness_guards() {
+    // 9a. Smooth MC d/d(xi_v) at xi_v = 0+ matches CRN right-hand FD, TapeVar, and Fourier COS!
+    let (df4, fwd4) = flat_curve_factors(0.035, 0.012, 4.0);
+    let rho0 = -0.60_f64;
+    let mc_cfg = SvJyMcConfig {
+        num_paths: 16_384,
+        steps_per_year: 24,
+        seed: 2026_0909,
+        antithetic: true,
+    };
+
+    let m_d1 = sample_sv_jy(Dual::<1>::variable(0.0, 0), Dual::from_value(rho0));
+    let mc_d1 = price_european_ratio_option_mc(
+        &m_d1,
+        Dual::from_value(100.0),
+        0.0,
+        4.0,
+        4.0,
+        Dual::from_value(df4),
+        Dual::from_value(fwd4),
+        Dual::from_value(1.0),
+        false,
+        mc_cfg,
+    )
+    .unwrap();
+
+    // Right-hand CRN MC finite difference at xi_v = 0 -> eps (exact same RNG stream).
+    let eps = 1e-4;
+    let mc_0 = price_european_ratio_option_mc(
+        &sample_sv_jy(0.0, rho0),
+        100.0,
+        0.0,
+        4.0,
+        4.0,
+        df4,
+        fwd4,
+        1.0,
+        false,
+        mc_cfg,
+    )
+    .unwrap()
+    .npv;
+    let mc_eps = price_european_ratio_option_mc(
+        &sample_sv_jy(eps, rho0),
+        100.0,
+        0.0,
+        4.0,
+        4.0,
+        df4,
+        fwd4,
+        1.0,
+        false,
+        mc_cfg,
+    )
+    .unwrap()
+    .npv;
+    let mc_fd_right = (mc_eps - mc_0) / eps;
+
+    // Exact Fourier COS d/d(xi_v) at xi_v = 0+.
+    let cos_d1 = m_d1
+        .price_deflation_floor(
+            Dual::from_value(100.0),
+            Dual::from_value(df4),
+            4.0,
+            4.0,
+            Dual::from_value(fwd4),
+            Dual::from_value(1.0),
+            SvJyFourierConfig::cos(256, 12.0),
+        )
+        .unwrap()
+        .npv;
+
+    // Non-zero negative-rho skew sensitivity must NOT collapse to 0!
+    assert!(
+        cos_d1.d[0] > 0.05 && mc_d1.npv.d[0] > 0.05,
+        "Expected strictly positive deflation-floor d/d(xi_v) at xi_v=0+: mc={:.6}, cos={:.6}",
+        mc_d1.npv.d[0],
+        cos_d1.d[0]
+    );
+    near(
+        mc_d1.npv.d[0],
+        mc_fd_right,
+        2e-3,
+        "MC pathwise Dual d/d(xi_v) at xi_v=0+ vs CRN FD",
+    );
+    near(
+        mc_d1.npv.d[0],
+        cos_d1.d[0],
+        0.04,
+        "MC pathwise Dual d/d(xi_v) at xi_v=0+ vs exact Fourier COS",
+    );
+
+    // TapeVar reverse-mode gradient at xi_v = 0+ matches Dual<1> to machine precision.
+    let (tv_px, tv_grad) = TapeScope::value_and_gradient(&[0.0_f64], |vars| {
+        let m_tv = sample_sv_jy(vars[0], TapeVar::from_f64(rho0));
+        price_european_ratio_option_mc(
+            &m_tv,
+            TapeVar::from_f64(100.0),
+            0.0,
+            4.0,
+            4.0,
+            TapeVar::from_f64(df4),
+            TapeVar::from_f64(fwd4),
+            TapeVar::from_f64(1.0),
+            false,
+            mc_cfg,
+        )
+        .unwrap()
+        .npv
+    });
+    near(tv_px, mc_d1.npv.val, 1e-12, "MC TapeVar primal at xi_v=0");
+    near(
+        tv_grad[0],
+        mc_d1.npv.d[0],
+        1e-10,
+        "MC TapeVar d/d(xi_v) at xi_v=0+ vs Dual",
+    );
+
+    // 9b. SvJyCallableFlooredLinker::validate rejects duplicate (time, is_call) & put > call strike.
+    let (df2, fwd2) = flat_curve_factors(0.035, 0.012, 2.0);
+    let base_linker = SvJyCallableFlooredLinker {
+        notional: 100.0,
+        maturity_time: 4.0,
+        maturity_discount_factor: df4,
+        maturity_forward_cpi_ratio: fwd4,
+        deflation_floor_ratio: 1.0,
+        accrued_at_valuation: 0.0,
+        coupons: Vec::new(),
+        events: Vec::new(),
+    };
+    let make_ev = |time, is_call, strike| SvJyLinkerExerciseEvent {
+        time,
+        is_call,
+        strike_type: SvJyLinkerStrikeType::Nominal,
+        strike_price: strike,
+        accrued_interest: 0.0,
+        discount_factor: df2,
+        forward_cpi_ratio: fwd2,
+    };
+    let mut dup_call = base_linker.clone();
+    dup_call.events = vec![make_ev(2.0, true, 105.0), make_ev(2.0, true, 106.0)];
+    assert!(matches!(
+        dup_call.validate(),
+        Err(SvJyInflationError::InvalidParameters(_))
+    ));
+    let mut dup_put = base_linker.clone();
+    dup_put.events = vec![make_ev(2.0, false, 98.0), make_ev(2.0, false, 99.0)];
+    assert!(matches!(
+        dup_put.validate(),
+        Err(SvJyInflationError::InvalidParameters(_))
+    ));
+    let mut inverted = base_linker.clone();
+    inverted.events = vec![make_ev(2.0, true, 102.0), make_ev(2.0, false, 105.0)];
+    assert!(matches!(
+        inverted.validate(),
+        Err(SvJyInflationError::InvalidParameters(_))
+    ));
+    let mut valid_collar = base_linker;
+    valid_collar.events = vec![make_ev(2.0, true, 105.0), make_ev(2.0, false, 100.0)];
+    assert!(valid_collar.validate().is_ok());
+
+    // 9c. MC finiteness guard returns Err(NumericalFailure) and rolls back TapeScope cleanly.
+    let (_, tape_ok) = TapeScope::value_and_gradient(&[0.5_f64], |vars| {
+        let x = vars[0];
+        let m_tv = sample_sv_jy(x, TapeVar::from_f64(-0.4));
+        let ovf = price_european_ratio_option_mc(
+            &m_tv,
+            TapeVar::from_f64(1e300),
+            0.0,
+            4.0,
+            4.0,
+            TapeVar::from_f64(df4),
+            TapeVar::from_f64(1e300),
+            TapeVar::from_f64(1.0),
+            true,
+            SvJyMcConfig {
+                num_paths: 16,
+                steps_per_year: 4,
+                seed: 42,
+                antithetic: true,
+            },
+        );
+        assert!(matches!(ovf, Err(SvJyInflationError::NumericalFailure(_))));
+        x * x
+    });
+    near(
+        tape_ok[0],
+        1.0,
+        1e-14,
+        "TapeScope rollback after MC NumericalFailure",
     );
 }

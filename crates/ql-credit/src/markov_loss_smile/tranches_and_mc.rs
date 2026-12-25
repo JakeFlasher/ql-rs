@@ -835,7 +835,7 @@ pub fn simulate_markov_loss_mc(
                         (1.0, sf.volatility * dt.sqrt())
                     };
                     let x_next_ou = x * dec + std_ou * rng.next_normal();
-                    let (mut rem, mut x_eff, mut jumps) = (dt, 0.5 * (x + x_next_ou), 0usize);
+                    let (mut rem, mut x_eff, mut jump_dx) = (dt, 0.5 * (x + x_next_ou), 0.0_f64);
                     while rem > 0.0 && n < n_pool {
                         let lam = (n_pool - n) as f64 * rates[n] * sf.link.eval_inner(x_eff)?;
                         if lam <= 0.0 {
@@ -847,10 +847,10 @@ pub fn simulate_markov_loss_mc(
                         }
                         rem -= wait;
                         n += 1;
-                        jumps += 1;
+                        jump_dx += sf.default_jump * (-sf.mean_reversion * rem).exp();
                         x_eff += sf.default_jump;
                     }
-                    x = x_next_ou + (jumps as f64) * sf.default_jump;
+                    x = x_next_ou + jump_dx;
                     if let Some(ts) = cfg.forward_start_time
                         && (w[1] - ts).abs() <= 1e-11
                     {

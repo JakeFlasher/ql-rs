@@ -7,11 +7,12 @@ use super::calibration::{
     try_calibrate_fx_triangle_local_corr, validate_calibrated_surface,
 };
 use super::exotic_adi::{
-    FxTriangleAdiConfig, FxTriangleAdiReport, FxTrianglePayoff, KnockOutDirection, RainbowKind,
-    TriangleBarrierMonitoring, try_price_fx_triangle_exotic_adi,
+    FxTriangleAdiConfig, FxTriangleAdiReport, FxTriangleKnockOutDirection, FxTrianglePayoff,
+    RainbowKind, TriangleBarrierMonitoring, try_price_fx_triangle_exotic_adi,
 };
 use super::{
-    FxTriangleError, FxTriangleMarket, MAX_TRIANGLE_MC_PATHS, MAX_TRIANGLE_MC_STEPS, linear_bracket,
+    FxTriangleError, FxTriangleMarket, MAX_TRIANGLE_MC_PATHS, MAX_TRIANGLE_MC_STEPS,
+    build_time_knots, linear_bracket,
 };
 use crate::FxSmileQuote;
 use crate::fx_slv_tarf_adi::FxVannaVolgaDupireSurface;
@@ -223,28 +224,6 @@ pub fn try_price_fx_triangle_exotic_mc(
     let expiry = cal.expiry;
     let y0 = cal.market.spot_y;
 
-    // Immediate breach shortcut for continuous cross-pair knock-out.
-    if let FxTrianglePayoff::CrossPairKnockOut {
-        barrier_y,
-        barrier_dir,
-        monitoring: TriangleBarrierMonitoring::Continuous,
-        ..
-    } = payoff
-    {
-        let breached = match barrier_dir {
-            KnockOutDirection::UpAndOut => y0 >= *barrier_y,
-            KnockOutDirection::DownAndOut => y0 <= *barrier_y,
-        };
-        if breached {
-            return Ok(FxTriangleMcReport {
-                price: 0.0,
-                std_error: 0.0,
-                paths_simulated: cfg.n_paths,
-                time_steps: 0,
-            });
-        }
-    }
-
     // Build MC time grid aligned to any discrete barrier observation times.
     let base_steps = ((expiry * cfg.steps_per_year as f64).ceil() as usize).max(8);
     let discrete_times: &[f64] = match payoff {
@@ -254,33 +233,36 @@ pub fn try_price_fx_triangle_exotic_mc(
         } => times.as_slice(),
         _ => &[],
     };
-    let mut knots = Vec::with_capacity(base_steps + discrete_times.len() + 2);
-    knots.push(0.0);
-    for m in 1..base_steps {
-        knots.push(expiry * (m as f64 / base_steps as f64));
-    }
-    for &td in discrete_times {
-        knots.push(td);
-    }
-    knots.push(expiry);
-    knots.sort_by(|a, b| a.total_cmp(b));
-    let mut mc_times = Vec::with_capacity(knots.len());
-    for t in knots {
-        if mc_times
-            .last()
-            .is_none_or(|&prev| t - prev > 1e-12 * expiry)
-        {
-            mc_times.push(t);
-        }
-    }
-    if let Some(last) = mc_times.last_mut() {
-        *last = expiry;
-    }
-    let n_steps = mc_times.len() - 1;
+    let mc_knots = build_time_knots(expiry, base_steps, discrete_times);
+    let obs_at_zero = mc_knots.first().is_some_and(|k| k.1);
+    let n_steps = mc_knots.len() - 1;
     if n_steps == 0 || n_steps > MAX_TRIANGLE_MC_STEPS {
         return Err(FxTriangleError::InvalidInput(
             "MC time step count exceeds MAX_TRIANGLE_MC_STEPS",
         ));
+    }
+
+    // Immediate t = 0 breach shortcut for continuous knock-out or discrete observation merged into t = 0.
+    if let FxTrianglePayoff::CrossPairKnockOut {
+        barrier_y,
+        barrier_dir,
+        monitoring,
+        ..
+    } = payoff
+        && (matches!(monitoring, TriangleBarrierMonitoring::Continuous) || obs_at_zero)
+    {
+        let breached = match barrier_dir {
+            FxTriangleKnockOutDirection::UpAndOut => y0 >= *barrier_y,
+            FxTriangleKnockOutDirection::DownAndOut => y0 <= *barrier_y,
+        };
+        if breached {
+            return Ok(FxTriangleMcReport {
+                price: 0.0,
+                std_error: 0.0,
+                paths_simulated: cfg.n_paths,
+                time_steps: 0,
+            });
+        }
     }
 
     // Precompute time-interpolated local-vol and local-correlation tables at each MC step midpoint.
@@ -308,7 +290,7 @@ pub fn try_price_fx_triangle_exotic_mc(
     };
 
     for m in 0..n_steps {
-        let (t0, t1) = (mc_times[m], mc_times[m + 1]);
+        let (t0, t1) = (mc_knots[m].0, mc_knots[m + 1].0);
         let tm = 0.5 * (t0 + t1);
         let dt = t1 - t0;
         let (it, wt) = linear_bracket(&cal.times, tm);
@@ -336,10 +318,7 @@ pub fn try_price_fx_triangle_exotic_mc(
         );
         step_dt.push(dt);
         step_sqrt_dt.push(dt.sqrt());
-        let is_obs = discrete_times
-            .iter()
-            .any(|&td| (t1 - td).abs() <= 1e-10 * expiry.max(1.0));
-        step_is_obs.push(is_obs);
+        step_is_obs.push(mc_knots[m + 1].1);
         if let Some((barrier_y, _, _)) = ko_info {
             step_y_bar_lo.push((barrier_y / cal.market.forward_y(t0)).ln());
             step_y_bar_hi.push((barrier_y / cal.market.forward_y(t1)).ln());
@@ -367,9 +346,11 @@ pub fn try_price_fx_triangle_exotic_mc(
     let neg_two = F64x8::splat(-2.0);
     let eps_var = F64x8::splat(1e-24);
 
-    // Exact equal-weight accumulation across all `n_paths` (including odd final draw).
+    // Exact equal-weight accumulation across all `n_paths` via O(1)-memory Welford pair variance.
     let mut sum_paths = 0.0_f64;
-    let mut full_pair_avgs = Vec::with_capacity(n_paths / 2);
+    let mut full_pairs = 0usize;
+    let mut mean_pair = 0.0_f64;
+    let mut m2_pair = 0.0_f64;
     let mut unpaired_val: Option<f64> = None;
 
     for b in 0..n_batches {
@@ -414,10 +395,10 @@ pub fn try_price_fx_triangle_exotic_mc(
                 let yb1 = F64x8::splat(step_y_bar_hi[m]);
                 if is_continuous {
                     let (d0_p, d1_p, d0_a, d1_a) = match dir {
-                        KnockOutDirection::UpAndOut => {
+                        FxTriangleKnockOutDirection::UpAndOut => {
                             (yb0 - yp_prev, yb1 - yp, yb0 - ya_prev, yb1 - ya)
                         }
-                        KnockOutDirection::DownAndOut => {
+                        FxTriangleKnockOutDirection::DownAndOut => {
                             (yp_prev - yb0, yp - yb1, ya_prev - yb0, ya - yb1)
                         }
                     };
@@ -432,12 +413,12 @@ pub fn try_price_fx_triangle_exotic_mc(
                     surv_a *= alive_a.select((one - hit_a).simd_max(zero), zero);
                 } else if step_is_obs[m] {
                     let alive_p = match dir {
-                        KnockOutDirection::UpAndOut => yp.simd_lt(yb1),
-                        KnockOutDirection::DownAndOut => yp.simd_gt(yb1),
+                        FxTriangleKnockOutDirection::UpAndOut => yp.simd_lt(yb1),
+                        FxTriangleKnockOutDirection::DownAndOut => yp.simd_gt(yb1),
                     };
                     let alive_a = match dir {
-                        KnockOutDirection::UpAndOut => ya.simd_lt(yb1),
-                        KnockOutDirection::DownAndOut => ya.simd_gt(yb1),
+                        FxTriangleKnockOutDirection::UpAndOut => ya.simd_lt(yb1),
+                        FxTriangleKnockOutDirection::DownAndOut => ya.simd_gt(yb1),
                     };
                     surv_p = alive_p.select(surv_p, zero);
                     surv_a = alive_a.select(surv_a, zero);
@@ -466,7 +447,11 @@ pub fn try_price_fx_triangle_exotic_mc(
                 let p1 = pay_p[lane];
                 let p2 = pay_a[lane];
                 sum_paths += p1 + p2;
-                full_pair_avgs.push(0.5 * (p1 + p2));
+                let avg = 0.5 * (p1 + p2);
+                full_pairs += 1;
+                let delta = avg - mean_pair;
+                mean_pair += delta / full_pairs as f64;
+                m2_pair += delta * (avg - mean_pair);
             } else {
                 let p1 = pay_p[lane];
                 sum_paths += p1;
@@ -479,11 +464,7 @@ pub fn try_price_fx_triangle_exotic_mc(
     let std_error = if n_pairs <= 1 {
         0.0
     } else {
-        let mut ss = 0.0_f64;
-        for &avg in &full_pair_avgs {
-            let d = avg - mean;
-            ss += 4.0 * d * d;
-        }
+        let mut ss = 4.0 * (m2_pair + full_pairs as f64 * (mean_pair - mean).powi(2));
         if let Some(last) = unpaired_val {
             let d = last - mean;
             ss += d * d;

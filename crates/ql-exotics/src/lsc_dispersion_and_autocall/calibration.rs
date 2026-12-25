@@ -50,6 +50,14 @@ impl LangnauCalibrationConfig {
                 "Langnau calibration requires non-empty expiries and log_moneyness".into(),
             ));
         }
+        if expiries.iter().any(|&t| !t.is_finite() || t <= 0.0)
+            || expiries.windows(2).any(|w| w[1] <= w[0])
+        {
+            return Err(LscExoticError::InvalidInput(
+                "Langnau calibration expiries must be finite, positive, and strictly increasing"
+                    .into(),
+            ));
+        }
         if log_moneyness.iter().any(|y| !y.is_finite())
             || log_moneyness.windows(2).any(|w| w[1] <= w[0])
         {
@@ -57,14 +65,15 @@ impl LangnauCalibrationConfig {
                 "log_moneyness nodes must be finite and strictly increasing".into(),
             ));
         }
+        let market_f64 = market.to_f64();
         let mut strike_grid = Vec::with_capacity(expiries.len());
         for &t in &expiries {
-            if !t.is_finite() || t <= 0.0 {
-                return Err(LscExoticError::InvalidInput(
-                    "Langnau calibration expiries must be finite and > 0".into(),
-                ));
+            let fwd = market_f64.index_forward(t);
+            if !fwd.is_finite() || fwd <= 0.0 {
+                return Err(LscExoticError::InvalidInput(format!(
+                    "Langnau calibration requires finite positive index forward at t={t}"
+                )));
             }
-            let fwd = market.index_forward(t).val();
             strike_grid.push(log_moneyness.iter().map(|&y| fwd * y.exp()).collect());
         }
         Ok(Self {
@@ -615,9 +624,9 @@ fn solve_comonotonic_quantile<T: Real>(
     }
 
     // Lift z_star into <T: Real> via try_ift_lift_1d.
-    let (mut g_z, mut g_zz) = (T::zero(), 0.0);
+    let (mut sum_s, mut g_z, mut g_zz) = (T::zero(), T::zero(), 0.0);
     for i in 0..d {
-        let (_, ds, d2s) = constituent_quantile_spot_and_derivs(
+        let (s, ds, d2s) = constituent_quantile_spot_and_derivs(
             &market.constituent_surfaces[i],
             fwds[i],
             t,
@@ -625,32 +634,13 @@ fn solve_comonotonic_quantile<T: Real>(
             tol,
             max_iter,
         )?;
+        sum_s += market.index_weights[i] * s;
         g_z += market.index_weights[i] * ds;
         g_zz += market.index_weights[i].val() * d2s;
     }
 
-    let z_lifted = try_ift_lift_1d(
-        z_star,
-        |z_const| {
-            let mut acc = T::zero();
-            for i in 0..d {
-                let (s, _, _) = constituent_quantile_spot_and_derivs(
-                    &market.constituent_surfaces[i],
-                    fwds[i],
-                    t,
-                    z_const,
-                    tol,
-                    max_iter,
-                )
-                .expect("bracketed constituent quantile");
-                acc += market.index_weights[i] * s;
-            }
-            acc - T::from_f64(strike_k)
-        },
-        g_z,
-        g_zz,
-    )
-    .map_err(|e| LscExoticError::CalibrationFailed(format!("Langnau outer IFT lift: {e}")))?;
+    let z_lifted = try_ift_lift_1d(z_star, |_| sum_s - T::from_f64(strike_k), g_z, g_zz)
+        .map_err(|e| LscExoticError::CalibrationFailed(format!("Langnau outer IFT lift: {e}")))?;
 
     // Re-evaluate matched spots S_i*(z_lifted) so every S_i* carries full joint AD sensitivities.
     let mut s_star = Vec::with_capacity(d);

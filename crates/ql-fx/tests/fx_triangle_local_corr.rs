@@ -15,8 +15,8 @@ use ql_curves::{DiscountCurve, FlatForwardCurve};
 use ql_fx::{
     CalibratedFxTriangleLocalCorr, ConstantFxLocalVol, FxMarketSmileQuotes, FxSmileQuote,
     FxTriangleAdiConfig, FxTriangleCalibrationConfig, FxTriangleDiscountCurve, FxTriangleError,
-    FxTriangleMarket, FxTriangleMcConfig, FxTriangleNinePillarQuotes, FxTrianglePayoff,
-    FxTriangleSmileBackend, FxVannaVolgaDupireSurface, KnockOutDirection, MAX_TRIANGLE_GRID_CELLS,
+    FxTriangleKnockOutDirection, FxTriangleMarket, FxTriangleMcConfig, FxTriangleNinePillarQuotes,
+    FxTrianglePayoff, FxTriangleSmileBackend, FxVannaVolgaDupireSurface, MAX_TRIANGLE_GRID_CELLS,
     MAX_TRIANGLE_MC_PATHS, MAX_TRIANGLE_TIME_STEPS, RainbowKind, SabrFxDeltaConvention,
     SabrFxDeltaSmileSection, SabrFxDupireSurface, TriangleBarrierMonitoring,
     smooth_clamp_correlation, try_calibrate_and_price_triangle_from_quotes,
@@ -637,7 +637,7 @@ fn test_adi_vs_simd_mc_parity_cross_ko_rainbows_and_baskets() {
                 strike_z: 1.08,
                 is_call: true,
                 barrier_y: 164.0,
-                barrier_dir: KnockOutDirection::UpAndOut,
+                barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
                 monitoring: TriangleBarrierMonitoring::Continuous,
                 settle_in_pivot_c2: true,
                 notional: 100.0,
@@ -649,7 +649,7 @@ fn test_adi_vs_simd_mc_parity_cross_ko_rainbows_and_baskets() {
                 strike_z: 1.11,
                 is_call: false,
                 barrier_y: 134.0,
-                barrier_dir: KnockOutDirection::DownAndOut,
+                barrier_dir: FxTriangleKnockOutDirection::DownAndOut,
                 monitoring: TriangleBarrierMonitoring::Continuous,
                 settle_in_pivot_c2: false,
                 notional: 1.0,
@@ -661,7 +661,7 @@ fn test_adi_vs_simd_mc_parity_cross_ko_rainbows_and_baskets() {
                 strike_z: 1.07,
                 is_call: true,
                 barrier_y: 162.0,
-                barrier_dir: KnockOutDirection::UpAndOut,
+                barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
                 monitoring: TriangleBarrierMonitoring::Discrete {
                     times: vec![0.25, 0.50, 0.75, 1.0],
                 },
@@ -1272,7 +1272,7 @@ fn test_smooth_c2_clamp_arbitrage_diagnostics_and_error_contracts_zero_tape_leak
                 strike_z: TapeVar::from_f64(1.08),
                 is_call: true,
                 barrier_y: TapeVar::from_f64(165.0),
-                barrier_dir: KnockOutDirection::UpAndOut,
+                barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
                 monitoring: TriangleBarrierMonitoring::Discrete {
                     times: vec![0.5, 1.5],
                 },
@@ -1374,7 +1374,7 @@ fn test_continuous_ko_ad_pde_greeks_multi_tenor_sabr_and_edge_cases() {
         strike_z: 1.07,
         is_call: true,
         barrier_y: 163.0,
-        barrier_dir: KnockOutDirection::UpAndOut,
+        barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
         monitoring: TriangleBarrierMonitoring::Continuous,
         settle_in_pivot_c2: true,
         notional: 100.0,
@@ -1632,7 +1632,7 @@ fn test_continuous_ko_ad_pde_greeks_multi_tenor_sabr_and_edge_cases() {
         strike_z: 1.08,
         is_call: true,
         barrier_y: 145.0, // Below spot_y = 150 => immediate up-and-out breach!
-        barrier_dir: KnockOutDirection::UpAndOut,
+        barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
         monitoring: TriangleBarrierMonitoring::Continuous,
         settle_in_pivot_c2: true,
         notional: 100.0,
@@ -1666,4 +1666,819 @@ fn test_continuous_ko_ad_pde_greeks_multi_tenor_sabr_and_edge_cases() {
             assert_eq!(est.std_error, 0.0);
         }
     }
+}
+
+// =============================================================================
+// Regression Tests for Adversarial Audit #201 Fixes
+// =============================================================================
+
+#[test]
+fn test_regression_discrete_barrier_near_zero_near_expiry_and_short_expiry() {
+    let market = realistic_eur_usd_jpy_market();
+    let expiry = 1.0;
+    let lv_x = ConstantFxLocalVol::try_new(0.11).unwrap();
+    let lv_y = ConstantFxLocalVol::try_new(0.10).unwrap();
+    let lv_z = ConstantFxLocalVol::try_new(0.078).unwrap();
+
+    let cal_cfg = FxTriangleCalibrationConfig {
+        nx: 41,
+        ny: 41,
+        nz: 41,
+        nt: 24,
+        ..Default::default()
+    };
+    let cal = try_calibrate_fx_triangle_local_corr(&market, expiry, &lv_x, &lv_y, &lv_z, &cal_cfg)
+        .unwrap();
+    let adi_cfg = FxTriangleAdiConfig {
+        nx: 41,
+        ny: 41,
+        nt: 24,
+        rannacher_steps: 2,
+        ..Default::default()
+    };
+    let mc_cfg = FxTriangleMcConfig {
+        n_paths: 16_384,
+        steps_per_year: 40,
+        seed: 202_601,
+    };
+
+    // 1. Near-0 discrete observation (td = 1e-13 * expiry) merged into t = 0:
+    //    breached UpAndOut, DownAndOut, and exact boundary equality must all knock out to 0.0.
+    for (barrier_y, dir) in [
+        (145.0, FxTriangleKnockOutDirection::UpAndOut),
+        (150.0, FxTriangleKnockOutDirection::UpAndOut),
+        (155.0, FxTriangleKnockOutDirection::DownAndOut),
+        (150.0, FxTriangleKnockOutDirection::DownAndOut),
+    ] {
+        let breached_disc = FxTrianglePayoff::CrossPairKnockOut {
+            strike_z: 1.08,
+            is_call: true,
+            barrier_y,
+            barrier_dir: dir,
+            monitoring: TriangleBarrierMonitoring::Discrete {
+                times: vec![1e-13 * expiry],
+            },
+            settle_in_pivot_c2: true,
+            notional: 100.0,
+        };
+        let adi = try_price_fx_triangle_exotic_adi(&cal, &breached_disc, &adi_cfg).unwrap();
+        let mc = try_price_fx_triangle_exotic_mc(&cal, &breached_disc, &mc_cfg).unwrap();
+        assert_eq!(
+            adi.price, 0.0,
+            "ADI near-0 breached ({dir:?}, H={barrier_y})"
+        );
+        assert_eq!(adi.delta_x, 0.0);
+        assert_eq!(adi.delta_y, 0.0);
+        assert_eq!(adi.time_steps_executed, 0);
+        assert_eq!(mc.price, 0.0, "MC near-0 breached ({dir:?}, H={barrier_y})");
+        assert_eq!(mc.std_error, 0.0);
+        assert_eq!(mc.time_steps, 0);
+    }
+
+    // Near-0 UN-breached discrete observation must survive at t = 0 and equal the cross vanilla.
+    let unbreached_disc = FxTrianglePayoff::CrossPairKnockOut {
+        strike_z: 1.08,
+        is_call: true,
+        barrier_y: 155.0,
+        barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
+        monitoring: TriangleBarrierMonitoring::Discrete {
+            times: vec![1e-13 * expiry],
+        },
+        settle_in_pivot_c2: true,
+        notional: 100.0,
+    };
+    let vanilla_cross = FxTrianglePayoff::CrossPairVanilla {
+        strike_z: 1.08,
+        is_call: true,
+        settle_in_pivot_c2: true,
+    };
+    let adi_alive = try_price_fx_triangle_exotic_adi(&cal, &unbreached_disc, &adi_cfg).unwrap();
+    let adi_van = try_price_fx_triangle_exotic_adi(&cal, &vanilla_cross, &adi_cfg).unwrap();
+    assert!(
+        (adi_alive.price - 100.0 * adi_van.price).abs() < 1e-12,
+        "Near-0 unbreached ADI {} vs 100*vanilla {}",
+        adi_alive.price,
+        100.0 * adi_van.price
+    );
+    let mc_alive = try_price_fx_triangle_exotic_mc(&cal, &unbreached_disc, &mc_cfg).unwrap();
+    let mc_van = try_price_fx_triangle_exotic_mc(&cal, &vanilla_cross, &mc_cfg).unwrap();
+    assert!(
+        (mc_alive.price - 100.0 * mc_van.price).abs() < 1e-12,
+        "Near-0 unbreached MC {} vs 100*vanilla {}",
+        mc_alive.price,
+        100.0 * mc_van.price
+    );
+
+    // 2. Near-expiry discrete observation in (1e-12*T, 1e-10*T] must be applied ONCE, not twice.
+    //    Place the barrier right on a coarse y_grid node so cell_overlap_fraction = 0.5 (0.5^2 = 0.25 if doubled).
+    //    Use rannacher_steps = 1 so both td = T and td = T - 5e-11 apply identical post-barrier Rannacher damping.
+    let coarse_adi = FxTriangleAdiConfig {
+        nx: 21,
+        ny: 21,
+        nt: 20,
+        rannacher_steps: 1,
+        ..Default::default()
+    };
+    let mid_bar_y = market.forward_y(expiry); // y_bar == 0.0 sits right on the center node (overlap = 0.5).
+    let make_near_expiry = |td: f64| FxTrianglePayoff::CrossPairKnockOut {
+        strike_z: 1.07,
+        is_call: true,
+        barrier_y: mid_bar_y,
+        barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
+        monitoring: TriangleBarrierMonitoring::Discrete { times: vec![td] },
+        settle_in_pivot_c2: true,
+        notional: 100.0,
+    };
+    let px_exact_t = try_price_fx_triangle_exotic_adi(&cal, &make_near_expiry(expiry), &coarse_adi)
+        .unwrap()
+        .price;
+    let px_merged_lo =
+        try_price_fx_triangle_exotic_adi(&cal, &make_near_expiry(expiry - 5e-13), &coarse_adi)
+            .unwrap()
+            .price;
+    let px_merged_hi =
+        try_price_fx_triangle_exotic_adi(&cal, &make_near_expiry(expiry + 5e-13), &coarse_adi)
+            .unwrap()
+            .price;
+    let px_window =
+        try_price_fx_triangle_exotic_adi(&cal, &make_near_expiry(expiry - 5e-11), &coarse_adi)
+            .unwrap()
+            .price;
+    assert!((px_merged_lo - px_exact_t).abs() < 1e-12);
+    assert!((px_merged_hi - px_exact_t).abs() < 1e-12);
+    // Before fix, squaring surv_y[j] at y_bar = 0 dropped px_window by > 0.05 on a 21-node grid.
+    assert!(
+        (px_window - px_exact_t).abs() < 1e-5,
+        "Near-expiry double-application check: td=T-5e-11 gave {px_window} vs td=T {px_exact_t}"
+    );
+    let mc_exact_t = try_price_fx_triangle_exotic_mc(&cal, &make_near_expiry(expiry), &mc_cfg)
+        .unwrap()
+        .price;
+    let mc_window =
+        try_price_fx_triangle_exotic_mc(&cal, &make_near_expiry(expiry - 5e-11), &mc_cfg)
+            .unwrap()
+            .price;
+    assert!(
+        (mc_window - mc_exact_t).abs() < 1e-2,
+        "MC near-expiry mismatch: {mc_window} vs {mc_exact_t}"
+    );
+
+    // 3. Very short expiry (expiry = 1e-9, dt = 5e-11 < 1e-10): exact scale invariance with T = 1.0
+    //    under zero rates proves interior steps are NOT falsely flagged as barrier observations.
+    let zero_mkt = FxTriangleMarket::try_from_flat_rates(162.0, 150.0, 0.0, 0.0, 0.0).unwrap();
+    let short_t = 1e-9;
+    let scale = short_t.sqrt();
+    let cal_ref = try_calibrate_fx_triangle_local_corr(
+        &zero_mkt,
+        1.0,
+        &ConstantFxLocalVol::try_new(0.11).unwrap(),
+        &ConstantFxLocalVol::try_new(0.10).unwrap(),
+        &ConstantFxLocalVol::try_new(0.078).unwrap(),
+        &FxTriangleCalibrationConfig {
+            nx: 35,
+            ny: 35,
+            nz: 35,
+            nt: 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cal_short = try_calibrate_fx_triangle_local_corr(
+        &zero_mkt,
+        short_t,
+        &ConstantFxLocalVol::try_new(0.11 / scale).unwrap(),
+        &ConstantFxLocalVol::try_new(0.10 / scale).unwrap(),
+        &ConstantFxLocalVol::try_new(0.078 / scale).unwrap(),
+        &FxTriangleCalibrationConfig {
+            nx: 35,
+            ny: 35,
+            nz: 35,
+            nt: 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pay_ref = FxTrianglePayoff::CrossPairKnockOut {
+        strike_z: 1.07,
+        is_call: true,
+        barrier_y: 155.0,
+        barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
+        monitoring: TriangleBarrierMonitoring::Discrete { times: vec![1.0] },
+        settle_in_pivot_c2: true,
+        notional: 100.0,
+    };
+    let pay_short = FxTrianglePayoff::CrossPairKnockOut {
+        strike_z: 1.07,
+        is_call: true,
+        barrier_y: 155.0,
+        barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
+        monitoring: TriangleBarrierMonitoring::Discrete {
+            times: vec![short_t],
+        },
+        settle_in_pivot_c2: true,
+        notional: 100.0,
+    };
+    let short_adi_cfg = FxTriangleAdiConfig {
+        nx: 35,
+        ny: 35,
+        nt: 20,
+        rannacher_steps: 2,
+        ..Default::default()
+    };
+    let adi_ref = try_price_fx_triangle_exotic_adi(&cal_ref, &pay_ref, &short_adi_cfg).unwrap();
+    let adi_short =
+        try_price_fx_triangle_exotic_adi(&cal_short, &pay_short, &short_adi_cfg).unwrap();
+    assert!(
+        (adi_short.price - adi_ref.price).abs() < 1e-8,
+        "Short-expiry scale invariance ADI: short={} vs ref={}",
+        adi_short.price,
+        adi_ref.price
+    );
+    let mc_ref = try_price_fx_triangle_exotic_mc(
+        &cal_ref,
+        &pay_ref,
+        &FxTriangleMcConfig {
+            n_paths: 16_384,
+            steps_per_year: 8,
+            seed: 555,
+        },
+    )
+    .unwrap();
+    let mc_short = try_price_fx_triangle_exotic_mc(
+        &cal_short,
+        &pay_short,
+        &FxTriangleMcConfig {
+            n_paths: 16_384,
+            steps_per_year: 8,
+            seed: 555,
+        },
+    )
+    .unwrap();
+    assert!(
+        (mc_short.price - mc_ref.price).abs() < 1e-8,
+        "Short-expiry scale invariance MC: short={} vs ref={}",
+        mc_short.price,
+        mc_ref.price
+    );
+}
+
+#[test]
+fn test_regression_continuous_ko_narrow_grid_and_custom_surface_validation() {
+    let market = realistic_eur_usd_jpy_market();
+    let expiry = 1.0;
+    let lv_x = ConstantFxLocalVol::try_new(0.12).unwrap();
+    let lv_y = ConstantFxLocalVol::try_new(0.10).unwrap();
+    let lv_z = ConstantFxLocalVol::try_new(0.09).unwrap();
+
+    // 1. Narrow half_x continuous KO ADI (where old wall overwrite at i=0, nx-1 injected an O(X_max)
+    //    step jump right next to j_bar) vs wide-grid reference and MC.
+    let cal_wide = try_calibrate_fx_triangle_local_corr(
+        &market,
+        expiry,
+        &lv_x,
+        &lv_y,
+        &lv_z,
+        &FxTriangleCalibrationConfig {
+            nx: 61,
+            ny: 61,
+            nz: 61,
+            nt: 40,
+            std_dev_width: 6.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cal_narrow = try_calibrate_fx_triangle_local_corr(
+        &market,
+        expiry,
+        &lv_x,
+        &lv_y,
+        &lv_z,
+        &FxTriangleCalibrationConfig {
+            nx: 45,
+            ny: 61,
+            nz: 45,
+            nt: 40,
+            fixed_half_widths: Some((0.30, 0.60, 0.50)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let adi_wide_cfg = FxTriangleAdiConfig {
+        nx: 61,
+        ny: 61,
+        nt: 50,
+        rannacher_steps: 2,
+        ..Default::default()
+    };
+    let adi_narrow_cfg = FxTriangleAdiConfig {
+        nx: 45,
+        ny: 61,
+        nt: 50,
+        rannacher_steps: 2,
+        ..Default::default()
+    };
+
+    for (label, payoff) in [
+        (
+            "Narrow UpAndOut",
+            FxTrianglePayoff::CrossPairKnockOut {
+                strike_z: 1.06,
+                is_call: true,
+                barrier_y: 155.0,
+                barrier_dir: FxTriangleKnockOutDirection::UpAndOut,
+                monitoring: TriangleBarrierMonitoring::Continuous,
+                settle_in_pivot_c2: true,
+                notional: 100.0,
+            },
+        ),
+        (
+            "Narrow DownAndOut",
+            FxTrianglePayoff::CrossPairKnockOut {
+                strike_z: 1.10,
+                is_call: false,
+                barrier_y: 145.0,
+                barrier_dir: FxTriangleKnockOutDirection::DownAndOut,
+                monitoring: TriangleBarrierMonitoring::Continuous,
+                settle_in_pivot_c2: true,
+                notional: 100.0,
+            },
+        ),
+    ] {
+        let wide = try_price_fx_triangle_exotic_adi(&cal_wide, &payoff, &adi_wide_cfg).unwrap();
+        let narrow =
+            try_price_fx_triangle_exotic_adi(&cal_narrow, &payoff, &adi_narrow_cfg).unwrap();
+        assert!(
+            (narrow.price - wide.price).abs() < 0.06,
+            "{label}: narrow ADI {} vs wide ADI {}",
+            narrow.price,
+            wide.price
+        );
+    }
+
+    // 2. validate_calibrated_surface rejects grids not bracketing 0.0 and invalid [0, expiry] times,
+    //    with zero tape leaks.
+    let _guard = TapeScope::guard();
+    let mkt_t = FxTriangleMarket::try_from_flat_rates(
+        TapeScope::with_active(|t| t.input(162.0)),
+        TapeScope::with_active(|t| t.input(150.0)),
+        TapeVar::from_f64(0.005),
+        TapeVar::from_f64(0.030),
+        TapeVar::from_f64(0.048),
+    )
+    .unwrap();
+    let lv_t = ConstantFxLocalVol::try_new(TapeVar::from_f64(0.10)).unwrap();
+    let base_cal = try_calibrate_fx_triangle_local_corr(
+        &mkt_t,
+        expiry,
+        &lv_t,
+        &lv_t,
+        &lv_t,
+        &FxTriangleCalibrationConfig {
+            nx: 15,
+            ny: 15,
+            nz: 15,
+            nt: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let simple_pay = FxTrianglePayoff::LegXVanilla {
+        strike: TapeVar::from_f64(160.0),
+        is_call: true,
+    };
+    let small_adi = FxTriangleAdiConfig {
+        nx: 15,
+        ny: 15,
+        nt: 4,
+        ..Default::default()
+    };
+    let tape_before = TapeScope::with_active(|t| t.len());
+
+    // 2a. x_grid shifted strictly positive (does not bracket 0.0).
+    let mut bad_x = base_cal.clone();
+    bad_x.x_grid = (0..bad_x.x_grid.len())
+        .map(|i| 0.01 + 0.02 * i as f64)
+        .collect();
+    assert!(matches!(
+        try_price_fx_triangle_exotic_adi(&bad_x, &simple_pay, &small_adi),
+        Err(FxTriangleError::InvalidInput(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), tape_before);
+
+    // 2b. y_grid non-positive (*y_grid.last() == 0.0).
+    let mut bad_y = base_cal.clone();
+    let ny = bad_y.y_grid.len();
+    bad_y.y_grid = (0..ny).map(|j| -0.02 * (ny - 1 - j) as f64).collect();
+    assert!(matches!(
+        try_price_fx_triangle_exotic_adi(&bad_y, &simple_pay, &small_adi),
+        Err(FxTriangleError::InvalidInput(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), tape_before);
+
+    // 2c. z_grid non-negative (z_grid[0] == 0.0).
+    let mut bad_z = base_cal.clone();
+    bad_z.z_grid = (0..bad_z.z_grid.len()).map(|k| 0.02 * k as f64).collect();
+    assert!(matches!(
+        try_price_fx_triangle_exotic_adi(&bad_z, &simple_pay, &small_adi),
+        Err(FxTriangleError::InvalidInput(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), tape_before);
+
+    // 2d. times[0] != 0.0 (both positive and negative) and times.last() != expiry.
+    let mut bad_t0_pos = base_cal.clone();
+    bad_t0_pos.times[0] = 0.05;
+    assert!(matches!(
+        try_price_fx_triangle_exotic_adi(&bad_t0_pos, &simple_pay, &small_adi),
+        Err(FxTriangleError::InvalidInput(_))
+    ));
+    let mut bad_t0_neg = base_cal.clone();
+    bad_t0_neg.times[0] = -0.01;
+    assert!(matches!(
+        try_price_fx_triangle_exotic_adi(&bad_t0_neg, &simple_pay, &small_adi),
+        Err(FxTriangleError::InvalidInput(_))
+    ));
+    let mut bad_t_end = base_cal.clone();
+    *bad_t_end.times.last_mut().unwrap() = 0.9 * expiry;
+    assert!(matches!(
+        try_price_fx_triangle_exotic_adi(&bad_t_end, &simple_pay, &small_adi),
+        Err(FxTriangleError::InvalidInput(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), tape_before);
+
+    // 3. Valid custom surface with ultra-narrow y_grid (*y_grid.last() == 1e-5 <= 2e-4) and u_y0
+    //    near 0 must NOT panic in .clamp(...) for either UpAndOut or DownAndOut continuous KO.
+    let mut tiny_y = base_cal.to_primal();
+    let ny = tiny_y.y_grid.len();
+    tiny_y.y_grid = (0..ny)
+        .map(|j| -1e-5 + 2e-5 * (j as f64 / (ny - 1) as f64))
+        .collect();
+    for (barrier_y, dir) in [
+        (
+            market.spot_y * 1.00005,
+            FxTriangleKnockOutDirection::UpAndOut,
+        ),
+        (
+            market.spot_y * 0.99995,
+            FxTriangleKnockOutDirection::DownAndOut,
+        ),
+    ] {
+        let rep = try_price_fx_triangle_exotic_adi(
+            &tiny_y,
+            &FxTrianglePayoff::CrossPairKnockOut {
+                strike_z: 1.08,
+                is_call: true,
+                barrier_y,
+                barrier_dir: dir,
+                monitoring: TriangleBarrierMonitoring::Continuous,
+                settle_in_pivot_c2: true,
+                notional: 100.0,
+            },
+            &small_adi,
+        )
+        .unwrap();
+        assert!(rep.price.is_finite() && rep.price >= 0.0);
+        assert!(rep.delta_x.is_finite() && rep.delta_y.is_finite());
+    }
+}
+
+#[test]
+fn test_regression_stulz_rainbow_zero_strike_ad_and_overflow_guard() {
+    let expiry = 1.0;
+    let notional_val = 100.0;
+    let r0_val = 0.005;
+    let df0_val = (-r0_val * expiry).exp();
+
+    // 1. Dual<2>: strike = Dual::variable(0.0, 0), r0 = Dual::variable(0.005, 1).
+    let mkt_d1 = FxTriangleMarket::try_from_flat_rates(
+        Dual::<2>::from_f64(162.0),
+        Dual::<2>::from_f64(150.0),
+        Dual::<2>::variable(r0_val, 1),
+        Dual::<2>::from_f64(0.030),
+        Dual::<2>::from_f64(0.048),
+    )
+    .unwrap();
+    let strike_d1 = Dual::<2>::variable(0.0, 0);
+    let sx_sc = 1.0 / 162.0;
+    let sy_sc = 1.0 / 150.0;
+
+    for kind in [RainbowKind::WorstOf, RainbowKind::BestOf] {
+        let call_d1 = try_price_stulz_rainbow_closed_form(
+            &mkt_d1,
+            expiry,
+            Dual::from_f64(0.12),
+            Dual::from_f64(0.10),
+            Dual::from_f64(0.65),
+            kind,
+            true,
+            Dual::from_f64(sx_sc),
+            Dual::from_f64(sy_sc),
+            strike_d1,
+            Dual::from_f64(notional_val),
+        )
+        .unwrap();
+        let expected_dk = -notional_val * df0_val;
+        assert!(
+            (call_d1.d[0] - expected_dk).abs() < 1e-12,
+            "{kind:?} call dV/dK at K=0: got {}, expected {expected_dk}",
+            call_d1.d[0]
+        );
+        // Right-sided finite difference check at K = eps = 1e-6.
+        let mkt_f64 = realistic_eur_usd_jpy_market();
+        let eps = 1e-6;
+        let v_eps = try_price_stulz_rainbow_closed_form(
+            &mkt_f64,
+            expiry,
+            0.12,
+            0.10,
+            0.65,
+            kind,
+            true,
+            sx_sc,
+            sy_sc,
+            eps,
+            notional_val,
+        )
+        .unwrap();
+        let fd_dk = (v_eps - call_d1.val) / eps;
+        assert!(
+            (call_d1.d[0] - fd_dk).abs() < 1e-6,
+            "{kind:?} call dV/dK={} vs right-FD={fd_dk}",
+            call_d1.d[0]
+        );
+
+        let put_d1 = try_price_stulz_rainbow_closed_form(
+            &mkt_d1,
+            expiry,
+            Dual::from_f64(0.12),
+            Dual::from_f64(0.10),
+            Dual::from_f64(0.65),
+            kind,
+            false,
+            Dual::from_f64(sx_sc),
+            Dual::from_f64(sy_sc),
+            strike_d1,
+            Dual::from_f64(notional_val),
+        )
+        .unwrap();
+        assert_eq!(put_d1.val, 0.0);
+        assert_eq!(put_d1.d[0], 0.0);
+    }
+
+    // 2. Dual2<2>: verify exact mixed rate-strike Hessian d2V/(dK dr0) = notional * T * df0.
+    let mkt_d2 = FxTriangleMarket::try_from_flat_rates(
+        Dual2::<2>::from_f64(162.0),
+        Dual2::<2>::from_f64(150.0),
+        Dual2::<2>::variable(r0_val, 1),
+        Dual2::<2>::from_f64(0.030),
+        Dual2::<2>::from_f64(0.048),
+    )
+    .unwrap();
+    let call_d2 = try_price_stulz_rainbow_closed_form(
+        &mkt_d2,
+        expiry,
+        Dual2::from_f64(0.12),
+        Dual2::from_f64(0.10),
+        Dual2::from_f64(0.65),
+        RainbowKind::WorstOf,
+        true,
+        Dual2::from_f64(sx_sc),
+        Dual2::from_f64(sy_sc),
+        Dual2::variable(0.0, 0),
+        Dual2::from_f64(notional_val),
+    )
+    .unwrap();
+    assert!((call_d2.d1[0] - (-notional_val * df0_val)).abs() < 1e-12);
+    assert!(call_d2.d2[0][0].abs() < 1e-15);
+    assert!(
+        (call_d2.d2[0][1] - notional_val * expiry * df0_val).abs() < 1e-12,
+        "Mixed Hessian d2V/(dK dr0)={}, expected {}",
+        call_d2.d2[0][1],
+        notional_val * expiry * df0_val
+    );
+
+    // 3. Overflow at strike == 0.0 must be caught by all_lanes_finite() with zero tape leak.
+    let _guard = TapeScope::guard();
+    let mkt_t = FxTriangleMarket::try_from_flat_rates(
+        TapeVar::from_f64(162.0),
+        TapeVar::from_f64(150.0),
+        TapeVar::from_f64(r0_val),
+        TapeVar::from_f64(0.030),
+        TapeVar::from_f64(0.048),
+    )
+    .unwrap();
+    let k_zero_t = TapeScope::with_active(|t| t.input(0.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let overflow_res = try_price_stulz_rainbow_closed_form(
+        &mkt_t,
+        expiry,
+        TapeVar::from_f64(0.12),
+        TapeVar::from_f64(0.10),
+        TapeVar::from_f64(0.65),
+        RainbowKind::BestOf,
+        true,
+        TapeVar::from_f64(1.0),
+        TapeVar::from_f64(1.0),
+        k_zero_t,
+        TapeVar::from_f64(1e308),
+    );
+    assert!(matches!(
+        overflow_res,
+        Err(FxTriangleError::NonFiniteOutput)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn test_regression_smooth_clamp_and_implied_vol_ift_edge_guards() {
+    // 1. smooth_clamp_correlation guards non-positive, non-finite, and subnormal rho_max cleanly.
+    for bad_rho_max in [
+        0.0,
+        -0.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(1),
+    ] {
+        let (v_nz, hit_nz) = smooth_clamp_correlation(Dual::<1>::variable(0.45, 0), bad_rho_max);
+        assert!(
+            v_nz.all_lanes_finite(),
+            "non-finite output for rho_max={bad_rho_max}"
+        );
+        assert_eq!(v_nz.val, 0.0);
+        assert_eq!(v_nz.d[0], 0.0);
+        assert!(hit_nz);
+
+        let (v_z, hit_z) = smooth_clamp_correlation(0.0_f64, bad_rho_max);
+        assert_eq!(v_z, 0.0);
+        assert!(!hit_z);
+    }
+
+    // 2. try_implied_black_vol_ift near-zero-vega guard (near upper bound and deep OTM) + zero tape leaks.
+    let _guard = TapeScope::guard();
+    let f_live = TapeScope::with_active(|t| t.input(100.0));
+    let k_live = TapeScope::with_active(|t| t.input(100.0));
+    let before = TapeScope::with_active(|t| t.len());
+
+    // Price at upper * (1 - 1.5e-15) passes the 1e-15 bound check but has near-zero vega (phi(d1) < 1e-14).
+    let near_upper_call = try_implied_black_vol_ift(
+        f_live,
+        k_live,
+        1.0,
+        TapeVar::from_f64(100.0 * (1.0 - 1.5e-15)),
+        true,
+    );
+    assert!(matches!(
+        near_upper_call,
+        Err(FxTriangleError::ImpliedVolFailed(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let near_upper_put = try_implied_black_vol_ift(
+        f_live,
+        k_live,
+        1.0,
+        TapeVar::from_f64(100.0 * (1.0 - 1.5e-15)),
+        false,
+    );
+    assert!(matches!(
+        near_upper_put,
+        Err(FxTriangleError::ImpliedVolFailed(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // Deep OTM put with K << F: phi(d1) = (K/F) * phi(d2) << 1e-14 -> near-zero vega guard fires cleanly.
+    let deep_otm = try_implied_black_vol_ift(
+        TapeVar::from_f64(1000.0),
+        TapeVar::from_f64(1.0),
+        0.25,
+        TapeVar::from_f64(2e-15),
+        false,
+    );
+    assert!(matches!(
+        deep_otm,
+        Err(FxTriangleError::ImpliedVolFailed(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 3. Small-spread ATM ln_1p path: accurate primal IV and exact Dual<2> sensitivities vs central FD.
+    let f0 = 100.0;
+    let k0 = 100.0 + 1e-8; // |(f0 - k0) / k0| == 1e-10 <= 1e-4
+    let t_exp = 0.75;
+    let true_sigma = 0.22;
+    let price0 = ql_vol::black76_undiscounted(f0, k0, true_sigma, t_exp, true);
+    let iv_d = try_implied_black_vol_ift(
+        Dual::<2>::variable(f0, 0),
+        Dual::<2>::variable(k0, 1),
+        t_exp,
+        Dual::<2>::from_f64(price0),
+        true,
+    )
+    .unwrap();
+    assert!((iv_d.val - true_sigma).abs() < 1e-12);
+    let h = 1e-5;
+    let iv_fp = try_implied_black_vol_ift(f0 + h, k0, t_exp, price0, true).unwrap();
+    let iv_fm = try_implied_black_vol_ift(f0 - h, k0, t_exp, price0, true).unwrap();
+    let iv_kp = try_implied_black_vol_ift(f0, k0 + h, t_exp, price0, true).unwrap();
+    let iv_km = try_implied_black_vol_ift(f0, k0 - h, t_exp, price0, true).unwrap();
+    let fd_df = (iv_fp - iv_fm) / (2.0 * h);
+    let fd_dk = (iv_kp - iv_km) / (2.0 * h);
+    assert!(
+        (iv_d.d[0] - fd_df).abs() < 1e-8,
+        "ln_1p d(sigma)/dF={} vs FD={fd_df}",
+        iv_d.d[0]
+    );
+    assert!(
+        (iv_d.d[1] - fd_dk).abs() < 1e-8,
+        "ln_1p d(sigma)/dK={} vs FD={fd_dk}",
+        iv_d.d[1]
+    );
+}
+
+#[test]
+fn test_regression_t0_diagnostic_bounds_in_arbitrage_report() {
+    let market = realistic_eur_usd_jpy_market();
+    let cfg = FxTriangleCalibrationConfig {
+        nx: 25,
+        ny: 25,
+        nz: 25,
+        nt: 12,
+        ..Default::default()
+    };
+
+    // Case A: Triangle inequality breach & clamp activation ONLY at t = 0 (t > 0 is interior & valid).
+    // sig_x = 0.15, sig_y = 0.10, sig_z(0) = 0.02 => atm_rho = 1.07 > 1; sig_z(t > 0) = 0.12 => rho = 0.6033.
+    let lv_z_t0_breach = |t: f64, _z: f64, _fwd: f64| -> Result<f64, FxTriangleError> {
+        Ok(if t == 0.0 { 0.02 } else { 0.12 })
+    };
+    let cal_a = try_calibrate_fx_triangle_local_corr(
+        &market,
+        1.0,
+        &ConstantFxLocalVol::try_new(0.15).unwrap(),
+        &ConstantFxLocalVol::try_new(0.10).unwrap(),
+        &lv_z_t0_breach,
+        &cfg,
+    )
+    .unwrap();
+    let da = cal_a.arbitrage_diagnostic;
+    let expected_atm_rho_a = (0.15_f64.powi(2) + 0.10_f64.powi(2) - 0.02_f64.powi(2)) / 0.03;
+    let (expected_clamped_a, _) = smooth_clamp_correlation(expected_atm_rho_a, cfg.rho_max);
+    assert!(da.triangle_inequality_violated);
+    assert!(da.clamp_activated);
+    assert!(da.clamped_node_count >= 1);
+    assert!(da.clamped_mass_fraction > 0.0);
+    assert!((da.max_raw_corr - expected_atm_rho_a).abs() < 1e-12);
+    assert!(da.max_clamped_corr >= expected_clamped_a - 1e-12);
+    assert_eq!(da.worst_violation_time, Some(0.0));
+    assert_eq!(da.worst_violation_z, Some(0.0));
+
+    // Case B: Negative soft-clamp activation ONLY at t = 0 (without triangle violation: atm_rho = -0.98).
+    let sig_z_neg = (2.0 * 0.01 * (1.0 + 0.98_f64)).sqrt();
+    let lv_z_t0_soft = |t: f64, _z: f64, _fwd: f64| -> Result<f64, FxTriangleError> {
+        Ok(if t == 0.0 { sig_z_neg } else { 0.10 })
+    };
+    let cal_b = try_calibrate_fx_triangle_local_corr(
+        &market,
+        1.0,
+        &ConstantFxLocalVol::try_new(0.10).unwrap(),
+        &ConstantFxLocalVol::try_new(0.10).unwrap(),
+        &lv_z_t0_soft,
+        &cfg,
+    )
+    .unwrap();
+    let db = cal_b.arbitrage_diagnostic;
+    let (expected_clamped_b, _) = smooth_clamp_correlation(-0.98, cfg.rho_max);
+    assert!(!db.triangle_inequality_violated);
+    assert!(db.clamp_activated);
+    assert!(db.clamped_node_count >= 1);
+    assert!(db.clamped_mass_fraction > 0.0);
+    assert!((db.min_raw_corr - (-0.98)).abs() < 1e-12);
+    assert!(db.min_clamped_corr <= expected_clamped_b + 1e-12);
+
+    // Case C: rho_loc_slices[0] wing extremum folded into min_clamped_corr while ATM at t = 0 and t > 0 stay at +0.5.
+    let lv_z_t0_wing = |t: f64, z: f64, _fwd: f64| -> Result<f64, FxTriangleError> {
+        Ok(if t == 0.0 && z.abs() > 0.10 {
+            0.195 // raw rho = (0.01 + 0.01 - 0.038025)/0.02 = -0.90125
+        } else {
+            0.10 // raw rho = +0.5
+        })
+    };
+    let cal_c = try_calibrate_fx_triangle_local_corr(
+        &market,
+        1.0,
+        &ConstantFxLocalVol::try_new(0.10).unwrap(),
+        &ConstantFxLocalVol::try_new(0.10).unwrap(),
+        &lv_z_t0_wing,
+        &cfg,
+    )
+    .unwrap();
+    let dc = cal_c.arbitrage_diagnostic;
+    assert!(!dc.triangle_inequality_violated);
+    assert!(!dc.clamp_activated);
+    assert!(
+        dc.min_clamped_corr < -0.90,
+        "Expected rho_loc_slices[0] wing extremum in min_clamped_corr, got {}",
+        dc.min_clamped_corr
+    );
 }

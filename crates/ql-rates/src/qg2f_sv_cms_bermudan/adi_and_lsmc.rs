@@ -274,7 +274,7 @@ impl<T: Real> Qg2fSvBermudanSwaptionSpec<T> {
     ) -> Result<Self, Qg2fSvError> {
         if exercise_times.is_empty()
             || exercise_times.iter().any(|t| !t.is_finite() || *t <= 0.0)
-            || exercise_times.windows(2).any(|w| w[1] <= w[0])
+            || exercise_times.windows(2).any(|w| w[1] - w[0] <= 1e-9)
             || swap_times.len() < 2
             || swap_times.iter().any(|t| !t.is_finite())
             || swap_times.windows(2).any(|w| w[1] <= w[0])
@@ -342,10 +342,10 @@ impl<T: Real> Qg2fSvBermudanSwaptionSpec<T> {
         if self
             .exercises
             .windows(2)
-            .any(|w| w[1].exercise_time <= w[0].exercise_time)
+            .any(|w| w[1].exercise_time - w[0].exercise_time <= 1e-9)
         {
             return Err(Qg2fSvError::InvalidSchedule(
-                "Bermudan exercise times must be strictly increasing",
+                "Bermudan exercise times must be strictly increasing and separated by > 1e-9",
             ));
         }
         Ok(())
@@ -443,10 +443,10 @@ impl<T: Real> Qg2fSvBermudanSteepenerSpec<T> {
         if self
             .coupons
             .windows(2)
-            .any(|w| w[1].fixing_time <= w[0].fixing_time)
+            .any(|w| w[1].fixing_time - w[0].fixing_time <= 1e-9)
         {
             return Err(Qg2fSvError::InvalidSchedule(
-                "steepener coupon fixing_times must be strictly increasing",
+                "steepener coupon fixing_times must be strictly increasing and separated by > 1e-9",
             ));
         }
         if self.call_indices.iter().any(|&i| i >= self.coupons.len())
@@ -653,6 +653,55 @@ impl<T: Real> AdiWorkspace<T> {
     }
 }
 
+fn build_ou_reaction_line<T: Real>(
+    grid: &NonUniformGrid1D,
+    kappa: T,
+    y_row: T,
+    half_v: f64,
+    loc_var_at: impl Fn(usize) -> T,
+) -> TridiagLine<T> {
+    let n = grid.nodes.len();
+    let mut lo = vec![T::zero(); n];
+    let mut di = vec![T::zero(); n];
+    let mut up = vec![T::zero(); n];
+
+    let x0 = grid.nodes[0];
+    let dr0 = y_row - kappa * x0;
+    di[0] = dr0 * grid.d1_di[0] - x0;
+    up[0] = dr0 * grid.d1_up[0];
+
+    for i in 1..n - 1 {
+        let xi = grid.nodes[i];
+        let drift = y_row - kappa * xi;
+        let diff = loc_var_at(i) * half_v;
+        let hm = xi - grid.nodes[i - 1];
+        let hp = grid.nodes[i + 1] - xi;
+        let h_eff = 0.5 * (hm + hp);
+        if diff.val() <= 0.5 * drift.val().abs() * h_eff {
+            if drift.val() >= 0.0 {
+                lo[i] = diff * grid.d2_lo[i];
+                di[i] = diff * grid.d2_di[i] - drift / hp - xi;
+                up[i] = diff * grid.d2_up[i] + drift / hp;
+            } else {
+                lo[i] = diff * grid.d2_lo[i] - drift / hm;
+                di[i] = diff * grid.d2_di[i] + drift / hm - xi;
+                up[i] = diff * grid.d2_up[i];
+            }
+        } else {
+            lo[i] = drift * grid.d1_lo[i] + diff * grid.d2_lo[i];
+            di[i] = drift * grid.d1_di[i] + diff * grid.d2_di[i] - xi;
+            up[i] = drift * grid.d1_up[i] + diff * grid.d2_up[i];
+        }
+    }
+
+    let xn = grid.nodes[n - 1];
+    let drn = y_row - kappa * xn;
+    lo[n - 1] = drn * grid.d1_lo[n - 1];
+    di[n - 1] = drn * grid.d1_di[n - 1] - xn;
+
+    TridiagLine { lo, di, up }
+}
+
 struct StepOperators3D<T: Real> {
     /// Flattened `(iv * nx2 + i2)` tridiagonal `x_1` lines (length `nv * nx2` when `nx1 > 1`).
     a1_lines: Vec<TridiagLine<T>>,
@@ -850,46 +899,13 @@ impl<T: Real> Qg2fSvAdiSolver<T> {
             a1_lines.reserve(nv * nx2);
             for &vj in &self.v_grid.nodes {
                 for i2 in 0..nx2 {
-                    let mut lo = vec![T::zero(); nx1];
-                    let mut di = vec![T::zero(); nx1];
-                    let mut up = vec![T::zero(); nx1];
-
-                    let x0 = self.x1_grid.nodes[0];
-                    let dr0 = y_row1 - model.kappa_1 * x0;
-                    di[0] = dr0 * self.x1_grid.d1_di[0] - x0;
-                    up[0] = dr0 * self.x1_grid.d1_up[0];
-
-                    for i1 in 1..nx1 - 1 {
-                        let xi = self.x1_grid.nodes[i1];
-                        let drift = y_row1 - model.kappa_1 * xi;
-                        let diff = loc_var_1[i2 * nx1 + i1] * (0.5 * vj);
-                        let hm = xi - self.x1_grid.nodes[i1 - 1];
-                        let hp = self.x1_grid.nodes[i1 + 1] - xi;
-                        let h_eff = 0.5 * (hm + hp);
-                        if diff.val() <= 0.5 * drift.val().abs() * h_eff {
-                            if drift.val() >= 0.0 {
-                                lo[i1] = diff * self.x1_grid.d2_lo[i1];
-                                di[i1] = diff * self.x1_grid.d2_di[i1] - drift / hp - xi;
-                                up[i1] = diff * self.x1_grid.d2_up[i1] + drift / hp;
-                            } else {
-                                lo[i1] = diff * self.x1_grid.d2_lo[i1] - drift / hm;
-                                di[i1] = diff * self.x1_grid.d2_di[i1] + drift / hm - xi;
-                                up[i1] = diff * self.x1_grid.d2_up[i1];
-                            }
-                        } else {
-                            lo[i1] = drift * self.x1_grid.d1_lo[i1] + diff * self.x1_grid.d2_lo[i1];
-                            di[i1] =
-                                drift * self.x1_grid.d1_di[i1] + diff * self.x1_grid.d2_di[i1] - xi;
-                            up[i1] = drift * self.x1_grid.d1_up[i1] + diff * self.x1_grid.d2_up[i1];
-                        }
-                    }
-
-                    let xn = self.x1_grid.nodes[nx1 - 1];
-                    let drn = y_row1 - model.kappa_1 * xn;
-                    lo[nx1 - 1] = drn * self.x1_grid.d1_lo[nx1 - 1];
-                    di[nx1 - 1] = drn * self.x1_grid.d1_di[nx1 - 1] - xn;
-
-                    a1_lines.push(TridiagLine { lo, di, up });
+                    a1_lines.push(build_ou_reaction_line(
+                        &self.x1_grid,
+                        model.kappa_1,
+                        y_row1,
+                        0.5 * vj,
+                        |i1| loc_var_1[i2 * nx1 + i1],
+                    ));
                 }
             }
         }
@@ -899,46 +915,13 @@ impl<T: Real> Qg2fSvAdiSolver<T> {
             a2_lines.reserve(nv * nx1);
             for &vj in &self.v_grid.nodes {
                 for i1 in 0..nx1 {
-                    let mut lo = vec![T::zero(); nx2];
-                    let mut di = vec![T::zero(); nx2];
-                    let mut up = vec![T::zero(); nx2];
-
-                    let x0 = self.x2_grid.nodes[0];
-                    let dr0 = y_row2 - model.kappa_2 * x0;
-                    di[0] = dr0 * self.x2_grid.d1_di[0] - x0;
-                    up[0] = dr0 * self.x2_grid.d1_up[0];
-
-                    for i2 in 1..nx2 - 1 {
-                        let xi = self.x2_grid.nodes[i2];
-                        let drift = y_row2 - model.kappa_2 * xi;
-                        let diff = loc_var_2[i2 * nx1 + i1] * (0.5 * vj);
-                        let hm = xi - self.x2_grid.nodes[i2 - 1];
-                        let hp = self.x2_grid.nodes[i2 + 1] - xi;
-                        let h_eff = 0.5 * (hm + hp);
-                        if diff.val() <= 0.5 * drift.val().abs() * h_eff {
-                            if drift.val() >= 0.0 {
-                                lo[i2] = diff * self.x2_grid.d2_lo[i2];
-                                di[i2] = diff * self.x2_grid.d2_di[i2] - drift / hp - xi;
-                                up[i2] = diff * self.x2_grid.d2_up[i2] + drift / hp;
-                            } else {
-                                lo[i2] = diff * self.x2_grid.d2_lo[i2] - drift / hm;
-                                di[i2] = diff * self.x2_grid.d2_di[i2] + drift / hm - xi;
-                                up[i2] = diff * self.x2_grid.d2_up[i2];
-                            }
-                        } else {
-                            lo[i2] = drift * self.x2_grid.d1_lo[i2] + diff * self.x2_grid.d2_lo[i2];
-                            di[i2] =
-                                drift * self.x2_grid.d1_di[i2] + diff * self.x2_grid.d2_di[i2] - xi;
-                            up[i2] = drift * self.x2_grid.d1_up[i2] + diff * self.x2_grid.d2_up[i2];
-                        }
-                    }
-
-                    let xn = self.x2_grid.nodes[nx2 - 1];
-                    let drn = y_row2 - model.kappa_2 * xn;
-                    lo[nx2 - 1] = drn * self.x2_grid.d1_lo[nx2 - 1];
-                    di[nx2 - 1] = drn * self.x2_grid.d1_di[nx2 - 1] - xn;
-
-                    a2_lines.push(TridiagLine { lo, di, up });
+                    a2_lines.push(build_ou_reaction_line(
+                        &self.x2_grid,
+                        model.kappa_2,
+                        y_row2,
+                        0.5 * vj,
+                        |i2| loc_var_2[i2 * nx1 + i1],
+                    ));
                 }
             }
         }
@@ -1238,48 +1221,46 @@ impl<T: Real> Qg2fSvAdiSolver<T> {
         }
     }
 
-    fn step_rannacher(
+    fn step_rannacher_with_ops(
         &self,
         model: &Qg2fSvModel<T>,
-        t_mid: f64,
+        ops: &StepOperators3D<T>,
         dt: f64,
         u: &mut [T],
         ws: &mut AdiWorkspace<T>,
     ) {
         let n = u.len();
-        let ops = self.build_step_operators(model, t_mid);
-        self.apply_a0(model, &ops, u, &mut ws.a0_u);
-        self.apply_a1(&ops, u, &mut ws.a1_u);
-        self.apply_a2(&ops, u, &mut ws.a2_u);
+        self.apply_a0(model, ops, u, &mut ws.a0_u);
+        self.apply_a1(ops, u, &mut ws.a1_u);
+        self.apply_a2(ops, u, &mut ws.a2_u);
         self.apply_a3(u, &mut ws.a3_u);
 
         for k in 0..n {
             ws.rhs[k] = u[k] + (ws.a0_u[k] + ws.a2_u[k] + ws.a3_u[k]) * dt;
         }
-        self.solve_x1_sweeps(&ops, dt, &ws.rhs, &mut ws.y1);
+        self.solve_x1_sweeps(ops, dt, &ws.rhs, &mut ws.y1);
         for k in 0..n {
             ws.rhs[k] = ws.y1[k] - ws.a2_u[k] * dt;
         }
-        self.solve_x2_sweeps(&ops, dt, &ws.rhs, &mut ws.y2);
+        self.solve_x2_sweeps(ops, dt, &ws.rhs, &mut ws.y2);
         for k in 0..n {
             ws.rhs[k] = ws.y2[k] - ws.a3_u[k] * dt;
         }
         self.solve_v_sweeps(dt, &ws.rhs, u);
     }
 
-    fn step_hv(
+    fn step_hv_with_ops(
         &self,
         model: &Qg2fSvModel<T>,
-        t_mid: f64,
+        ops: &StepOperators3D<T>,
         dt: f64,
         u: &mut [T],
         ws: &mut AdiWorkspace<T>,
     ) {
         let n = u.len();
-        let ops = self.build_step_operators(model, t_mid);
-        self.apply_a0(model, &ops, u, &mut ws.a0_u);
-        self.apply_a1(&ops, u, &mut ws.a1_u);
-        self.apply_a2(&ops, u, &mut ws.a2_u);
+        self.apply_a0(model, ops, u, &mut ws.a0_u);
+        self.apply_a1(ops, u, &mut ws.a1_u);
+        self.apply_a2(ops, u, &mut ws.a2_u);
         self.apply_a3(u, &mut ws.a3_u);
 
         let th_dt = self.hv_theta * dt;
@@ -1287,11 +1268,11 @@ impl<T: Real> Qg2fSvAdiSolver<T> {
             ws.y0[k] = u[k] + (ws.a0_u[k] + ws.a1_u[k] + ws.a2_u[k] + ws.a3_u[k]) * dt;
             ws.rhs[k] = ws.y0[k] - ws.a1_u[k] * th_dt;
         }
-        self.solve_x1_sweeps(&ops, th_dt, &ws.rhs, &mut ws.y1);
+        self.solve_x1_sweeps(ops, th_dt, &ws.rhs, &mut ws.y1);
         for k in 0..n {
             ws.rhs[k] = ws.y1[k] - ws.a2_u[k] * th_dt;
         }
-        self.solve_x2_sweeps(&ops, th_dt, &ws.rhs, &mut ws.y2);
+        self.solve_x2_sweeps(ops, th_dt, &ws.rhs, &mut ws.y2);
         for k in 0..n {
             ws.rhs[k] = ws.y2[k] - ws.a3_u[k] * th_dt;
         }
@@ -1301,9 +1282,9 @@ impl<T: Real> Qg2fSvAdiSolver<T> {
         for k in 0..n {
             ws.diff[k] = ws.y3[k] - u[k];
         }
-        self.apply_a0(model, &ops, &ws.diff, &mut ws.a0_d);
-        self.apply_a1(&ops, &ws.diff, &mut ws.a1_d);
-        self.apply_a2(&ops, &ws.diff, &mut ws.a2_d);
+        self.apply_a0(model, ops, &ws.diff, &mut ws.a0_d);
+        self.apply_a1(ops, &ws.diff, &mut ws.a1_d);
+        self.apply_a2(ops, &ws.diff, &mut ws.a2_d);
         self.apply_a3(&ws.diff, &mut ws.a3_d);
 
         let mu_dt = self.hv_mu * dt;
@@ -1311,11 +1292,11 @@ impl<T: Real> Qg2fSvAdiSolver<T> {
             let y0_t = ws.y0[k] + (ws.a0_d[k] + ws.a1_d[k] + ws.a2_d[k] + ws.a3_d[k]) * mu_dt;
             ws.rhs[k] = y0_t - (ws.a1_u[k] + ws.a1_d[k]) * th_dt;
         }
-        self.solve_x1_sweeps(&ops, th_dt, &ws.rhs, &mut ws.y1);
+        self.solve_x1_sweeps(ops, th_dt, &ws.rhs, &mut ws.y1);
         for k in 0..n {
             ws.rhs[k] = ws.y1[k] - (ws.a2_u[k] + ws.a2_d[k]) * th_dt;
         }
-        self.solve_x2_sweeps(&ops, th_dt, &ws.rhs, &mut ws.y2);
+        self.solve_x2_sweeps(ops, th_dt, &ws.rhs, &mut ws.y2);
         for k in 0..n {
             ws.rhs[k] = ws.y2[k] - (ws.a3_u[k] + ws.a3_d[k]) * th_dt;
         }
@@ -1337,31 +1318,49 @@ impl<T: Real> Qg2fSvAdiSolver<T> {
         }
         if *damping_left > 0 {
             let half = 0.5 * dt;
-            self.step_rannacher(model, t1 - 0.5 * half, half, u, ws);
-            self.step_rannacher(model, t0 + 0.5 * half, half, u, ws);
+            let ops_hi = self.build_step_operators(model, t1 - 0.5 * half);
+            self.step_rannacher_with_ops(model, &ops_hi, half, u, ws);
+            let ops_lo = self.build_step_operators(model, t0 + 0.5 * half);
+            self.step_rannacher_with_ops(model, &ops_lo, half, u, ws);
             *damping_left -= 1;
         } else {
-            self.step_hv(model, 0.5 * (t0 + t1), dt, u, ws);
+            let ops = self.build_step_operators(model, 0.5 * (t0 + t1));
+            self.step_hv_with_ops(model, &ops, dt, u, ws);
         }
     }
 
-    fn evolve_european(
+    fn evolve_european_batch(
         &self,
         model: &Qg2fSvModel<T>,
         time_grid: &[f64],
-        u: &mut [T],
+        surfaces: &mut [&mut [T]],
         ws: &mut AdiWorkspace<T>,
     ) {
         let mut damping_left = self.rannacher_steps;
         for step in (0..time_grid.len() - 1).rev() {
-            self.advance_step(
-                model,
-                time_grid[step],
-                time_grid[step + 1],
-                &mut damping_left,
-                u,
-                ws,
-            );
+            let t0 = time_grid[step];
+            let t1 = time_grid[step + 1];
+            let dt = t1 - t0;
+            if dt <= 1e-14 {
+                continue;
+            }
+            if damping_left > 0 {
+                let half = 0.5 * dt;
+                let ops_hi = self.build_step_operators(model, t1 - 0.5 * half);
+                for u in surfaces.iter_mut() {
+                    self.step_rannacher_with_ops(model, &ops_hi, half, u, ws);
+                }
+                let ops_lo = self.build_step_operators(model, t0 + 0.5 * half);
+                for u in surfaces.iter_mut() {
+                    self.step_rannacher_with_ops(model, &ops_lo, half, u, ws);
+                }
+                damping_left -= 1;
+            } else {
+                let ops = self.build_step_operators(model, 0.5 * (t0 + t1));
+                for u in surfaces.iter_mut() {
+                    self.step_hv_with_ops(model, &ops, dt, u, ws);
+                }
+            }
         }
     }
 
@@ -1416,6 +1415,33 @@ pub(super) fn build_time_grid(
         grid.push(w[1]);
     }
     grid
+}
+
+/// Maps strictly increasing positive event times onto unique non-zero time-grid nodes,
+/// rejecting any sub-tolerance collision or unmapped event with `InvalidSchedule`.
+pub(super) fn map_events_to_grid(
+    time_grid: &[f64],
+    event_times: &[f64],
+    label: &'static str,
+) -> Result<(Vec<usize>, Vec<Option<usize>>), Qg2fSvError> {
+    let mut step_indices = Vec::with_capacity(event_times.len());
+    let mut event_at_step: Vec<Option<usize>> = vec![None; time_grid.len()];
+    let end_time = time_grid.last().copied().unwrap_or(0.0);
+    let tol = 1e-11 * end_time.max(1.0);
+    for (ev_idx, &ev_t) in event_times.iter().enumerate() {
+        let (g_idx, dist) = time_grid
+            .iter()
+            .enumerate()
+            .map(|(idx, &gt)| (idx, (gt - ev_t).abs()))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or(Qg2fSvError::InvalidSchedule(label))?;
+        if g_idx == 0 || dist > tol || event_at_step[g_idx].is_some() {
+            return Err(Qg2fSvError::InvalidSchedule(label));
+        }
+        event_at_step[g_idx] = Some(ev_idx);
+        step_indices.push(g_idx);
+    }
+    Ok((step_indices, event_at_step))
 }
 
 /// Evaluates curve-deflated dual-curve swap floating-leg & annuity at `(t, x1, x2, y_bar)`.
@@ -1568,13 +1594,19 @@ pub fn price_qg2f_sv_cms_spread_adi<
             }
         }
 
-        solver.evolve_european(model, &time_grid, &mut u_bond, &mut ws);
-        solver.evolve_european(model, &time_grid, &mut u_s1, &mut ws);
         if let Some(buf2) = u_s2.as_mut() {
-            solver.evolve_european(model, &time_grid, buf2, &mut ws);
+            let mut surfaces: [&mut [T]; 5] = [
+                &mut u_bond,
+                &mut u_s1,
+                buf2.as_mut_slice(),
+                &mut u_cap,
+                &mut u_flr,
+            ];
+            solver.evolve_european_batch(model, &time_grid, &mut surfaces, &mut ws);
+        } else {
+            let mut surfaces: [&mut [T]; 4] = [&mut u_bond, &mut u_s1, &mut u_cap, &mut u_flr];
+            solver.evolve_european_batch(model, &time_grid, &mut surfaces, &mut ws);
         }
-        solver.evolve_european(model, &time_grid, &mut u_cap, &mut ws);
-        solver.evolve_european(model, &time_grid, &mut u_flr, &mut ws);
 
         let v0 = model.v0;
         let pde_bond = solver.eval_at_origin(&u_bond, v0);
@@ -1666,20 +1698,12 @@ pub fn price_qg2f_sv_bermudan_swaption_adi<
         let mut ws = AdiWorkspace::new(n_tot);
         let mut u = vec![T::zero(); n_tot];
 
-        let mut ex_at_step: Vec<Option<usize>> = vec![None; time_grid.len()];
-        for (ex_idx, ex) in spec.exercises.iter().enumerate() {
-            let g_idx = time_grid
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    (*a - ex.exercise_time)
-                        .abs()
-                        .total_cmp(&(*b - ex.exercise_time).abs())
-                })
-                .map(|(idx, _)| idx)
-                .unwrap();
-            ex_at_step[g_idx] = Some(ex_idx);
-        }
+        let ex_times: Vec<f64> = spec.exercises.iter().map(|ex| ex.exercise_time).collect();
+        let (_, ex_at_step) = map_events_to_grid(
+            &time_grid,
+            &ex_times,
+            "Bermudan exercise times collide or fall off the ADI time grid",
+        )?;
 
         let eval_ex_plane = |ex_idx: usize| -> Result<Vec<T>, Qg2fSvError> {
             let ex = &spec.exercises[ex_idx];
@@ -1800,20 +1824,12 @@ pub fn price_qg2f_sv_bermudan_steepener_adi<
         let mut u_tail = vec![T::zero(); n_tot];
         let mut u_opt = vec![T::zero(); n_tot];
 
-        let mut coupon_at_step: Vec<Option<usize>> = vec![None; time_grid.len()];
-        for (c_idx, c) in spec.coupons.iter().enumerate() {
-            let g_idx = time_grid
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    (*a - c.fixing_time)
-                        .abs()
-                        .total_cmp(&(*b - c.fixing_time).abs())
-                })
-                .map(|(idx, _)| idx)
-                .unwrap();
-            coupon_at_step[g_idx] = Some(c_idx);
-        }
+        let cpn_times: Vec<f64> = spec.coupons.iter().map(|c| c.fixing_time).collect();
+        let (_, coupon_at_step) = map_events_to_grid(
+            &time_grid,
+            &cpn_times,
+            "steepener coupon fixing_times collide or fall off the ADI time grid",
+        )?;
         let mut is_call_coupon = vec![false; spec.coupons.len()];
         for &ci in &spec.call_indices {
             is_call_coupon[ci] = true;

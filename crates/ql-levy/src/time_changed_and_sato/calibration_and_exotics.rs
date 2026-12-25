@@ -15,8 +15,8 @@ pub use super::tclp_cir::{
 use super::{
     CgmyCir, CgmySato, CirClockParams, Cx, KouCir, MomentCertifiedCosConfig, NigCir, NigSato,
     NormalInverseGaussian, SatoProcess, TimeChangedLevy, TimeChangedSatoError, VgCir, VgSato,
-    certified_cos_half_width, cholesky_solve, cos_coeff_put, lu_factor, lu_solve_transpose_vec,
-    lu_solve_vec, try_cos_sato_price_strip_simd, try_cos_tclp_price_strip_simd,
+    cholesky_solve, cos_price_strip_from_cf, lu_factor, lu_solve_transpose_vec, lu_solve_vec,
+    try_cos_sato_price_strip_simd, try_cos_tclp_price_strip_simd,
 };
 use crate::{BlackScholesLevy, CgmyProcess, KouJumpDiffusion, LevyModel, VarianceGamma};
 use ql_ad::{Dual2, Real};
@@ -83,16 +83,39 @@ pub struct SurfaceCalibrationIftSensitivity {
 }
 
 impl SurfaceCalibrationIftSensitivity {
+    fn validate_operator_shapes(&self) -> Result<(usize, usize), TimeChangedSatoError> {
+        let p = self.params.len();
+        if p == 0 {
+            return Err(TimeChangedSatoError::InvalidInput(
+                "IFT sensitivity operator requires non-empty calibrated parameter vector",
+            ));
+        }
+        if p.checked_mul(p) != Some(self.hessian_g_theta.len())
+            || !self.hessian_g_theta.iter().all(|x| x.is_finite())
+        {
+            return Err(TimeChangedSatoError::InvalidInput(
+                "IFT hessian_g_theta must have length p * p with finite entries",
+            ));
+        }
+        if !self.jac_f_sigma.len().is_multiple_of(p)
+            || !self.jac_f_sigma.iter().all(|x| x.is_finite())
+        {
+            return Err(TimeChangedSatoError::InvalidInput(
+                "IFT jac_f_sigma must have length p * m with finite entries",
+            ));
+        }
+        Ok((p, self.jac_f_sigma.len() / p))
+    }
+
     /// Reverse-mode VJP pullback mapping $\nabla_\theta V_{\text{exotic}} \in \mathbb{R}^P$
     /// to exact market implied-vol sensitivities $\partial V_{\text{exotic}}/\partial \sigma_{\mathrm{mkt}} \in \mathbb{R}^M$.
     pub fn vjp(&self, d_exotic_d_theta: &[f64]) -> Result<Vec<f64>, TimeChangedSatoError> {
-        let p = self.params.len();
-        if p == 0 || d_exotic_d_theta.len() != p {
+        let (p, m) = self.validate_operator_shapes()?;
+        if d_exotic_d_theta.len() != p || !d_exotic_d_theta.iter().all(|x| x.is_finite()) {
             return Err(TimeChangedSatoError::InvalidInput(
-                "VJP adjoint length must be non-empty and match calibrated parameter dimension",
+                "VJP adjoint length must match calibrated parameter dimension with finite entries",
             ));
         }
-        let m = self.jac_f_sigma.len() / p;
         let (lu, piv) = lu_factor(&self.hessian_g_theta, p)?;
         let lambda = lu_solve_transpose_vec(&lu, &piv, d_exotic_d_theta, p);
         let mut out = vec![0.0_f64; m];
@@ -103,22 +126,21 @@ impl SurfaceCalibrationIftSensitivity {
             }
             out[j] = -acc;
         }
+        if !out.iter().all(|x| x.is_finite()) {
+            return Err(TimeChangedSatoError::NumericalFailure(
+                "non-finite VJP market-vol sensitivity",
+            ));
+        }
         Ok(out)
     }
 
     /// Forward-mode JVP pushforward mapping market implied-vol shifts $\delta \sigma_{\mathrm{mkt}}$
     /// to calibrated parameter shifts $\delta \theta^*$.
     pub fn jvp(&self, d_sigma: &[f64]) -> Result<Vec<f64>, TimeChangedSatoError> {
-        let p = self.params.len();
-        if p == 0 {
+        let (p, m) = self.validate_operator_shapes()?;
+        if d_sigma.len() != m || !d_sigma.iter().all(|x| x.is_finite()) {
             return Err(TimeChangedSatoError::InvalidInput(
-                "JVP requires non-empty calibrated parameter vector",
-            ));
-        }
-        let m = self.jac_f_sigma.len() / p;
-        if d_sigma.len() != m {
-            return Err(TimeChangedSatoError::InvalidInput(
-                "JVP quote tangent length must match total surface quotes",
+                "JVP quote tangent length must match total surface quotes with finite entries",
             ));
         }
         let mut rhs = vec![0.0_f64; p];
@@ -130,7 +152,13 @@ impl SurfaceCalibrationIftSensitivity {
             rhs[i] = -acc;
         }
         let (lu, piv) = lu_factor(&self.hessian_g_theta, p)?;
-        Ok(lu_solve_vec(&lu, &piv, &rhs, p))
+        let out = lu_solve_vec(&lu, &piv, &rhs, p);
+        if !out.iter().all(|x| x.is_finite()) {
+            return Err(TimeChangedSatoError::NumericalFailure(
+                "non-finite JVP parameter sensitivity",
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -215,9 +243,13 @@ fn flatten_surface_quotes(
         || cfg.vega_floor <= 0.0
         || !cfg.tikhonov_ridge.is_finite()
         || cfg.tikhonov_ridge < 0.0
+        || !cfg.grad_tol.is_finite()
+        || cfg.grad_tol <= 0.0
+        || !cfg.step_tol.is_finite()
+        || cfg.step_tol < 0.0
     {
         return Err(TimeChangedSatoError::InvalidInput(
-            "invalid calibration vega_floor or tikhonov_ridge",
+            "invalid calibration grad_tol, step_tol, vega_floor, or tikhonov_ridge",
         ));
     }
     let (mut market_prices, mut vegas, mut weights, mut dweight_dsigma) =
@@ -312,81 +344,6 @@ fn sig_to_box(z: f64, lo: f64, hi: f64) -> f64 {
 fn box_to_sig(x: f64, lo: f64, hi: f64) -> f64 {
     let u = ((x - lo) / (hi - lo)).clamp(1e-7, 1.0 - 1e-7);
     (u / (1.0 - u)).ln()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cos_price_mixed_strip<T: Real, F>(
-    spot: T,
-    strikes: &[T],
-    option_types: &[OptionType],
-    rate: T,
-    div_yield: T,
-    expiry: T,
-    cumulants: (T, T, T),
-    cfg: &MomentCertifiedCosConfig,
-    cf_eval: F,
-) -> Result<Vec<T>, TimeChangedSatoError>
-where
-    F: Fn(T) -> Result<(T, T), TimeChangedSatoError>,
-{
-    let (c1, c2, c4) = cumulants;
-    if ![c1, c2, c4].iter().all(|x| x.all_lanes_finite()) || c2.val() <= 1e-18 {
-        return Err(TimeChangedSatoError::InvalidModel(
-            "invalid COS cumulants during Dual2 evaluation",
-        ));
-    }
-    let (_, width) = certified_cos_half_width(c2, c4, cfg);
-    let (mut a, mut b) = (T::zero(), T::zero());
-    for &k in strikes {
-        let center = (spot / k).ln() + c1;
-        a = a.min_val(center - width);
-        b = b.max_val(center + width);
-    }
-    let w = b - a;
-    let n_terms = cfg.fixed_terms.unwrap_or(256);
-    let mut terms = Vec::with_capacity(n_terms);
-    for n in 0..n_terms {
-        let u = T::from_f64(n as f64 * std::f64::consts::PI) / w;
-        let (pr, pi) = cf_eval(u)?;
-        let cw = cos_coeff_put(a, b, n, u) * if n == 0 { 0.5 } else { 1.0 };
-        terms.push((u, pr * cw, pi * cw));
-    }
-    let df_r = (-rate * expiry).exp();
-    let spot_df_q = spot * (-div_yield * expiry).exp();
-    let mut prices = Vec::with_capacity(strikes.len());
-    for (&k, &opt_type) in strikes.iter().zip(option_types.iter()) {
-        let x0 = (spot / k).ln();
-        let delta = T::from_f64(std::f64::consts::PI) * (x0 - a) / w;
-        let (d_re, d_im) = (delta.cos(), delta.sin());
-        let (mut ph_re, mut ph_im, mut sum) = (T::one(), T::zero(), T::zero());
-        for (n, &(u, cr, ci)) in terms.iter().enumerate() {
-            if n != 0 {
-                if n % 64 == 0 {
-                    let phase = u * (x0 - a);
-                    ph_re = phase.cos();
-                    ph_im = phase.sin();
-                } else {
-                    let next_re = ph_re * d_re - ph_im * d_im;
-                    ph_im = ph_re * d_im + ph_im * d_re;
-                    ph_re = next_re;
-                }
-            }
-            sum += cr * ph_re - ci * ph_im;
-        }
-        let put = k * df_r * sum;
-        let price = if opt_type.is_call() {
-            put + spot_df_q - k * df_r
-        } else {
-            put
-        };
-        if !price.all_lanes_finite() {
-            return Err(TimeChangedSatoError::NumericalFailure(
-                "non-finite Dual2 COS price",
-            ));
-        }
-        prices.push(price);
-    }
-    Ok(prices)
 }
 
 struct CalibrationCoreResult<const P: usize> {
@@ -724,26 +681,31 @@ fn eval_tclp_slices_dual2<const P: usize, L: LevyModel<Dual2<P>>>(
             .collect();
         let (c1, c2, _, c4) = model.cumulants(r, q, t)?;
         let carry_t = (r - q) * t;
-        all.extend(cos_price_mixed_strip(
-            spot_d,
-            &strikes,
-            &slice.option_types,
-            r,
-            q,
-            t,
-            (c1, c2, c4),
-            cos_cfg,
-            |u| {
-                let (a_cir, b_cir) =
-                    model.riccati_ab_shifted_unchecked(u, Dual2::zero(), t, omega_base)?;
-                let val = Cx::new(
-                    a_cir.re + b_cir.re * model.clock.v0,
-                    u * carry_t + a_cir.im + b_cir.im * model.clock.v0,
-                )
-                .exp();
-                Ok((val.re, val.im))
-            },
-        )?);
+        all.extend(
+            cos_price_strip_from_cf(
+                spot_d,
+                &strikes,
+                OptionType::Call,
+                Some(&slice.option_types),
+                r,
+                q,
+                t,
+                (c1, c2, c4),
+                None,
+                cos_cfg,
+                |u| {
+                    let (a_cir, b_cir) =
+                        model.riccati_ab_shifted_unchecked(u, Dual2::zero(), t, omega_base)?;
+                    let val = Cx::new(
+                        a_cir.re + b_cir.re * model.clock.v0,
+                        u * carry_t + a_cir.im + b_cir.im * model.clock.v0,
+                    )
+                    .exp();
+                    Ok((val.re, val.im))
+                },
+            )?
+            .prices,
+        );
     }
     Ok(all)
 }
@@ -795,22 +757,27 @@ fn eval_sato_slices_dual2<const P: usize, L: LevyModel<Dual2<P>>>(
         let s = model.time_scale(t);
         let omega = -model.base.char_exponent_shifted(Dual2::zero(), s).0;
         let drift = (r - q) * t + omega;
-        all.extend(cos_price_mixed_strip(
-            spot_d,
-            &strikes,
-            &slice.option_types,
-            r,
-            q,
-            t,
-            (c1, c2, c4),
-            cos_cfg,
-            |u| {
-                let (re_psi, im_psi) = model.base.char_exponent(s * u);
-                let amp = re_psi.exp();
-                let ph = im_psi + u * drift;
-                Ok((amp * ph.cos(), amp * ph.sin()))
-            },
-        )?);
+        all.extend(
+            cos_price_strip_from_cf(
+                spot_d,
+                &strikes,
+                OptionType::Call,
+                Some(&slice.option_types),
+                r,
+                q,
+                t,
+                (c1, c2, c4),
+                None,
+                cos_cfg,
+                |u| {
+                    let (re_psi, im_psi) = model.base.char_exponent(s * u);
+                    let amp = re_psi.exp();
+                    let ph = im_psi + u * drift;
+                    Ok((amp * ph.cos(), amp * ph.sin()))
+                },
+            )?
+            .prices,
+        );
     }
     Ok(all)
 }
@@ -884,6 +851,390 @@ fn make_sato_report<const P: usize>(
     }
 }
 
+trait TclpModelBuilder<const P: usize> {
+    type Base<T: Real>: LevyModel<T>;
+    fn build<T: Real>(&self, th: &[T; P]) -> TimeChangedLevy<T, Self::Base<T>>;
+}
+
+trait SatoModelBuilder<const P: usize> {
+    type Base<T: Real>: LevyModel<T>;
+    fn build<T: Real>(&self, th: &[T; P]) -> SatoProcess<T, Self::Base<T>>;
+}
+
+struct HestonBuilder;
+impl TclpModelBuilder<5> for HestonBuilder {
+    type Base<T: Real> = BlackScholesLevy<T>;
+    fn build<T: Real>(&self, th: &[T; 5]) -> TimeChangedLevy<T, BlackScholesLevy<T>> {
+        TimeChangedLevy::heston(th[0], th[1], th[2], th[3], th[4])
+    }
+}
+
+struct NigCirBuilder {
+    v0: f64,
+    sig: f64,
+}
+impl NigCirBuilder {
+    fn make<T: Real>(&self, th: &[T], sigma_diff: T, rho: T) -> NigCir<T> {
+        TimeChangedLevy::new(
+            NormalInverseGaussian::new(th[0], th[1], th[2], T::from_f64(self.sig)),
+            CirClockParams::new(T::from_f64(self.v0), th[3], th[4], th[5]),
+            sigma_diff,
+            rho,
+        )
+    }
+}
+impl TclpModelBuilder<6> for NigCirBuilder {
+    type Base<T: Real> = NormalInverseGaussian<T>;
+    fn build<T: Real>(&self, th: &[T; 6]) -> NigCir<T> {
+        self.make(th, T::zero(), T::zero())
+    }
+}
+impl TclpModelBuilder<8> for NigCirBuilder {
+    type Base<T: Real> = NormalInverseGaussian<T>;
+    fn build<T: Real>(&self, th: &[T; 8]) -> NigCir<T> {
+        self.make(th, th[6], th[7])
+    }
+}
+
+struct VgCirBuilder {
+    v0: f64,
+}
+impl VgCirBuilder {
+    fn make<T: Real>(&self, th: &[T], sigma_diff: T, rho: T) -> VgCir<T> {
+        TimeChangedLevy::new(
+            VarianceGamma {
+                sigma: th[0],
+                nu: th[1],
+                theta: th[2],
+            },
+            CirClockParams::new(T::from_f64(self.v0), th[3], th[4], th[5]),
+            sigma_diff,
+            rho,
+        )
+    }
+}
+impl TclpModelBuilder<6> for VgCirBuilder {
+    type Base<T: Real> = VarianceGamma<T>;
+    fn build<T: Real>(&self, th: &[T; 6]) -> VgCir<T> {
+        self.make(th, T::zero(), T::zero())
+    }
+}
+impl TclpModelBuilder<8> for VgCirBuilder {
+    type Base<T: Real> = VarianceGamma<T>;
+    fn build<T: Real>(&self, th: &[T; 8]) -> VgCir<T> {
+        self.make(th, th[6], th[7])
+    }
+}
+
+struct CgmyCirBuilder {
+    v0: f64,
+    sig: f64,
+}
+impl CgmyCirBuilder {
+    fn make<T: Real>(&self, th: &[T], sigma_diff: T, rho: T) -> CgmyCir<T> {
+        TimeChangedLevy::new(
+            CgmyProcess {
+                sigma: T::from_f64(self.sig),
+                c: th[0],
+                g: th[1],
+                m: th[2],
+                y: th[3],
+            },
+            CirClockParams::new(T::from_f64(self.v0), th[4], th[5], th[6]),
+            sigma_diff,
+            rho,
+        )
+    }
+}
+impl TclpModelBuilder<7> for CgmyCirBuilder {
+    type Base<T: Real> = CgmyProcess<T>;
+    fn build<T: Real>(&self, th: &[T; 7]) -> CgmyCir<T> {
+        self.make(th, T::zero(), T::zero())
+    }
+}
+impl TclpModelBuilder<9> for CgmyCirBuilder {
+    type Base<T: Real> = CgmyProcess<T>;
+    fn build<T: Real>(&self, th: &[T; 9]) -> CgmyCir<T> {
+        self.make(th, th[7], th[8])
+    }
+}
+
+struct KouCirBuilder {
+    v0: f64,
+}
+impl KouCirBuilder {
+    fn make<T: Real>(&self, th: &[T], sigma_diff: T, rho: T) -> KouCir<T> {
+        TimeChangedLevy::new(
+            KouJumpDiffusion {
+                sigma: th[0],
+                lambda_j: th[1],
+                p_up: th[2],
+                eta1: th[3],
+                eta2: th[4],
+            },
+            CirClockParams::new(T::from_f64(self.v0), th[5], th[6], th[7]),
+            sigma_diff,
+            rho,
+        )
+    }
+}
+impl TclpModelBuilder<8> for KouCirBuilder {
+    type Base<T: Real> = KouJumpDiffusion<T>;
+    fn build<T: Real>(&self, th: &[T; 8]) -> KouCir<T> {
+        self.make(th, T::zero(), T::zero())
+    }
+}
+impl TclpModelBuilder<10> for KouCirBuilder {
+    type Base<T: Real> = KouJumpDiffusion<T>;
+    fn build<T: Real>(&self, th: &[T; 10]) -> KouCir<T> {
+        self.make(th, th[8], th[9])
+    }
+}
+
+struct NigSatoBuilder {
+    sig: f64,
+}
+impl SatoModelBuilder<4> for NigSatoBuilder {
+    type Base<T: Real> = NormalInverseGaussian<T>;
+    fn build<T: Real>(&self, th: &[T; 4]) -> NigSato<T> {
+        SatoProcess::new(
+            NormalInverseGaussian::new(th[0], th[1], th[2], T::from_f64(self.sig)),
+            th[3],
+        )
+    }
+}
+
+struct VgSatoBuilder;
+impl SatoModelBuilder<4> for VgSatoBuilder {
+    type Base<T: Real> = VarianceGamma<T>;
+    fn build<T: Real>(&self, th: &[T; 4]) -> VgSato<T> {
+        SatoProcess::new(
+            VarianceGamma {
+                sigma: th[0],
+                nu: th[1],
+                theta: th[2],
+            },
+            th[3],
+        )
+    }
+}
+
+struct CgmySatoBuilder {
+    sig: f64,
+}
+impl SatoModelBuilder<5> for CgmySatoBuilder {
+    type Base<T: Real> = CgmyProcess<T>;
+    fn build<T: Real>(&self, th: &[T; 5]) -> CgmySato<T> {
+        SatoProcess::new(
+            CgmyProcess {
+                sigma: T::from_f64(self.sig),
+                c: th[0],
+                g: th[1],
+                m: th[2],
+                y: th[3],
+            },
+            th[4],
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calibrate_tclp_with_builder<const P: usize, B, FToTheta, FFromTheta, FWrap>(
+    spot: f64,
+    slices: &[OptionSurfaceSlice],
+    flat: FlattenedMarketQuotes,
+    cfg: &SurfaceCalibrationConfig,
+    param_names: [&'static str; P],
+    theta_init: [f64; P],
+    builder: B,
+    z_to_theta: FToTheta,
+    theta_to_z: FFromTheta,
+    wrap: FWrap,
+) -> Result<TclpSurfaceCalibrationReport, TimeChangedSatoError>
+where
+    B: TclpModelBuilder<P>,
+    FToTheta: Fn(&[f64; P]) -> [f64; P],
+    FFromTheta: Fn(&[f64; P]) -> [f64; P],
+    FWrap: FnOnce(TimeChangedLevy<f64, B::Base<f64>>) -> TclpCalibrationFamily,
+{
+    let cos_cfg = &cfg.cos_config;
+    let r = run_surface_lm_and_ift::<P, _, _, _, _, _>(
+        spot,
+        slices,
+        &flat,
+        cfg,
+        param_names,
+        theta_init,
+        z_to_theta,
+        theta_to_z,
+        |th| builder.build(th).validate_domain().is_ok(),
+        |th| eval_tclp_slices_simd(&builder.build(th), spot, slices, cos_cfg),
+        |th| eval_tclp_slices_dual2(&builder.build(th), spot, slices, cos_cfg),
+    )?;
+    let calibrated = wrap(builder.build(&r.theta));
+    Ok(make_tclp_report(calibrated, r, flat.market_prices))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calibrate_sato_with_builder<const P: usize, B, FToTheta, FFromTheta, FWrap>(
+    spot: f64,
+    slices: &[OptionSurfaceSlice],
+    flat: FlattenedMarketQuotes,
+    cfg: &SurfaceCalibrationConfig,
+    param_names: [&'static str; P],
+    theta_init: [f64; P],
+    builder: B,
+    z_to_theta: FToTheta,
+    theta_to_z: FFromTheta,
+    wrap: FWrap,
+) -> Result<SatoSurfaceCalibrationReport, TimeChangedSatoError>
+where
+    B: SatoModelBuilder<P>,
+    FToTheta: Fn(&[f64; P]) -> [f64; P],
+    FFromTheta: Fn(&[f64; P]) -> [f64; P],
+    FWrap: FnOnce(SatoProcess<f64, B::Base<f64>>) -> SatoCalibrationFamily,
+{
+    let cos_cfg = &cfg.cos_config;
+    let t_max = flat.max_expiry;
+    let r = run_surface_lm_and_ift::<P, _, _, _, _, _>(
+        spot,
+        slices,
+        &flat,
+        cfg,
+        param_names,
+        theta_init,
+        z_to_theta,
+        theta_to_z,
+        |th| builder.build(th).validate_at_expiry(t_max).is_ok(),
+        |th| eval_sato_slices_simd(&builder.build(th), spot, slices, cos_cfg),
+        |th| eval_sato_slices_dual2(&builder.build(th), spot, slices, cos_cfg),
+    )?;
+    let calibrated = wrap(builder.build(&r.theta));
+    Ok(make_sato_report(calibrated, r, flat.market_prices))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calibrate_box_tclp<const P: usize, B, FWrap>(
+    spot: f64,
+    slices: &[OptionSurfaceSlice],
+    flat: FlattenedMarketQuotes,
+    cfg: &SurfaceCalibrationConfig,
+    param_names: [&'static str; P],
+    theta_init: [f64; P],
+    bounds: [(f64, f64); P],
+    builder: B,
+    wrap: FWrap,
+) -> Result<TclpSurfaceCalibrationReport, TimeChangedSatoError>
+where
+    B: TclpModelBuilder<P>,
+    FWrap: FnOnce(TimeChangedLevy<f64, B::Base<f64>>) -> TclpCalibrationFamily,
+{
+    calibrate_tclp_with_builder(
+        spot,
+        slices,
+        flat,
+        cfg,
+        param_names,
+        theta_init,
+        builder,
+        |z| box_forward(z, bounds),
+        |th| box_inverse(th, bounds),
+        wrap,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calibrate_nig_tclp<const P: usize, const TAIL: usize, FWrap>(
+    spot: f64,
+    slices: &[OptionSurfaceSlice],
+    flat: FlattenedMarketQuotes,
+    cfg: &SurfaceCalibrationConfig,
+    param_names: [&'static str; P],
+    theta_init: [f64; P],
+    tail_bounds: [(f64, f64); TAIL],
+    builder: NigCirBuilder,
+    wrap: FWrap,
+) -> Result<TclpSurfaceCalibrationReport, TimeChangedSatoError>
+where
+    NigCirBuilder: TclpModelBuilder<P, Base<f64> = NormalInverseGaussian<f64>>,
+    FWrap: FnOnce(NigCir<f64>) -> TclpCalibrationFamily,
+{
+    calibrate_tclp_with_builder(
+        spot,
+        slices,
+        flat,
+        cfg,
+        param_names,
+        theta_init,
+        builder,
+        |z| {
+            let (a, b) = nig_ab_from_z(z[0], z[1], 1.0);
+            core::array::from_fn(|i| match i {
+                0 => a,
+                1 => b,
+                k => sig_to_box(z[k], tail_bounds[k - 2].0, tail_bounds[k - 2].1),
+            })
+        },
+        |th| {
+            let (z0, z1) = nig_z_from_ab(th[0], th[1], 1.0);
+            core::array::from_fn(|i| match i {
+                0 => z0,
+                1 => z1,
+                k => box_to_sig(th[k], tail_bounds[k - 2].0, tail_bounds[k - 2].1),
+            })
+        },
+        wrap,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calibrate_vg_tclp<const P: usize, const TAIL: usize, FWrap>(
+    spot: f64,
+    slices: &[OptionSurfaceSlice],
+    flat: FlattenedMarketQuotes,
+    cfg: &SurfaceCalibrationConfig,
+    param_names: [&'static str; P],
+    theta_init: [f64; P],
+    tail_bounds: [(f64, f64); TAIL],
+    builder: VgCirBuilder,
+    wrap: FWrap,
+) -> Result<TclpSurfaceCalibrationReport, TimeChangedSatoError>
+where
+    VgCirBuilder: TclpModelBuilder<P, Base<f64> = VarianceGamma<f64>>,
+    FWrap: FnOnce(VgCir<f64>) -> TclpCalibrationFamily,
+{
+    calibrate_tclp_with_builder(
+        spot,
+        slices,
+        flat,
+        cfg,
+        param_names,
+        theta_init,
+        builder,
+        |z| {
+            let (s, n) = (sig_to_box(z[0], 1e-3, 1.5), sig_to_box(z[1], 1e-3, 3.0));
+            let (lo, hi) = vg_theta_bounds(s, n, 1.0);
+            let th_vg = sig_to_box(z[2], lo, hi);
+            core::array::from_fn(|i| match i {
+                0 => s,
+                1 => n,
+                2 => th_vg,
+                k => sig_to_box(z[k], tail_bounds[k - 3].0, tail_bounds[k - 3].1),
+            })
+        },
+        |th| {
+            let (lo, hi) = vg_theta_bounds(th[0], th[1], 1.0);
+            core::array::from_fn(|i| match i {
+                0 => box_to_sig(th[0], 1e-3, 1.5),
+                1 => box_to_sig(th[1], 1e-3, 3.0),
+                2 => box_to_sig(th[2], lo, hi),
+                k => box_to_sig(th[k], tail_bounds[k - 3].0, tail_bounds[k - 3].1),
+            })
+        },
+        wrap,
+    )
+}
+
 /// Calibrate a Carr–Wu [`TimeChangedLevy`] model (`NIG-CIR`, `VG-CIR`, `CGMY-CIR`, `Kou-CIR`,
 /// or leveraged `Heston`) across multiple maturity slices $(T_k, K_{k, j})$ via vega-weighted
 /// 8-lane `F64x8` SIMD damped Levenberg–Marquardt, exact `Dual2<P>` Newton polish, and exact
@@ -895,132 +1246,64 @@ pub fn calibrate_tclp_surface_ift(
     cfg: &SurfaceCalibrationConfig,
 ) -> Result<TclpSurfaceCalibrationReport, TimeChangedSatoError> {
     let flat = flatten_surface_quotes(spot, slices, cfg)?;
-    let cos_cfg = &cfg.cos_config;
 
     match *family {
         TclpCalibrationFamily::Heston(init) => {
             init.validate_domain()?;
-            let bounds = [
-                (1e-4, 2.0),
-                (0.05, 25.0),
-                (1e-4, 2.0),
-                (1e-4, 4.0),
-                (-0.99, 0.99),
-            ];
-            let th0 = [
-                init.clock.v0,
-                init.clock.kappa,
-                init.clock.theta,
-                init.clock.xi,
-                init.rho,
-            ];
-            let mk = |th: &[f64; 5]| TimeChangedLevy::heston(th[0], th[1], th[2], th[3], th[4]);
-            let r = run_surface_lm_and_ift::<5, _, _, _, _, _>(
+            calibrate_box_tclp(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 ["v0", "kappa", "theta", "xi", "rho"],
-                th0,
-                |z| box_forward(z, bounds),
-                |th| box_inverse(th, bounds),
-                |th| mk(th).validate_domain().is_ok(),
-                |th| eval_tclp_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = TimeChangedLevy::heston(th[0], th[1], th[2], th[3], th[4]);
-                    eval_tclp_slices_dual2(&m, spot, slices, cos_cfg)
-                },
-            )?;
-            Ok(make_tclp_report(
-                TclpCalibrationFamily::Heston(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                [
+                    init.clock.v0,
+                    init.clock.kappa,
+                    init.clock.theta,
+                    init.clock.xi,
+                    init.rho,
+                ],
+                [
+                    (1e-4, 2.0),
+                    (0.05, 25.0),
+                    (1e-4, 2.0),
+                    (1e-4, 4.0),
+                    (-0.99, 0.99),
+                ],
+                HestonBuilder,
+                TclpCalibrationFamily::Heston,
+            )
         }
         TclpCalibrationFamily::NigCir(init) => {
             init.validate_domain()?;
-            let (v0_f, sig_f) = (init.clock.v0, init.base.sigma);
-            let th0 = [
-                init.base.alpha,
-                init.base.beta,
-                init.base.delta,
-                init.clock.kappa,
-                init.clock.theta,
-                init.clock.xi,
-            ];
-            let tail_b = [(1e-3, 15.0), (0.05, 25.0), (0.05, 10.0), (1e-4, 5.0)];
-            let mk = |th: &[f64; 6]| {
-                TimeChangedLevy::unleveraged(
-                    NormalInverseGaussian::new(th[0], th[1], th[2], sig_f),
-                    CirClockParams::new(v0_f, th[3], th[4], th[5]),
-                )
-            };
-            let r = run_surface_lm_and_ift::<6, _, _, _, _, _>(
+            calibrate_nig_tclp(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 ["alpha", "beta", "delta", "kappa", "theta", "xi"],
-                th0,
-                |z| {
-                    let (a, b) = nig_ab_from_z(z[0], z[1], 1.0);
-                    let t = box_forward(&[z[2], z[3], z[4], z[5]], tail_b);
-                    [a, b, t[0], t[1], t[2], t[3]]
+                [
+                    init.base.alpha,
+                    init.base.beta,
+                    init.base.delta,
+                    init.clock.kappa,
+                    init.clock.theta,
+                    init.clock.xi,
+                ],
+                [(1e-3, 15.0), (0.05, 25.0), (0.05, 10.0), (1e-4, 5.0)],
+                NigCirBuilder {
+                    v0: init.clock.v0,
+                    sig: init.base.sigma,
                 },
-                |th| {
-                    let (z0, z1) = nig_z_from_ab(th[0], th[1], 1.0);
-                    let t = box_inverse(&[th[2], th[3], th[4], th[5]], tail_b);
-                    [z0, z1, t[0], t[1], t[2], t[3]]
-                },
-                |th| mk(th).validate_domain().is_ok(),
-                |th| eval_tclp_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = TimeChangedLevy::unleveraged(
-                        NormalInverseGaussian::new(th[0], th[1], th[2], Dual2::from_value(sig_f)),
-                        CirClockParams::new(Dual2::from_value(v0_f), th[3], th[4], th[5]),
-                    );
-                    eval_tclp_slices_dual2(&m, spot, slices, cos_cfg)
-                },
-            )?;
-            Ok(make_tclp_report(
-                TclpCalibrationFamily::NigCir(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                TclpCalibrationFamily::NigCir,
+            )
         }
         TclpCalibrationFamily::NigCirLeveraged(init) => {
             init.validate_domain()?;
-            let (v0_f, sig_f) = (init.clock.v0, init.base.sigma);
-            let th0 = [
-                init.base.alpha,
-                init.base.beta,
-                init.base.delta,
-                init.clock.kappa,
-                init.clock.theta,
-                init.clock.xi,
-                init.sigma_diff,
-                init.rho,
-            ];
-            let tail_b = [
-                (1e-3, 15.0),
-                (0.05, 25.0),
-                (0.05, 10.0),
-                (1e-4, 5.0),
-                (1e-4, 2.0),
-                (-0.98, 0.98),
-            ];
-            let mk = |th: &[f64; 8]| {
-                TimeChangedLevy::new(
-                    NormalInverseGaussian::new(th[0], th[1], th[2], sig_f),
-                    CirClockParams::new(v0_f, th[3], th[4], th[5]),
-                    th[6],
-                    th[7],
-                )
-            };
-            let r = run_surface_lm_and_ift::<8, _, _, _, _, _>(
+            calibrate_nig_tclp(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 [
                     "alpha",
@@ -1032,138 +1315,58 @@ pub fn calibrate_tclp_surface_ift(
                     "sigma_diff",
                     "rho",
                 ],
-                th0,
-                |z| {
-                    let (a, b) = nig_ab_from_z(z[0], z[1], 1.0);
-                    let t = box_forward(&[z[2], z[3], z[4], z[5], z[6], z[7]], tail_b);
-                    [a, b, t[0], t[1], t[2], t[3], t[4], t[5]]
+                [
+                    init.base.alpha,
+                    init.base.beta,
+                    init.base.delta,
+                    init.clock.kappa,
+                    init.clock.theta,
+                    init.clock.xi,
+                    init.sigma_diff,
+                    init.rho,
+                ],
+                [
+                    (1e-3, 15.0),
+                    (0.05, 25.0),
+                    (0.05, 10.0),
+                    (1e-4, 5.0),
+                    (1e-4, 2.0),
+                    (-0.98, 0.98),
+                ],
+                NigCirBuilder {
+                    v0: init.clock.v0,
+                    sig: init.base.sigma,
                 },
-                |th| {
-                    let (z0, z1) = nig_z_from_ab(th[0], th[1], 1.0);
-                    let t = box_inverse(&[th[2], th[3], th[4], th[5], th[6], th[7]], tail_b);
-                    [z0, z1, t[0], t[1], t[2], t[3], t[4], t[5]]
-                },
-                |th| mk(th).validate_domain().is_ok(),
-                |th| eval_tclp_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = TimeChangedLevy::new(
-                        NormalInverseGaussian::new(th[0], th[1], th[2], Dual2::from_value(sig_f)),
-                        CirClockParams::new(Dual2::from_value(v0_f), th[3], th[4], th[5]),
-                        th[6],
-                        th[7],
-                    );
-                    eval_tclp_slices_dual2(&m, spot, slices, cos_cfg)
-                },
-            )?;
-            Ok(make_tclp_report(
-                TclpCalibrationFamily::NigCirLeveraged(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                TclpCalibrationFamily::NigCirLeveraged,
+            )
         }
         TclpCalibrationFamily::VgCir(init) => {
             init.validate_domain()?;
-            let v0_f = init.clock.v0;
-            let th0 = [
-                init.base.sigma,
-                init.base.nu,
-                init.base.theta,
-                init.clock.kappa,
-                init.clock.theta,
-                init.clock.xi,
-            ];
-            let cir_b = [(0.05, 25.0), (0.05, 10.0), (1e-4, 5.0)];
-            let mk = |th: &[f64; 6]| {
-                TimeChangedLevy::unleveraged(
-                    VarianceGamma {
-                        sigma: th[0],
-                        nu: th[1],
-                        theta: th[2],
-                    },
-                    CirClockParams::new(v0_f, th[3], th[4], th[5]),
-                )
-            };
-            let r = run_surface_lm_and_ift::<6, _, _, _, _, _>(
+            calibrate_vg_tclp(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 ["sigma", "nu", "theta_vg", "kappa", "theta_cir", "xi"],
-                th0,
-                |z| {
-                    let (s, n) = (sig_to_box(z[0], 1e-3, 1.5), sig_to_box(z[1], 1e-3, 3.0));
-                    let (lo, hi) = vg_theta_bounds(s, n, 1.0);
-                    let c = box_forward(&[z[3], z[4], z[5]], cir_b);
-                    [s, n, sig_to_box(z[2], lo, hi), c[0], c[1], c[2]]
-                },
-                |th| {
-                    let (lo, hi) = vg_theta_bounds(th[0], th[1], 1.0);
-                    let c = box_inverse(&[th[3], th[4], th[5]], cir_b);
-                    [
-                        box_to_sig(th[0], 1e-3, 1.5),
-                        box_to_sig(th[1], 1e-3, 3.0),
-                        box_to_sig(th[2], lo, hi),
-                        c[0],
-                        c[1],
-                        c[2],
-                    ]
-                },
-                |th| mk(th).validate_domain().is_ok(),
-                |th| eval_tclp_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = TimeChangedLevy::unleveraged(
-                        VarianceGamma {
-                            sigma: th[0],
-                            nu: th[1],
-                            theta: th[2],
-                        },
-                        CirClockParams::new(Dual2::from_value(v0_f), th[3], th[4], th[5]),
-                    );
-                    eval_tclp_slices_dual2(&m, spot, slices, cos_cfg)
-                },
-            )?;
-            Ok(make_tclp_report(
-                TclpCalibrationFamily::VgCir(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                [
+                    init.base.sigma,
+                    init.base.nu,
+                    init.base.theta,
+                    init.clock.kappa,
+                    init.clock.theta,
+                    init.clock.xi,
+                ],
+                [(0.05, 25.0), (0.05, 10.0), (1e-4, 5.0)],
+                VgCirBuilder { v0: init.clock.v0 },
+                TclpCalibrationFamily::VgCir,
+            )
         }
         TclpCalibrationFamily::VgCirLeveraged(init) => {
             init.validate_domain()?;
-            let v0_f = init.clock.v0;
-            let th0 = [
-                init.base.sigma,
-                init.base.nu,
-                init.base.theta,
-                init.clock.kappa,
-                init.clock.theta,
-                init.clock.xi,
-                init.sigma_diff,
-                init.rho,
-            ];
-            let cir_b = [
-                (0.05, 25.0),
-                (0.05, 10.0),
-                (1e-4, 5.0),
-                (1e-4, 2.0),
-                (-0.98, 0.98),
-            ];
-            let mk = |th: &[f64; 8]| {
-                TimeChangedLevy::new(
-                    VarianceGamma {
-                        sigma: th[0],
-                        nu: th[1],
-                        theta: th[2],
-                    },
-                    CirClockParams::new(v0_f, th[3], th[4], th[5]),
-                    th[6],
-                    th[7],
-                )
-            };
-            let r = run_surface_lm_and_ift::<8, _, _, _, _, _>(
+            calibrate_vg_tclp(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 [
                     "sigma",
@@ -1175,156 +1378,66 @@ pub fn calibrate_tclp_surface_ift(
                     "sigma_diff",
                     "rho",
                 ],
-                th0,
-                |z| {
-                    let (s, n) = (sig_to_box(z[0], 1e-3, 1.5), sig_to_box(z[1], 1e-3, 3.0));
-                    let (lo, hi) = vg_theta_bounds(s, n, 1.0);
-                    let c = box_forward(&[z[3], z[4], z[5], z[6], z[7]], cir_b);
-                    [s, n, sig_to_box(z[2], lo, hi), c[0], c[1], c[2], c[3], c[4]]
-                },
-                |th| {
-                    let (lo, hi) = vg_theta_bounds(th[0], th[1], 1.0);
-                    let c = box_inverse(&[th[3], th[4], th[5], th[6], th[7]], cir_b);
-                    [
-                        box_to_sig(th[0], 1e-3, 1.5),
-                        box_to_sig(th[1], 1e-3, 3.0),
-                        box_to_sig(th[2], lo, hi),
-                        c[0],
-                        c[1],
-                        c[2],
-                        c[3],
-                        c[4],
-                    ]
-                },
-                |th| mk(th).validate_domain().is_ok(),
-                |th| eval_tclp_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = TimeChangedLevy::new(
-                        VarianceGamma {
-                            sigma: th[0],
-                            nu: th[1],
-                            theta: th[2],
-                        },
-                        CirClockParams::new(Dual2::from_value(v0_f), th[3], th[4], th[5]),
-                        th[6],
-                        th[7],
-                    );
-                    eval_tclp_slices_dual2(&m, spot, slices, cos_cfg)
-                },
-            )?;
-            Ok(make_tclp_report(
-                TclpCalibrationFamily::VgCirLeveraged(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                [
+                    init.base.sigma,
+                    init.base.nu,
+                    init.base.theta,
+                    init.clock.kappa,
+                    init.clock.theta,
+                    init.clock.xi,
+                    init.sigma_diff,
+                    init.rho,
+                ],
+                [
+                    (0.05, 25.0),
+                    (0.05, 10.0),
+                    (1e-4, 5.0),
+                    (1e-4, 2.0),
+                    (-0.98, 0.98),
+                ],
+                VgCirBuilder { v0: init.clock.v0 },
+                TclpCalibrationFamily::VgCirLeveraged,
+            )
         }
         TclpCalibrationFamily::CgmyCir(init) => {
             init.validate_domain()?;
-            let (v0_f, sig_f) = (init.clock.v0, init.base.sigma);
-            let bounds = [
-                (1e-3, 15.0),
-                (0.2, 60.0),
-                (1.2, 60.0),
-                (0.05, 1.85),
-                (0.05, 25.0),
-                (0.05, 10.0),
-                (1e-4, 5.0),
-            ];
-            let th0 = [
-                init.base.c,
-                init.base.g,
-                init.base.m,
-                init.base.y,
-                init.clock.kappa,
-                init.clock.theta,
-                init.clock.xi,
-            ];
-            let mk = |th: &[f64; 7]| {
-                TimeChangedLevy::unleveraged(
-                    CgmyProcess {
-                        sigma: sig_f,
-                        c: th[0],
-                        g: th[1],
-                        m: th[2],
-                        y: th[3],
-                    },
-                    CirClockParams::new(v0_f, th[4], th[5], th[6]),
-                )
-            };
-            let r = run_surface_lm_and_ift::<7, _, _, _, _, _>(
+            calibrate_box_tclp(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 ["c", "g", "m", "y", "kappa", "theta_cir", "xi"],
-                th0,
-                |z| box_forward(z, bounds),
-                |th| box_inverse(th, bounds),
-                |th| mk(th).validate_domain().is_ok(),
-                |th| eval_tclp_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = TimeChangedLevy::unleveraged(
-                        CgmyProcess {
-                            sigma: Dual2::from_value(sig_f),
-                            c: th[0],
-                            g: th[1],
-                            m: th[2],
-                            y: th[3],
-                        },
-                        CirClockParams::new(Dual2::from_value(v0_f), th[4], th[5], th[6]),
-                    );
-                    eval_tclp_slices_dual2(&m, spot, slices, cos_cfg)
+                [
+                    init.base.c,
+                    init.base.g,
+                    init.base.m,
+                    init.base.y,
+                    init.clock.kappa,
+                    init.clock.theta,
+                    init.clock.xi,
+                ],
+                [
+                    (1e-3, 15.0),
+                    (0.2, 60.0),
+                    (1.2, 60.0),
+                    (0.05, 1.85),
+                    (0.05, 25.0),
+                    (0.05, 10.0),
+                    (1e-4, 5.0),
+                ],
+                CgmyCirBuilder {
+                    v0: init.clock.v0,
+                    sig: init.base.sigma,
                 },
-            )?;
-            Ok(make_tclp_report(
-                TclpCalibrationFamily::CgmyCir(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                TclpCalibrationFamily::CgmyCir,
+            )
         }
         TclpCalibrationFamily::CgmyCirLeveraged(init) => {
             init.validate_domain()?;
-            let (v0_f, sig_f) = (init.clock.v0, init.base.sigma);
-            let bounds = [
-                (1e-3, 15.0),
-                (0.2, 60.0),
-                (1.2, 60.0),
-                (0.05, 1.85),
-                (0.05, 25.0),
-                (0.05, 10.0),
-                (1e-4, 5.0),
-                (1e-4, 2.0),
-                (-0.98, 0.98),
-            ];
-            let th0 = [
-                init.base.c,
-                init.base.g,
-                init.base.m,
-                init.base.y,
-                init.clock.kappa,
-                init.clock.theta,
-                init.clock.xi,
-                init.sigma_diff,
-                init.rho,
-            ];
-            let mk = |th: &[f64; 9]| {
-                TimeChangedLevy::new(
-                    CgmyProcess {
-                        sigma: sig_f,
-                        c: th[0],
-                        g: th[1],
-                        m: th[2],
-                        y: th[3],
-                    },
-                    CirClockParams::new(v0_f, th[4], th[5], th[6]),
-                    th[7],
-                    th[8],
-                )
-            };
-            let r = run_surface_lm_and_ift::<9, _, _, _, _, _>(
+            calibrate_box_tclp(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 [
                     "c",
@@ -1337,72 +1450,41 @@ pub fn calibrate_tclp_surface_ift(
                     "sigma_diff",
                     "rho",
                 ],
-                th0,
-                |z| box_forward(z, bounds),
-                |th| box_inverse(th, bounds),
-                |th| mk(th).validate_domain().is_ok(),
-                |th| eval_tclp_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = TimeChangedLevy::new(
-                        CgmyProcess {
-                            sigma: Dual2::from_value(sig_f),
-                            c: th[0],
-                            g: th[1],
-                            m: th[2],
-                            y: th[3],
-                        },
-                        CirClockParams::new(Dual2::from_value(v0_f), th[4], th[5], th[6]),
-                        th[7],
-                        th[8],
-                    );
-                    eval_tclp_slices_dual2(&m, spot, slices, cos_cfg)
+                [
+                    init.base.c,
+                    init.base.g,
+                    init.base.m,
+                    init.base.y,
+                    init.clock.kappa,
+                    init.clock.theta,
+                    init.clock.xi,
+                    init.sigma_diff,
+                    init.rho,
+                ],
+                [
+                    (1e-3, 15.0),
+                    (0.2, 60.0),
+                    (1.2, 60.0),
+                    (0.05, 1.85),
+                    (0.05, 25.0),
+                    (0.05, 10.0),
+                    (1e-4, 5.0),
+                    (1e-4, 2.0),
+                    (-0.98, 0.98),
+                ],
+                CgmyCirBuilder {
+                    v0: init.clock.v0,
+                    sig: init.base.sigma,
                 },
-            )?;
-            Ok(make_tclp_report(
-                TclpCalibrationFamily::CgmyCirLeveraged(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                TclpCalibrationFamily::CgmyCirLeveraged,
+            )
         }
         TclpCalibrationFamily::KouCir(init) => {
             init.validate_domain()?;
-            let v0_f = init.clock.v0;
-            let bounds = [
-                (1e-3, 1.5),
-                (1e-3, 15.0),
-                (0.02, 0.98),
-                (1.2, 60.0),
-                (0.2, 60.0),
-                (0.05, 25.0),
-                (0.05, 10.0),
-                (1e-4, 5.0),
-            ];
-            let th0 = [
-                init.base.sigma,
-                init.base.lambda_j,
-                init.base.p_up,
-                init.base.eta1,
-                init.base.eta2,
-                init.clock.kappa,
-                init.clock.theta,
-                init.clock.xi,
-            ];
-            let mk = |th: &[f64; 8]| {
-                TimeChangedLevy::unleveraged(
-                    KouJumpDiffusion {
-                        sigma: th[0],
-                        lambda_j: th[1],
-                        p_up: th[2],
-                        eta1: th[3],
-                        eta2: th[4],
-                    },
-                    CirClockParams::new(v0_f, th[5], th[6], th[7]),
-                )
-            };
-            let r = run_surface_lm_and_ift::<8, _, _, _, _, _>(
+            calibrate_box_tclp(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 [
                     "sigma",
@@ -1414,76 +1496,36 @@ pub fn calibrate_tclp_surface_ift(
                     "theta_cir",
                     "xi",
                 ],
-                th0,
-                |z| box_forward(z, bounds),
-                |th| box_inverse(th, bounds),
-                |th| mk(th).validate_domain().is_ok(),
-                |th| eval_tclp_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = TimeChangedLevy::unleveraged(
-                        KouJumpDiffusion {
-                            sigma: th[0],
-                            lambda_j: th[1],
-                            p_up: th[2],
-                            eta1: th[3],
-                            eta2: th[4],
-                        },
-                        CirClockParams::new(Dual2::from_value(v0_f), th[5], th[6], th[7]),
-                    );
-                    eval_tclp_slices_dual2(&m, spot, slices, cos_cfg)
-                },
-            )?;
-            Ok(make_tclp_report(
-                TclpCalibrationFamily::KouCir(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                [
+                    init.base.sigma,
+                    init.base.lambda_j,
+                    init.base.p_up,
+                    init.base.eta1,
+                    init.base.eta2,
+                    init.clock.kappa,
+                    init.clock.theta,
+                    init.clock.xi,
+                ],
+                [
+                    (1e-3, 1.5),
+                    (1e-3, 15.0),
+                    (0.02, 0.98),
+                    (1.2, 60.0),
+                    (0.2, 60.0),
+                    (0.05, 25.0),
+                    (0.05, 10.0),
+                    (1e-4, 5.0),
+                ],
+                KouCirBuilder { v0: init.clock.v0 },
+                TclpCalibrationFamily::KouCir,
+            )
         }
         TclpCalibrationFamily::KouCirLeveraged(init) => {
             init.validate_domain()?;
-            let v0_f = init.clock.v0;
-            let bounds = [
-                (1e-3, 1.5),
-                (1e-3, 15.0),
-                (0.02, 0.98),
-                (1.2, 60.0),
-                (0.2, 60.0),
-                (0.05, 25.0),
-                (0.05, 10.0),
-                (1e-4, 5.0),
-                (1e-4, 2.0),
-                (-0.98, 0.98),
-            ];
-            let th0 = [
-                init.base.sigma,
-                init.base.lambda_j,
-                init.base.p_up,
-                init.base.eta1,
-                init.base.eta2,
-                init.clock.kappa,
-                init.clock.theta,
-                init.clock.xi,
-                init.sigma_diff,
-                init.rho,
-            ];
-            let mk = |th: &[f64; 10]| {
-                TimeChangedLevy::new(
-                    KouJumpDiffusion {
-                        sigma: th[0],
-                        lambda_j: th[1],
-                        p_up: th[2],
-                        eta1: th[3],
-                        eta2: th[4],
-                    },
-                    CirClockParams::new(v0_f, th[5], th[6], th[7]),
-                    th[8],
-                    th[9],
-                )
-            };
-            let r = run_surface_lm_and_ift::<10, _, _, _, _, _>(
+            calibrate_box_tclp(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 [
                     "sigma",
@@ -1497,32 +1539,33 @@ pub fn calibrate_tclp_surface_ift(
                     "sigma_diff",
                     "rho",
                 ],
-                th0,
-                |z| box_forward(z, bounds),
-                |th| box_inverse(th, bounds),
-                |th| mk(th).validate_domain().is_ok(),
-                |th| eval_tclp_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = TimeChangedLevy::new(
-                        KouJumpDiffusion {
-                            sigma: th[0],
-                            lambda_j: th[1],
-                            p_up: th[2],
-                            eta1: th[3],
-                            eta2: th[4],
-                        },
-                        CirClockParams::new(Dual2::from_value(v0_f), th[5], th[6], th[7]),
-                        th[8],
-                        th[9],
-                    );
-                    eval_tclp_slices_dual2(&m, spot, slices, cos_cfg)
-                },
-            )?;
-            Ok(make_tclp_report(
-                TclpCalibrationFamily::KouCirLeveraged(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                [
+                    init.base.sigma,
+                    init.base.lambda_j,
+                    init.base.p_up,
+                    init.base.eta1,
+                    init.base.eta2,
+                    init.clock.kappa,
+                    init.clock.theta,
+                    init.clock.xi,
+                    init.sigma_diff,
+                    init.rho,
+                ],
+                [
+                    (1e-3, 1.5),
+                    (1e-3, 15.0),
+                    (0.02, 0.98),
+                    (1.2, 60.0),
+                    (0.2, 60.0),
+                    (0.05, 25.0),
+                    (0.05, 10.0),
+                    (1e-4, 5.0),
+                    (1e-4, 2.0),
+                    (-0.98, 0.98),
+                ],
+                KouCirBuilder { v0: init.clock.v0 },
+                TclpCalibrationFamily::KouCirLeveraged,
+            )
         }
     }
 }
@@ -1537,27 +1580,22 @@ pub fn calibrate_sato_surface_ift(
     cfg: &SurfaceCalibrationConfig,
 ) -> Result<SatoSurfaceCalibrationReport, TimeChangedSatoError> {
     let flat = flatten_surface_quotes(spot, slices, cfg)?;
-    let cos_cfg = &cfg.cos_config;
     let t_max = flat.max_expiry;
 
     match *family {
         SatoCalibrationFamily::NigSato(init) => {
             init.validate_at_expiry(t_max)?;
-            let sig_f = init.base.sigma;
             let th0 = [init.base.alpha, init.base.beta, init.base.delta, init.gamma];
-            let mk = |th: &[f64; 4]| {
-                SatoProcess::new(
-                    NormalInverseGaussian::new(th[0], th[1], th[2], sig_f),
-                    th[3],
-                )
-            };
-            let r = run_surface_lm_and_ift::<4, _, _, _, _, _>(
+            calibrate_sato_with_builder(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 ["alpha", "beta", "delta", "gamma"],
                 th0,
+                NigSatoBuilder {
+                    sig: init.base.sigma,
+                },
                 |z| {
                     let g = sig_to_box(z[3], 0.1, 1.5);
                     let (a, b) = nig_ab_from_z(z[0], z[1], t_max.powf(g).max(1.0));
@@ -1572,42 +1610,20 @@ pub fn calibrate_sato_surface_ift(
                         box_to_sig(th[3], 0.1, 1.5),
                     ]
                 },
-                |th| mk(th).validate_at_expiry(t_max).is_ok(),
-                |th| eval_sato_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = SatoProcess::new(
-                        NormalInverseGaussian::new(th[0], th[1], th[2], Dual2::from_value(sig_f)),
-                        th[3],
-                    );
-                    eval_sato_slices_dual2(&m, spot, slices, cos_cfg)
-                },
-            )?;
-            Ok(make_sato_report(
-                SatoCalibrationFamily::NigSato(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                SatoCalibrationFamily::NigSato,
+            )
         }
         SatoCalibrationFamily::VgSato(init) => {
             init.validate_at_expiry(t_max)?;
             let th0 = [init.base.sigma, init.base.nu, init.base.theta, init.gamma];
-            let mk = |th: &[f64; 4]| {
-                SatoProcess::new(
-                    VarianceGamma {
-                        sigma: th[0],
-                        nu: th[1],
-                        theta: th[2],
-                    },
-                    th[3],
-                )
-            };
-            let r = run_surface_lm_and_ift::<4, _, _, _, _, _>(
+            calibrate_sato_with_builder(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 ["sigma", "nu", "theta_vg", "gamma"],
                 th0,
+                VgSatoBuilder,
                 |z| {
                     let (s, n, g) = (
                         sig_to_box(z[0], 1e-3, 1.5),
@@ -1626,29 +1642,11 @@ pub fn calibrate_sato_surface_ift(
                         box_to_sig(th[3], 0.1, 1.5),
                     ]
                 },
-                |th| mk(th).validate_at_expiry(t_max).is_ok(),
-                |th| eval_sato_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = SatoProcess::new(
-                        VarianceGamma {
-                            sigma: th[0],
-                            nu: th[1],
-                            theta: th[2],
-                        },
-                        th[3],
-                    );
-                    eval_sato_slices_dual2(&m, spot, slices, cos_cfg)
-                },
-            )?;
-            Ok(make_sato_report(
-                SatoCalibrationFamily::VgSato(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                SatoCalibrationFamily::VgSato,
+            )
         }
         SatoCalibrationFamily::CgmySato(init) => {
             init.validate_at_expiry(t_max)?;
-            let sig_f = init.base.sigma;
             let th0 = [
                 init.base.c,
                 init.base.g,
@@ -1656,25 +1654,16 @@ pub fn calibrate_sato_surface_ift(
                 init.base.y,
                 init.gamma,
             ];
-            let mk = |th: &[f64; 5]| {
-                SatoProcess::new(
-                    CgmyProcess {
-                        sigma: sig_f,
-                        c: th[0],
-                        g: th[1],
-                        m: th[2],
-                        y: th[3],
-                    },
-                    th[4],
-                )
-            };
-            let r = run_surface_lm_and_ift::<5, _, _, _, _, _>(
+            calibrate_sato_with_builder(
                 spot,
                 slices,
-                &flat,
+                flat,
                 cfg,
                 ["c", "g", "m", "y", "gamma"],
                 th0,
+                CgmySatoBuilder {
+                    sig: init.base.sigma,
+                },
                 |z| {
                     let g = sig_to_box(z[4], 0.1, 1.5);
                     let m_lo = t_max.powf(g).max(1.0) + 0.2;
@@ -1696,27 +1685,8 @@ pub fn calibrate_sato_surface_ift(
                         box_to_sig(th[4], 0.1, 1.5),
                     ]
                 },
-                |th| mk(th).validate_at_expiry(t_max).is_ok(),
-                |th| eval_sato_slices_simd(&mk(th), spot, slices, cos_cfg),
-                |th| {
-                    let m = SatoProcess::new(
-                        CgmyProcess {
-                            sigma: Dual2::from_value(sig_f),
-                            c: th[0],
-                            g: th[1],
-                            m: th[2],
-                            y: th[3],
-                        },
-                        th[4],
-                    );
-                    eval_sato_slices_dual2(&m, spot, slices, cos_cfg)
-                },
-            )?;
-            Ok(make_sato_report(
-                SatoCalibrationFamily::CgmySato(mk(&r.theta)),
-                r,
-                flat.market_prices,
-            ))
+                SatoCalibrationFamily::CgmySato,
+            )
         }
     }
 }

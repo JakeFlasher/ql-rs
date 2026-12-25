@@ -62,10 +62,10 @@ pub(crate) enum DynSaccrOptionMeta {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DynSaccrTradeMeta {
+pub(crate) struct DynSaccrTradeMeta<T: Real = f64> {
     pub(crate) trade_idx: usize,
     pub(crate) maturity: f64,
-    pub(crate) base_notional: f64,
+    pub(crate) base_notional: T,
     pub(crate) fx_ccy_idx: usize,
     pub(crate) is_long_primary: bool,
     pub(crate) class: DynSaccrClassMeta,
@@ -73,8 +73,8 @@ pub(crate) struct DynSaccrTradeMeta {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DynSaccrLayout {
-    pub(crate) trades: Vec<DynSaccrTradeMeta>,
+pub(crate) struct DynSaccrLayout<T: Real = f64> {
+    pub(crate) trades: Vec<DynSaccrTradeMeta<T>>,
     pub(crate) n_ccy: usize,
     pub(crate) fx_pairs: Vec<String>,
     pub(crate) credit_entities: Vec<(String, f64, f64)>,
@@ -86,7 +86,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
     extensions: &CgXvaMarketExtensions<M>,
     options: &DynamicCapitalKvaOptions<T>,
     trades: &[CgXvaTradeSpec],
-) -> DynSaccrLayout {
+) -> DynSaccrLayout<T> {
     let n_ccy = market.zero_curves.len();
     let dom_ccy = &market.zero_curves[0].ccy;
     let mut fx_pairs: Vec<String> = Vec::new();
@@ -121,7 +121,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                 meta.push(DynSaccrTradeMeta {
                     trade_idx: ti,
                     maturity: end,
-                    base_notional: s.notional.abs(),
+                    base_notional: T::from_f64(s.notional.abs()),
                     fx_ccy_idx: s.ccy_idx,
                     is_long_primary: s.is_payer,
                     class: DynSaccrClassMeta::Ir {
@@ -137,7 +137,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                 meta.push(DynSaccrTradeMeta {
                     trade_idx: ti,
                     maturity: f.maturity,
-                    base_notional: f.foreign_notional.abs(),
+                    base_notional: T::from_f64(f.foreign_notional.abs()),
                     fx_ccy_idx: f.foreign_ccy_idx,
                     is_long_primary: f.receive_foreign,
                     class: DynSaccrClassMeta::Fx {
@@ -153,7 +153,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                 meta.push(DynSaccrTradeMeta {
                     trade_idx: ti,
                     maturity: end,
-                    base_notional: x.foreign_notional.abs(),
+                    base_notional: T::from_f64(x.foreign_notional.abs()),
                     fx_ccy_idx: x.foreign_ccy_idx,
                     is_long_primary: x.receive_foreign_leg,
                     class: DynSaccrClassMeta::Fx {
@@ -169,7 +169,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                 meta.push(DynSaccrTradeMeta {
                     trade_idx: ti,
                     maturity: end,
-                    base_notional: x.foreign_notional.abs(),
+                    base_notional: T::from_f64(x.foreign_notional.abs()),
                     fx_ccy_idx: x.foreign_ccy_idx,
                     is_long_primary: x.receive_foreign_leg,
                     class: DynSaccrClassMeta::Fx {
@@ -186,7 +186,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                 meta.push(DynSaccrTradeMeta {
                     trade_idx: ti,
                     maturity: o.expiry,
-                    base_notional: o.foreign_notional.abs(),
+                    base_notional: T::from_f64(o.foreign_notional.abs()),
                     fx_ccy_idx: o.foreign_ccy_idx,
                     is_long_primary: o.is_call == o.is_long,
                     class: DynSaccrClassMeta::Fx {
@@ -216,7 +216,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                 meta.push(DynSaccrTradeMeta {
                     trade_idx: ti,
                     maturity: end,
-                    base_notional: b.notional.abs(),
+                    base_notional: T::from_f64(b.notional.abs()),
                     fx_ccy_idx: b.ccy_idx,
                     is_long_primary: b.is_payer,
                     class: DynSaccrClassMeta::Ir {
@@ -241,7 +241,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                 meta.push(DynSaccrTradeMeta {
                     trade_idx: ti,
                     maturity: z.maturity,
-                    base_notional: z.notional.abs(),
+                    base_notional: T::from_f64(z.notional.abs()),
                     fx_ccy_idx: inf_ccy,
                     is_long_primary: z.receive_inflation,
                     class: DynSaccrClassMeta::Ir {
@@ -262,7 +262,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
                 meta.push(DynSaccrTradeMeta {
                     trade_idx: ti,
                     maturity: end,
-                    base_notional: c.notional.abs(),
+                    base_notional: T::from_f64(c.notional.abs()),
                     fx_ccy_idx: c.ccy_idx,
                     is_long_primary: c.buy_protection,
                     class: DynSaccrClassMeta::Credit { entity_idx: ent },
@@ -276,7 +276,7 @@ pub(crate) fn build_saccr_layout<T: Real, M: Real>(
             meta.push(DynSaccrTradeMeta {
                 trade_idx: trades.len() + ji,
                 maturity: tr.maturity,
-                base_notional: tr.notional.val().abs(),
+                base_notional: tr.notional.abs(),
                 fx_ccy_idx: 0,
                 is_long_primary: tr.receive_inflation,
                 class: DynSaccrClassMeta::Ir {
@@ -337,7 +337,7 @@ pub(crate) struct PathwiseSaCcrEval<T: Real> {
     pub(crate) d_ead_d_addon: T,
     pub(crate) d_em_d_exp: T,
     pub(crate) d_em_d_addon: T,
-    pub(crate) d_rc_d_th_mta_nica: T,
+    pub(crate) d_rc_d_floor: T,
     /// Exact per-trade Euler add-on contribution satisfying $\sum_i a_i = \mathrm{AddOn}^{\mathrm{agg}}$.
     pub(crate) trade_addon_euler: Vec<T>,
     /// Per-trade `d(AddOn_agg) / d(opt_fwd)` for option trades.
@@ -351,14 +351,13 @@ pub(crate) struct PathwiseSaCcrEval<T: Real> {
 /// for Euler attribution and reverse-mode AAD.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
-    layout: &DynSaccrLayout,
+    layout: &DynSaccrLayout<T>,
     spec: &DynamicCapitalKvaSpec<T>,
     csa: Option<&CgXvaCsaSpec<T>>,
     simple_csa_threshold: Option<T>,
     mpor_years: f64,
     t_m: f64,
     v_net: T,
-    c_val: T,
     exp_net: T,
     fx_spots: &[T],
     opt_fwds: &[T],
@@ -497,7 +496,7 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
             }
         };
 
-        let base_scaled = T::from_f64(tm.base_notional * mf) * fx_s;
+        let base_scaled = tm.base_notional * T::from_f64(mf) * fx_s;
         match tm.class {
             DynSaccrClassMeta::Ir {
                 ccy_idx,
@@ -634,7 +633,6 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
             (rc + pfe, d_rc_d_exp + d_pfe_d_exp, d_pfe_d_agg)
         }
     };
-    let _ = c_val;
 
     // 6. Per-trade Euler add-on attribution & sensitivities wrt FX states and option fwds.
     let mut trade_addon_euler = if need_euler {
@@ -687,7 +685,7 @@ pub(crate) fn eval_pathwise_cre52_saccr<T: Real>(
         d_ead_d_addon: alpha * d_pfe_d_agg,
         d_em_d_exp,
         d_em_d_addon,
-        d_rc_d_th_mta_nica: alpha * d_rc_d_floor,
+        d_rc_d_floor,
         trade_addon_euler,
         d_addon_d_opt_fwd,
         d_addon_d_fx_state,
@@ -704,6 +702,14 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
     mpor_years: f64,
 ) -> DynResult<SaCcrNettingSet<T>> {
     TapeScope::rollback_on_err(|| {
+        validate_cg_inputs_ext(
+            &CgXvaConfig::default().with_mpor_years(mpor_years),
+            market,
+            extensions,
+            trades,
+            &[0.0],
+        )?;
+        options.validate(market, extensions, trades.len())?;
         let (curves, inf_curves, cam) = build_curves_and_cam_ext(market, extensions)?;
         let precomp = TradeEvalPrecomp::build(&cam, &inf_curves, extensions, trades, &[0.0])?;
         let x0 = cam.initial_state();
@@ -711,7 +717,9 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
             .map(|c| market.fx_spots[c - 1])
             .collect();
         let dom_ccy = &market.zero_curves[0].ccy;
-        let mut sc_trades = Vec::with_capacity(trades.len());
+        let mut sc_trades = Vec::with_capacity(
+            trades.len() + options.inf_jy.as_ref().map_or(0, |j| j.trades.len()),
+        );
         let mut v_t0 = T::zero();
         for (ti, tr) in trades.iter().enumerate() {
             let mtm = eval_trade_at_ext(
@@ -875,9 +883,37 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
                 }
             }
         }
+        if let Some(jy) = &options.inf_jy {
+            let (real_curve, jy_comp) = build_inf_jy_component(jy, &cam.ir[0], &curves[0])?;
+            for tr in &jy.trades {
+                let mtm = jy_comp.zciis_npv(
+                    &curves[0],
+                    &real_curve,
+                    0.0,
+                    tr.maturity,
+                    tr.fixed_rate,
+                    tr.notional,
+                    tr.receive_inflation,
+                    [T::zero(); 3],
+                )?;
+                v_t0 += mtm;
+                sc_trades.push(SaCcrTrade {
+                    mtm,
+                    notional: tr.notional.abs(),
+                    maturity: tr.maturity,
+                    asset_class: SaCcrAssetClass::InterestRate {
+                        ccy: dom_ccy.clone(),
+                        start_time: 0.0,
+                        end_time: tr.maturity,
+                    },
+                    is_long_primary: tr.receive_inflation,
+                    option_spec: None,
+                });
+            }
+        }
         let is_margined = options.csa.is_some() || market.csa_threshold.is_some();
         let (collateral, threshold, mta) = if let Some(csa) = &options.csa {
-            let c0 = eval_csa_target_dyn(v_t0, csa);
+            let c0 = eval_csa_target(v_t0, csa);
             (c0, csa.threshold_call, csa.mta_call)
         } else if let Some(h) = market.csa_threshold {
             let c0 = v_t0 - clamp_threshold(v_t0, h);
@@ -895,18 +931,6 @@ pub fn build_t0_sa_ccr_netting_set<T: Real>(
             mpor_years: mpor_years.max(10.0 / 250.0),
         })
     })
-}
-
-#[inline]
-pub(crate) fn eval_csa_target_dyn<T: Real>(v: T, csa: &CgXvaCsaSpec<T>) -> T {
-    let x = v + csa.independent_amount;
-    if x.val() > csa.threshold_call.val() {
-        x - csa.threshold_call
-    } else if x.val() < -csa.threshold_post.val() {
-        x + csa.threshold_post
-    } else {
-        T::zero()
-    }
 }
 
 #[inline]
@@ -1179,11 +1203,10 @@ pub(crate) fn eval_mar50_sa_cva_with_grad<T: Real>(
             }
             SmoothClampMode::SmoothC2 { eps } => {
                 let (p_hi, g_hi, _) = spos_c2_val_deriv(sum - kb, eps);
-                let hi = sum - p_hi; // min(sum, kb)
-                let (p_lo, g_lo, _) = spos_c2_val_deriv(hi + kb, eps);
-                let cs_v = -kb + p_lo;
-                let d_s = g_lo * (T::one() - g_hi);
-                let d_k = -T::one() + g_lo * (g_hi + T::one());
+                let (p_lo, g_lo, _) = spos_c2_val_deriv(-sum - kb, eps);
+                let cs_v = sum - p_hi + p_lo;
+                let d_s = T::one() - g_hi - g_lo;
+                let d_k = g_hi - g_lo;
                 (cs_v, d_s, d_k)
             }
         };
@@ -1263,15 +1286,50 @@ pub(crate) fn eval_mar50_sa_cva_with_grad<T: Real>(
     Ok((total, d_cva, d_hedge))
 }
 
+/// Accumulates total marginal sensitivity `dK_SA_CVA / ds_cva` including proportional CVA hedges.
+pub(crate) fn accumulate_total_cva_factor_grad<T: Real>(
+    sa_cva: &DynSaCvaLayout,
+    spec: &DynamicCapitalKvaSpec<T>,
+    d_cva_s: &[T],
+    d_hedge_s: &[T],
+) -> Vec<T> {
+    let mut tot_dcva = d_cva_s.to_vec();
+    for h in &spec.cva_hedges {
+        match h {
+            DynamicCvaHedgeSpec::SingleNameCdsDeltaRatio { ratio, .. } => {
+                for &fi in &sa_cva.cr_factor_indices {
+                    tot_dcva[fi] += *ratio * d_hedge_s[fi];
+                }
+            }
+            DynamicCvaHedgeSpec::InterestRateDeltaRatio { ccy_idx, ratio } => {
+                for &fi in &sa_cva.ir_factor_indices[*ccy_idx] {
+                    tot_dcva[fi] += *ratio * d_hedge_s[fi];
+                }
+            }
+            DynamicCvaHedgeSpec::FxDeltaRatio {
+                foreign_ccy_idx,
+                ratio,
+            } => {
+                if let Some(fi) = sa_cva.fx_factor_indices[*foreign_ccy_idx - 1] {
+                    tot_dcva[fi] += *ratio * d_hedge_s[fi];
+                }
+            }
+            DynamicCvaHedgeSpec::SingleNameCdsFixed { .. } => {}
+        }
+    }
+    tot_dcva
+}
+
 /// Computes remaining effective maturity $M_{\mathrm{eff}}(t_m)$ floored at `1.0` year for
 /// BA-CVA and IRB-CCR.
-pub(crate) fn effective_portfolio_maturity(layout: &DynSaccrLayout, t_m: f64) -> f64 {
+pub(crate) fn effective_portfolio_maturity<T: Real>(layout: &DynSaccrLayout<T>, t_m: f64) -> f64 {
     let (mut num, mut den) = (0.0, 0.0);
     for tm in &layout.trades {
         let rem = tm.maturity - t_m;
         if rem > time_tol(tm.maturity) {
-            num += tm.base_notional * rem;
-            den += tm.base_notional;
+            let n = tm.base_notional.val();
+            num += n * rem;
+            den += n;
         }
     }
     if den > 0.0 { (num / den).max(1.0) } else { 1.0 }
@@ -1439,7 +1497,7 @@ fn integrate_hat_weight(a: f64, b: f64, knots: &[f64; 5], idx: usize) -> f64 {
     if b <= a {
         return 0.0;
     }
-    // 4-point Gauss-Legendre on [a, b] split at every knot in (a, b) -> exact for piecewise linear!
+    // Exact 1-point midpoint quadrature on [a, b] split at every knot in (a, b) (exact for piecewise linear).
     let mut pts = Vec::with_capacity(7);
     pts.push(a);
     for &k in knots {
@@ -1476,9 +1534,9 @@ fn integrate_hat_weight(a: f64, b: f64, knots: &[f64; 5], idx: usize) -> f64 {
     total
 }
 
-pub(crate) fn build_factor_mapping_schedule<M: Real>(
+pub(crate) fn build_factor_mapping_schedule<T: Real, M: Real>(
     cam: &CrossAssetModel<M>,
-    layout: &DynSaccrLayout,
+    layout: &DynSaccrLayout<T>,
     sa_cva: &DynSaCvaLayout,
     trades: &[CgXvaTradeSpec],
     times: &[f64],
@@ -1578,7 +1636,9 @@ pub(crate) fn build_factor_mapping_schedule<M: Real>(
                             }
                         }
                     }
-                    CgXvaTradeSpec::Zciis(z) if c == 0 => {
+                    CgXvaTradeSpec::Zciis(z)
+                        if cam.inf.get(z.inf_idx).map_or(0, |ic| ic.currency_idx()) == c =>
+                    {
                         if z.maturity > t_now + time_tol(z.maturity) {
                             add_cf(z.maturity - t_now, z.notional.abs() * (z.maturity - t_now));
                         }
@@ -1591,6 +1651,14 @@ pub(crate) fn build_factor_mapping_schedule<M: Real>(
                         }
                     }
                     _ => {}
+                }
+            }
+            if c == 0 {
+                for tm in layout.trades.iter().skip(trades.len()) {
+                    if tm.maturity > t_now + time_tol(tm.maturity) {
+                        let rem = tm.maturity - t_now;
+                        add_cf(rem, tm.base_notional.val() * rem);
+                    }
                 }
             }
             let w_sum: f64 = w.iter().sum();

@@ -23,11 +23,82 @@ pub(crate) struct InfJyPathSim<T: Real> {
     pub(crate) v_tr: Vec<T>,
     pub(crate) cf_tr: Vec<T>,
     pub(crate) cf_date_tr: Vec<T>,
-    /// Nominal IR state derivative `dV / dz_0` across `(m, p)`.
+    /// Local nominal IR state derivative `dV / dz_0` across `(m, p)`.
     pub(crate) dv_dz0_all: Vec<T>,
     pub(crate) dv_dz0_tr: Vec<T>,
-    /// Log-CPI state derivative `dV / dy_I` across `(m, p)` for MAR50 IR Inflation sensitivity.
+    /// Local real-rate sensitivity `-dV / dz_r = (H_r(T) - H_r(t_k)) * N * sgn * cpi_leg` across `(m, p)`.
+    pub(crate) dv_dzr_neg_all: Vec<T>,
+    pub(crate) dv_dzr_neg_tr: Vec<T>,
+    /// Local log-CPI sensitivity `dV / dy_I = N * sgn * cpi_leg` across `(m, p)`.
     pub(crate) dv_dyi_all: Vec<T>,
+    pub(crate) dv_dyi_tr: Vec<T>,
+    /// Real-rate LGM function `H_r(t_k)` at each exposure date `k = 0..nt`.
+    pub(crate) h_r_exp: Vec<f64>,
+}
+
+pub(crate) fn build_inf_jy_component<T: Real>(
+    overlay: &DynamicInfJyOverlay<T>,
+    dom_ir: &IrLgm1fParametrization<T>,
+    dom_curve: &ZeroCurve<T>,
+) -> DynResult<(ZeroCurve<T>, InfJyComponent<T>)> {
+    let real_curve = ZeroCurve::try_new(
+        dom_curve.reference_date(),
+        overlay.real_zero_curve.pillar_times.clone(),
+        overlay.real_zero_curve.zero_rates.clone(),
+    )
+    .map_err(|e| {
+        DynamicCapitalKvaError::InvalidConfig(format!("invalid InfJy real_zero_curve: {e}"))
+    })?;
+    let real_ir = IrLgm1fParametrization::from_hull_white_constant(
+        T::from_f64(overlay.real_reversion),
+        T::from_f64(overlay.real_vol),
+    )?;
+    let jy = InfJyComponent::constant_cpi_vol(
+        dom_ir.clone(),
+        real_ir,
+        T::from_f64(overlay.base_cpi),
+        T::from_f64(overlay.cpi_vol),
+        T::from_f64(overlay.rho_nom_real),
+        T::from_f64(overlay.rho_nom_cpi),
+        T::from_f64(overlay.rho_real_cpi),
+    )?;
+    Ok((real_curve, jy))
+}
+
+/// Unpivoted lower-triangular $3 \times 3$ Cholesky factor `(l00, l10, l20, l11, l21, l22)` of a
+/// PSD step covariance matrix `C` for exact conditioning of `(z_r, y_I) | Δz_0`.
+#[inline]
+fn unpivoted_cholesky_3x3<T: Real>(cov: [[T; 3]; 3]) -> [T; 6] {
+    let (c00, c01, c02) = (cov[0][0], cov[0][1], cov[0][2]);
+    let (c11, c12, c22) = (cov[1][1], cov[1][2], cov[2][2]);
+    let (l00, l10, l20) = if c00.val() > 1e-28 {
+        let s = c00.sqrt();
+        (s, c01 / s, c02 / s)
+    } else {
+        (T::zero(), T::zero(), T::zero())
+    };
+    let s11 = c11 - l10 * l10;
+    let s12 = c12 - l10 * l20;
+    let s22 = c22 - l20 * l20;
+    let (l11, l21, l22) = if s11.val() > 1e-28 {
+        let s = s11.sqrt();
+        let l21 = s12 / s;
+        let r22 = s22 - l21 * l21;
+        let l22 = if r22.val() > 1e-28 {
+            r22.sqrt()
+        } else {
+            T::zero()
+        };
+        (s, l21, l22)
+    } else {
+        let l22 = if s22.val() > 1e-28 {
+            s22.sqrt()
+        } else {
+            T::zero()
+        };
+        (T::zero(), T::zero(), l22)
+    };
+    [l00, l10, l20, l11, l21, l22]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -44,24 +115,7 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
     seed: u64,
     need_cfd: bool,
 ) -> DynResult<InfJyPathSim<T>> {
-    let real_curve = ZeroCurve::new(
-        dom_curve.reference_date(),
-        overlay.real_zero_curve.pillar_times.clone(),
-        overlay.real_zero_curve.zero_rates.clone(),
-    );
-    let real_ir = IrLgm1fParametrization::from_hull_white_constant(
-        T::from_f64(overlay.real_reversion),
-        T::from_f64(overlay.real_vol),
-    )?;
-    let jy = InfJyComponent::constant_cpi_vol(
-        cam.ir[0].clone(),
-        real_ir,
-        T::from_f64(overlay.base_cpi),
-        T::from_f64(overlay.cpi_vol),
-        T::from_f64(overlay.rho_nom_real),
-        T::from_f64(overlay.rho_nom_cpi),
-        T::from_f64(overlay.rho_real_cpi),
-    )?;
+    let (real_curve, jy) = build_inf_jy_component(overlay, &cam.ir[0], dom_curve)?;
 
     let n_sim = sim_times.len();
     let nt = exp_times.len();
@@ -70,11 +124,15 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
     let n_tr = overlay.trades.len();
 
     let mut steps = Vec::with_capacity(n_sim.saturating_sub(1));
+    let mut step_chol = Vec::with_capacity(n_sim.saturating_sub(1));
     for s in 0..n_sim.saturating_sub(1) {
-        steps.push(jy.step_kernel(dom_curve, &real_curve, sim_times[s], sim_times[s + 1])?);
+        let stp = jy.step_kernel(dom_curve, &real_curve, sim_times[s], sim_times[s + 1])?;
+        step_chol.push(unpivoted_cholesky_3x3(stp.covariance));
+        steps.push(stp);
     }
 
-    // Evolve (z_r, y_I) conditional on the already-simulated domestic nominal z_0 path.
+    // Evolve (z_r, y_I) conditional on the already-simulated domestic nominal z_0 path via the
+    // unpivoted lower-triangular 3x3 Cholesky of stp.covariance (preserving exact Q^{N_0} law).
     let rng = PhiloxRng::new(seed ^ 0x4A59_494E_464C_u64);
     let mut zr_sim = vec![T::zero(); n_sim * np];
     let mut yi_sim = vec![T::zero(); n_sim * np];
@@ -83,26 +141,25 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
         let p_plus = 2 * pair;
         let p_minus = p_plus + 1;
         let has_minus = p_minus < np;
-        for (s, stp) in steps.iter().enumerate() {
+        for (s, (stp, &[l00, l10, l20, l11, l21, l22])) in steps.iter().zip(&step_chol).enumerate()
+        {
             let draw = rng.normal4(pair as u64, (s as u32).wrapping_add(0x1000));
-            let l00 = stp.diffusion_sqrt[0][0];
             for &(p, sgn) in &[(p_plus, 1.0), (p_minus, -1.0)] {
                 if p == p_minus && !has_minus {
                     continue;
                 }
                 let z0_prev = cam_states[(s * np + p) * dim + z0_idx];
                 let z0_next = cam_states[((s + 1) * np + p) * dim + z0_idx];
-                let xi0 = if l00.val().abs() > 1e-14 {
+                let xi0 = if l00.val() > 1e-14 {
                     (z0_next - z0_prev) / l00
                 } else {
                     T::zero()
                 };
                 let xi_r = T::from_f64(sgn * draw[0]);
                 let xi_i = T::from_f64(sgn * draw[1]);
-                let st_prev = [z0_prev, zr_sim[s * np + p], yi_sim[s * np + p]];
-                let st_next = stp.advance(st_prev, [xi0, xi_r, xi_i]);
-                zr_sim[(s + 1) * np + p] = st_next[1];
-                yi_sim[(s + 1) * np + p] = st_next[2];
+                let mean = stp.mean_given([z0_prev, zr_sim[s * np + p], yi_sim[s * np + p]]);
+                zr_sim[(s + 1) * np + p] = mean[1] + l10 * xi0 + l11 * xi_r;
+                yi_sim[(s + 1) * np + p] = mean[2] + l20 * xi0 + l21 * xi_r + l22 * xi_i;
             }
         }
     }
@@ -129,7 +186,11 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
     let mut cf_date_tr = vec![T::zero(); if need_cfd { n_tr * nt * np } else { 0 }];
     let mut dv_dz0_all = vec![T::zero(); nt * np];
     let mut dv_dz0_tr = vec![T::zero(); n_tr * nt * np];
+    let mut dv_dzr_neg_all = vec![T::zero(); nt * np];
+    let mut dv_dzr_neg_tr = vec![T::zero(); n_tr * nt * np];
     let mut dv_dyi_all = vec![T::zero(); nt * np];
+    let mut dv_dyi_tr = vec![T::zero(); n_tr * nt * np];
+    let h_r_exp: Vec<f64> = exp_times.iter().map(|&t| jy.real_ir().h(t).val()).collect();
 
     let mut prev_t = 0.0;
     for (m, (&t_m, &sk)) in exp_times.iter().zip(exp_to_sim).enumerate() {
@@ -148,7 +209,7 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
                 } else {
                     -T::one()
                 };
-                let (vt, dz0, dyi) = if t_m < tr.maturity - time_tol(tr.maturity) {
+                let (vt, dz0, dzr_neg, dyi) = if t_m < tr.maturity - time_tol(tr.maturity) {
                     let pn = cam.ir[0].discount_bond(dom_curve, t_m, tr.maturity, z0);
                     let pr = jy
                         .real_ir()
@@ -158,12 +219,14 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
                     let fix_leg = pn * k_g;
                     let val = tr.notional * sgn * (cpi_leg - fix_leg);
                     let dh0 = cam.ir[0].h(tr.maturity) - cam.ir[0].h(t_m);
+                    let dhr = jy.real_ir().h(tr.maturity) - jy.real_ir().h(t_m);
                     // d(fix_leg)/dz0 = -dh0 * fix_leg => d(-fix_leg)/dz0 = +dh0 * fix_leg
                     let g_z0 = tr.notional * sgn * dh0 * fix_leg;
                     let g_yi = tr.notional * sgn * cpi_leg;
-                    (val, g_z0, g_yi)
+                    let g_zr_neg = dhr * g_yi;
+                    (val, g_z0, g_zr_neg, g_yi)
                 } else {
-                    (T::zero(), T::zero(), T::zero())
+                    (T::zero(), T::zero(), T::zero(), T::zero())
                 };
                 let eval_cf = |lo: f64| -> T {
                     if !time_in_interval(tr.maturity, lo, t_m) {
@@ -187,9 +250,12 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
                 v_tr[ti_idx] = vt;
                 cf_tr[ti_idx] = cft;
                 dv_dz0_tr[ti_idx] = dz0;
+                dv_dzr_neg_tr[ti_idx] = dzr_neg;
+                dv_dyi_tr[ti_idx] = dyi;
                 v_all[idx] += vt;
                 cf_all[idx] += cft;
                 dv_dz0_all[idx] += dz0;
+                dv_dzr_neg_all[idx] += dzr_neg;
                 dv_dyi_all[idx] += dyi;
                 if need_cfd {
                     cf_date_tr[ti_idx] = cfd;
@@ -210,7 +276,11 @@ pub(crate) fn simulate_inf_jy_overlay<T: Real>(
         cf_date_tr,
         dv_dz0_all,
         dv_dz0_tr,
+        dv_dzr_neg_all,
+        dv_dzr_neg_tr,
         dv_dyi_all,
+        dv_dyi_tr,
+        h_r_exp,
     })
 }
 
@@ -225,6 +295,30 @@ pub(crate) struct TradeResetDeriv<T: Real> {
     pub(crate) reset_time: f64,
     pub(crate) state_idx: usize,
     pub(crate) deriv: T,
+    /// `Some((berm_idx, ex_idx))` for post-exercise physical Bermudan swap resets;
+    /// `None` for deterministic non-Bermudan resets.
+    pub(crate) berm_ex: Option<(usize, usize)>,
+}
+
+/// Returns the active past floating reset time of a vanilla swap at `t_m`, if any.
+pub(crate) fn vanilla_swap_active_reset_time(
+    s: &crate::cam_amc_cube::CamVanillaSwap<f64>,
+    t_m: f64,
+) -> Option<f64> {
+    let &t_last = s.payment_times.last()?;
+    if t_m >= t_last - time_tol(t_last) {
+        return None;
+    }
+    let first_idx = s
+        .payment_times
+        .iter()
+        .position(|&tp| tp > t_m + time_tol(tp))?;
+    let s_first = if first_idx == 0 {
+        s.start_time
+    } else {
+        s.payment_times[first_idx - 1]
+    };
+    (s_first < t_m - time_tol(t_m)).then_some(s_first)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -232,7 +326,7 @@ pub(crate) fn eval_option_fwds_at<T: Real>(
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     trades: &[CgXvaTradeSpec],
-    layout: &DynSaccrLayout,
+    layout: &DynSaccrLayout<T>,
     berm_policies: &[FittedBermudanPolicy],
     t_m: f64,
     sim_k: usize,
@@ -473,6 +567,7 @@ fn eval_vanilla_swap_state_grad<T: Real>(
     state: &[T],
     mut state_at_time: impl FnMut(usize, f64) -> Option<T>,
     trade_idx: usize,
+    berm_ex: Option<(usize, usize)>,
     grad_out: &mut [T],
     resets_out: &mut Vec<TradeResetDeriv<T>>,
 ) {
@@ -524,6 +619,7 @@ fn eval_vanilla_swap_state_grad<T: Real>(
             reset_time: rt,
             state_idx: zi,
             deriv: sgn * dr * s_fx,
+            berm_ex,
         });
     }
 }
@@ -554,6 +650,7 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
                 state,
                 state_at_time,
                 trade_idx,
+                None,
                 grad_out,
                 resets_out,
             );
@@ -587,7 +684,7 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
             let zf_i = cam.ir_state_idx(x.foreign_ccy_idx);
             let fx_i = cam.fx_state_idx(x.foreign_ccy_idx - 1);
             let s_fx = state[fx_i].exp();
-            let (dom_pv, dom_dz, dom_rst) = xccy_leg_pv_and_grad(
+            let (_, dom_dz, dom_rst) = xccy_leg_pv_and_grad(
                 cam,
                 curves,
                 0,
@@ -618,7 +715,6 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
                 |ts| state_at_time(zf_i, ts),
             );
             let sgn = T::from_f64(if x.receive_foreign_leg { 1.0 } else { -1.0 });
-            let _ = dom_pv;
             grad_out[fx_i] += sgn * s_fx * for_pv;
             grad_out[zf_i] += sgn * s_fx * for_dz;
             grad_out[z0_i] -= sgn * dom_dz;
@@ -628,6 +724,7 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
                     reset_time: rt,
                     state_idx: z0_i,
                     deriv: -sgn * dr,
+                    berm_ex: None,
                 });
             }
             if let Some((rt, dr)) = for_rst {
@@ -636,6 +733,7 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
                     reset_time: rt,
                     state_idx: zf_i,
                     deriv: sgn * s_fx * dr,
+                    berm_ex: None,
                 });
             }
         }
@@ -722,6 +820,7 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
                     reset_time: rt,
                     state_idx: zf_i,
                     deriv: sgn * s_fx * dr,
+                    berm_ex: None,
                 });
             }
             // Domestic FX-resetting leg gradient.
@@ -789,6 +888,7 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
                         reset_time: s_j,
                         state_idx: fx_i,
                         deriv: -sgn * term,
+                        berm_ex: None,
                     });
                     if dr_z0s.val() != 0.0 || dr_z0s.has_nonzero_derivative_lanes() {
                         resets_out.push(TradeResetDeriv {
@@ -796,6 +896,7 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
                             reset_time: s_j,
                             state_idx: z0_i,
                             deriv: -sgn * nf * fx_s * dr_z0s * p0_tj,
+                            berm_ex: None,
                         });
                     }
                 } else {
@@ -960,12 +1061,14 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
                             reset_time: s_j,
                             state_idx: zcr_i,
                             deriv: -sgn * s_fx * h_sj * t_s,
+                            berm_ex: None,
                         });
                         resets_out.push(TradeResetDeriv {
                             trade_idx,
                             reset_time: s_j,
                             state_idx: ycr_i,
                             deriv: sgn * s_fx * t_s,
+                            berm_ex: None,
                         });
                         qs
                     } else {
@@ -998,13 +1101,14 @@ pub(crate) fn eval_trade_state_grad_ext<T: Real>(
 pub(crate) fn eval_bermudan_state_grad<T: Real>(
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
+    berm_idx: usize,
     pol: &FittedBermudanPolicy,
     m: usize,
     sk: usize,
     p: usize,
     t_m: f64,
     state: &[T],
-    n0_m: T,
+    berm_mtm_mp: T,
     state_at_time: impl FnMut(usize, f64) -> Option<T>,
     grad_out: &mut [T],
     resets_out: &mut Vec<TradeResetDeriv<T>>,
@@ -1021,6 +1125,7 @@ pub(crate) fn eval_bermudan_state_grad<T: Real>(
                 state,
                 state_at_time,
                 pol.trade_idx,
+                Some((berm_idx, j_star)),
                 grad_out,
                 resets_out,
             );
@@ -1030,7 +1135,7 @@ pub(crate) fn eval_bermudan_state_grad<T: Real>(
     {
         // Pre-exercise continuation value V = N_0(t_m) * u_hat: numeraire sensitivity.
         let z0_i = cam.ir_state_idx(0);
-        grad_out[z0_i] += cam.ir[0].h(t_m) * n0_m * T::from_f64(u_hat[p]);
+        grad_out[z0_i] += cam.ir[0].h(t_m) * berm_mtm_mp;
     }
 }
 
@@ -1049,52 +1154,7 @@ pub(crate) struct CvaDiffLabels<T: Real> {
     pub(crate) cs_tr: Vec<T>,
     pub(crate) jy_grad: Vec<T>,
     pub(crate) jy_grad_t0: Vec<T>,
-}
-
-#[inline]
-pub(crate) fn csa_partials_dyn<T: Real>(v: f64, csa: &CgXvaCsaSpec<T>) -> (f64, f64, f64, f64) {
-    let x = v + csa.independent_amount.val();
-    if x > csa.threshold_call.val() {
-        (1.0, -1.0, 0.0, 1.0)
-    } else if x < -csa.threshold_post.val() {
-        (1.0, 0.0, 1.0, 1.0)
-    } else {
-        (0.0, 0.0, 0.0, 0.0)
-    }
-}
-
-#[inline]
-pub(crate) fn mta_partials_dyn<T: Real>(delta: f64, csa: &CgXvaCsaSpec<T>) -> (f64, f64, bool) {
-    let ic = delta >= 0.0;
-    let (mta, abs_d, sgn) = if ic {
-        (csa.mta_call.val(), delta, 1.0)
-    } else {
-        (csa.mta_post.val(), -delta, -1.0)
-    };
-    if mta == 0.0 {
-        return (1.0, 0.0, ic);
-    }
-    if csa.mta_smooth_eps == 0.0 {
-        return (if abs_d >= mta { 1.0 } else { 0.0 }, 0.0, ic);
-    }
-    let eps = csa.mta_smooth_eps;
-    let km = 4.0 * mta;
-    let r2 = km * km + eps * eps;
-    let r = r2.sqrt();
-    let eps_eff = km * eps / r;
-    let inv_eps = 1.0 / eps_eff;
-    let u = (abs_d - mta) * inv_eps;
-    if u <= 0.0 {
-        (0.0, 0.0, ic)
-    } else if u >= 1.0 {
-        (1.0, 0.0, ic)
-    } else {
-        let g = u * u * u * (10.0 - 15.0 * u + 6.0 * u * u);
-        let dg = 30.0 * u * u * (1.0 - u) * (1.0 - u);
-        let d_eps_dm = 4.0 * (eps * eps * eps) / (r2 * r);
-        let du_dm = -(1.0 + u * d_eps_dm) * inv_eps;
-        (g + delta * dg * sgn * inv_eps, delta * dg * du_dm, ic)
-    }
+    pub(crate) jy_grad_tr: Vec<T>,
 }
 
 pub(crate) fn mat_mul_sq(a: &[f64], b: &[f64], d: usize) -> Vec<f64> {
@@ -1167,6 +1227,20 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
     ];
     let mut jy_grad = vec![T::zero(); if inf_jy_sim.is_some() { nt * np } else { 0 }];
     let mut jy_grad_t0 = vec![T::zero(); if inf_jy_sim.is_some() { np } else { 0 }];
+    let mut jy_grad_tr = vec![
+        T::zero();
+        if want_euler && inf_jy_sim.is_some() {
+            total_tr * nt * np
+        } else {
+            0
+        }
+    ];
+    let n_jy_tr = inf_jy_sim.map_or(0, |s| s.t0_per_trade.len());
+    let n_base_tr = total_tr - n_jy_tr;
+    let mut fx_ccy_of_state = vec![None; dim];
+    for f in 0..cam.fx.len() {
+        fx_ccy_of_state[cam.fx_state_idx(f)] = Some(f + 1);
+    }
 
     // Precompute J_{k | e} for eval_step e = 0 (t=0) and e = m+1 (times[m]).
     let mut j_cum: Vec<Vec<Vec<f64>>> = Vec::with_capacity(nt + 1);
@@ -1216,7 +1290,7 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
     let mut csa_th = vec![0.0; if options.csa.is_some() { nt * np } else { 0 }];
     let mut csa_dv = vec![0.0; if options.csa.is_some() { nt * np } else { 0 }];
     if let Some(csa) = &options.csa {
-        let c0 = eval_csa_target_dyn(t0_mtm, csa).val();
+        let c0 = eval_csa_target(t0_mtm, csa).val();
         for p in 0..np {
             let mut cp = c0;
             for k in 0..nt {
@@ -1226,10 +1300,10 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
                 } else {
                     t0_mtm.val()
                 };
-                let tgt = eval_csa_target_dyn(T::from_f64(vl), csa).val();
+                let tgt = eval_csa_target(T::from_f64(vl), csa).val();
                 let d = tgt - cp;
-                let (th, _, _) = mta_partials_dyn(d, csa);
-                let (dv, _, _, _) = csa_partials_dyn(vl, csa);
+                let (th, _, _) = mta_partials(d, csa);
+                let (dv, _, _, _) = csa_partials(vl, csa);
                 csa_th[idx] = th;
                 csa_dv[idx] = dv;
                 cp = c_all[idx].val();
@@ -1245,20 +1319,21 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
     for p in 0..np {
         for e in 0..=nt {
             let t_now = if e == 0 { 0.0 } else { times[e - 1] };
+            let h0_now = if e == 0 { 0.0 } else { h0_t[e - 1] };
+            let hr_now =
+                inf_jy_sim.map_or(0.0, |jy_s| if e == 0 { 0.0 } else { jy_s.h_r_exp[e - 1] });
             let start_k = e;
-            let (scale_m, sc_m, sb_m, n0_m) = if e == 0 {
-                (T::one(), T::one(), T::one(), T::one())
+            let scale_m = if e == 0 {
+                T::one()
             } else {
                 let idx_m = (e - 1) * np + p;
                 let den = sc[idx_m] * sb[idx_m];
-                let sf = if den.val() > 1e-18 {
+                if den.val() > 1e-18 {
                     n0[idx_m] / den
                 } else {
                     T::zero()
-                };
-                (sf, sc[idx_m], sb[idx_m], n0[idx_m])
+                }
             };
-            let _ = (sc_m, sb_m, n0_m);
 
             // Compute grad_{X_e} V_k and grad_{X_e} E_k for k = start_k..nt.
             for k in start_k..nt {
@@ -1275,9 +1350,23 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
                     }
                     grad_v_e[k * dim + c] = s;
                 }
+                // InfJy drift coupling dy_I(t_k)/dz_0(t_now) = H_0(t_k) - H_0(t_now).
+                if let Some(jy_s) = inf_jy_sim {
+                    grad_v_e[k * dim + z0_i] +=
+                        T::from_f64(h0_t[k] - h0_now) * jy_s.dv_dyi_all[idx_k];
+                }
                 for rst in &resets_all[idx_k] {
-                    if rst.reset_time >= t_now - time_tol(rst.reset_time.max(t_now)) {
+                    let rtol = time_tol(rst.reset_time.max(t_now));
+                    if rst.reset_time >= t_now - rtol {
                         grad_v_e[k * dim + rst.state_idx] += rst.deriv;
+                        if rst.reset_time > t_now + rtol
+                            && let Some(f_ccy) = fx_ccy_of_state[rst.state_idx]
+                        {
+                            let dh0 = cam.ir[0].h(rst.reset_time) - cam.ir[0].h(t_now);
+                            let dhf = cam.ir[f_ccy].h(rst.reset_time) - cam.ir[f_ccy].h(t_now);
+                            grad_v_e[k * dim + z0_i] += dh0 * rst.deriv;
+                            grad_v_e[k * dim + cam.ir_state_idx(f_ccy)] -= dhf * rst.deriv;
+                        }
                     }
                 }
             }
@@ -1396,9 +1485,13 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
                 for b in 0..5 {
                     cs_acc[b] += cs_w * (T::from_f64(om_k[b]) * sc_c - T::from_f64(om_p[b]) * sc_p);
                 }
-                // 6. Optional InfJy inflation gradient.
+                // 6. Optional InfJy annualized inflation-rate sensitivity:
+                //    -dV(t_k)/dz_r(t_now) = [(H_r(T) - H_r(t_k)) + (H_r(t_k) - H_r(t_now))] * N * sgn * cpi_leg
+                //                         = (H_r(T) - H_r(t_now)) * N * sgn * cpi_leg.
                 if let Some(jy_s) = inf_jy_sim {
-                    jy_acc += wg * jy_s.dv_dyi_all[idx_k];
+                    let d_inf_k = jy_s.dv_dzr_neg_all[idx_k]
+                        + T::from_f64(jy_s.h_r_exp[k] - hr_now) * jy_s.dv_dyi_all[idx_k];
+                    jy_acc += wg * d_inf_k;
                 }
             }
 
@@ -1432,6 +1525,7 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
                     let mut ui = T::zero();
                     let mut gi = vec![T::zero(); dim];
                     let mut csi = [T::zero(); 5];
+                    let mut jyi = T::zero();
                     for k in start_k..nt {
                         if dts[k] <= 0.0 {
                             continue;
@@ -1464,10 +1558,18 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
                             gi[c] += wg * s;
                         }
                         for rst in &resets_all[idx_k] {
-                            if rst.trade_idx == ti
-                                && rst.reset_time >= t_now - time_tol(rst.reset_time.max(t_now))
-                            {
+                            let rtol = time_tol(rst.reset_time.max(t_now));
+                            if rst.trade_idx == ti && rst.reset_time >= t_now - rtol {
                                 gi[rst.state_idx] += wg * rst.deriv;
+                                if rst.reset_time > t_now + rtol
+                                    && let Some(f_ccy) = fx_ccy_of_state[rst.state_idx]
+                                {
+                                    let dh0 = cam.ir[0].h(rst.reset_time) - cam.ir[0].h(t_now);
+                                    let dhf =
+                                        cam.ir[f_ccy].h(rst.reset_time) - cam.ir[f_ccy].h(t_now);
+                                    gi[z0_i] += wg * dh0 * rst.deriv;
+                                    gi[cam.ir_state_idx(f_ccy)] -= wg * dhf * rst.deriv;
+                                }
                             }
                         }
                         gi[z0_i] -= du_i * T::from_f64(h0_t[k]);
@@ -1482,6 +1584,16 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
                             csi[b] +=
                                 cs_wi * (T::from_f64(om_k[b]) * sc_c - T::from_f64(om_p[b]) * sc_p);
                         }
+                        if ti >= n_base_tr
+                            && let Some(jy_s) = inf_jy_sim
+                        {
+                            let ji = ti - n_base_tr;
+                            let j_idx = (ji * nt + k) * np + p;
+                            gi[z0_i] += wg * T::from_f64(h0_t[k] - h0_now) * jy_s.dv_dyi_tr[j_idx];
+                            let d_inf_ti = jy_s.dv_dzr_neg_tr[j_idx]
+                                + T::from_f64(jy_s.h_r_exp[k] - hr_now) * jy_s.dv_dyi_tr[j_idx];
+                            jyi += wg * d_inf_ti;
+                        }
                     }
                     let tr_idx = (ti * nt + m) * np + p;
                     y_tr[tr_idx] = scale_m * ui;
@@ -1491,6 +1603,9 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
                     }
                     for b in 0..5 {
                         cs_tr[tr_idx * 5 + b] = scale_m * csi[b];
+                    }
+                    if inf_jy_sim.is_some() {
+                        jy_grad_tr[tr_idx] = scale_m * jyi;
                     }
                 }
                 // Enforce exact per-node conservation on z_tr when CSA or smoothing creates small residual.
@@ -1522,6 +1637,7 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
         cs_tr,
         jy_grad,
         jy_grad_t0,
+        jy_grad_tr,
     }
 }
 
@@ -1529,44 +1645,11 @@ pub(crate) fn build_cva_differential_labels<T: Real>(
 // 5. 8-Lane SIMD (`TapeVar8`) Option Forward & Trade State Gradient Helpers
 // ===========================================================================
 
-#[inline]
-fn simd_discount_bond(
-    p: &SimdPricingCtx<'_>,
-    ccy_idx: usize,
-    t: f64,
-    big_t: f64,
-    z_t: TapeVar8,
-) -> TapeVar8 {
-    if (big_t - t).abs() <= 1e-15 {
-        return TapeVar8::one();
-    }
-    let ir = &p.cam.ir[ccy_idx];
-    let (ht, h_bt) = (ir.h(t), ir.h(big_t));
-    let dh = h_bt - ht;
-    let conv = p.zeta_cache.get(ccy_idx, t) * (-0.5 * dh * (h_bt + ht));
-    let df_bt = p.df_cache.get(p.curves, ccy_idx, big_t);
-    let stoch = (z_t * (-dh) + conv).exp();
-    if t == 0.0 {
-        df_bt * stoch
-    } else {
-        (df_bt / p.df_cache.get(p.curves, ccy_idx, t)) * stoch
-    }
-}
-
-#[inline]
-fn simd_fx_spot(p: &SimdPricingCtx<'_>, state: &[TapeVar8], ccy_idx: usize) -> TapeVar8 {
-    if ccy_idx == 0 {
-        TapeVar8::one()
-    } else {
-        state[p.cam.fx_state_idx(ccy_idx - 1)].exp()
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_option_fwds_simd_step(
     pricing: &SimdPricingCtx<'_>,
     trades: &[CgXvaTradeSpec],
-    layout: &DynSaccrLayout,
+    layout: &DynSaccrLayout<f64>,
     t_m: f64,
     state: &[TapeVar8],
     out: &mut [TapeVar8],
@@ -1581,9 +1664,9 @@ pub(crate) fn eval_option_fwds_simd_step(
                 {
                     let z0 = state[pricing.cam.ir_state_idx(0)];
                     let zf = state[pricing.cam.ir_state_idx(o.foreign_ccy_idx)];
-                    let s_fx = simd_fx_spot(pricing, state, o.foreign_ccy_idx);
-                    let p0 = simd_discount_bond(pricing, 0, t_m, expiry, z0);
-                    let pf = simd_discount_bond(pricing, o.foreign_ccy_idx, t_m, expiry, zf);
+                    let s_fx = pricing.fx_spot(state, o.foreign_ccy_idx);
+                    let p0 = pricing.discount_bond(0, t_m, expiry, z0);
+                    let pf = pricing.discount_bond(o.foreign_ccy_idx, t_m, expiry, zf);
                     out[opt_idx] = s_fx * pf / p0;
                 } else {
                     out[opt_idx] = TapeVar8::zero();
@@ -1603,15 +1686,29 @@ pub(crate) fn eval_option_fwds_simd_step(
                             .unwrap_or(b.exercise_times[ej]);
                         let end = b.payment_times.last().copied().unwrap_or(start);
                         let zc = state[pricing.cam.ir_state_idx(b.ccy_idx)];
-                        let ps = simd_discount_bond(pricing, b.ccy_idx, t_m, start, zc);
-                        let pe = simd_discount_bond(pricing, b.ccy_idx, t_m, end, zc);
+                        let ps = pricing.discount_bond(b.ccy_idx, t_m, start, zc);
+                        let pe = pricing.discount_bond(b.ccy_idx, t_m, end, zc);
                         let mut ann = TapeVar8::zero();
                         for (&tp, &tau) in b.payment_times.iter().zip(&b.accruals) {
                             if tp > start + time_tol(tp) {
-                                ann += simd_discount_bond(pricing, b.ccy_idx, t_m, tp, zc) * tau;
+                                ann += pricing.discount_bond(b.ccy_idx, t_m, tp, zc) * tau;
                             }
                         }
-                        out[opt_idx] = (ps - pe) / ann;
+                        let ann_arr = ann.val.to_array();
+                        if ann_arr.iter().all(|&a| a <= 1e-12) {
+                            out[opt_idx] = TapeVar8::from_f64(b.fixed_rate);
+                        } else if ann_arr.iter().all(|&a| a > 1e-12) {
+                            out[opt_idx] = (ps - pe) / ann;
+                        } else {
+                            let mask = TapeVar8::from_array(std::array::from_fn(|l| {
+                                if ann_arr[l] > 1e-12 { 1.0 } else { -1.0 }
+                            }));
+                            let safe_ann = mask.select_ge_zero(ann, TapeVar8::one());
+                            out[opt_idx] = mask.select_ge_zero(
+                                (ps - pe) / safe_ann,
+                                TapeVar8::from_f64(b.fixed_rate),
+                            );
+                        }
                     } else {
                         out[opt_idx] = TapeVar8::from_f64(b.fixed_rate);
                     }
@@ -1648,17 +1745,17 @@ fn simd_floating_leg_pv_and_grad(
     };
     let ir = &p.cam.ir[ccy_idx];
     let h_tm = ir.h(t_m);
-    let p_last = simd_discount_bond(p, ccy_idx, t_m, t_last, z_now);
+    let p_last = p.discount_bond(ccy_idx, t_m, t_last, z_now);
     let dp_last = p_last * (-(ir.h(t_last) - h_tm));
 
     let (head, d_head, rst) = if s_first >= t_m - time_tol(t_m) {
         let ts = s_first.max(t_m);
-        let h = simd_discount_bond(p, ccy_idx, t_m, ts, z_now);
+        let h = p.discount_bond(ccy_idx, t_m, ts, z_now);
         (h, h * (-(ir.h(ts) - h_tm)), None)
     } else {
         let z_r = z_at_reset(s_first).unwrap_or(z_now);
-        let p_r = simd_discount_bond(p, ccy_idx, s_first, t_first, z_r);
-        let h = simd_discount_bond(p, ccy_idx, t_m, t_first, z_now) / p_r;
+        let p_r = p.discount_bond(ccy_idx, s_first, t_first, z_r);
+        let h = p.discount_bond(ccy_idx, t_m, t_first, z_now) / p_r;
         (
             h,
             h * (-(ir.h(t_first) - h_tm)),
@@ -1670,7 +1767,7 @@ fn simd_floating_leg_pv_and_grad(
     if spread != 0.0 {
         for j in first_idx..payment_times.len() {
             let tp = payment_times[j];
-            let pj = simd_discount_bond(p, ccy_idx, t_m, tp, z_now);
+            let pj = p.discount_bond(ccy_idx, t_m, tp, z_now);
             let w = spread * accruals[j];
             pv += pj * w;
             dpv -= pj * (w * (ir.h(tp) - h_tm));
@@ -1694,7 +1791,7 @@ fn simd_fixed_leg_pv_and_grad(
     let (mut pv, mut dpv) = (TapeVar8::zero(), TapeVar8::zero());
     for (&tp, &tau) in payment_times.iter().zip(accruals) {
         if tp > t_m + time_tol(tp) {
-            let pj = simd_discount_bond(p, ccy_idx, t_m, tp, z_now);
+            let pj = p.discount_bond(ccy_idx, t_m, tp, z_now);
             let w = fixed_rate * tau;
             pv += pj * w;
             dpv -= pj * (w * (ir.h(tp) - h_tm));
@@ -1745,12 +1842,12 @@ fn simd_xccy_leg_pv_and_grad(
         ),
     };
     if ex_final {
-        let pl = simd_discount_bond(p, ccy_idx, t_m, t_last, z_now);
+        let pl = p.discount_bond(ccy_idx, t_m, t_last, z_now);
         pv += pl;
         dpv -= pl * (ir.h(t_last) - h_tm);
     }
     if ex_init && t_m < start_time - time_tol(start_time) {
-        let ps = simd_discount_bond(p, ccy_idx, t_m, start_time, z_now);
+        let ps = p.discount_bond(ccy_idx, t_m, start_time, z_now);
         pv -= ps;
         dpv += ps * (ir.h(start_time) - h_tm);
     }
@@ -1758,6 +1855,120 @@ fn simd_xccy_leg_pv_and_grad(
         *dr *= notional;
     }
     (pv * notional, dpv * notional, rst)
+}
+
+struct SimdVanillaSwapGrad {
+    zi: usize,
+    dz: TapeVar8,
+    dfx: Option<(usize, TapeVar8)>,
+    dr: Option<TapeVar8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simd_vanilla_swap_state_grad(
+    p: &SimdPricingCtx<'_>,
+    s: &crate::cam_amc_cube::CamVanillaSwap<f64>,
+    t_m: f64,
+    state: &[TapeVar8],
+    mut state_at_time: impl FnMut(usize, f64) -> Option<TapeVar8>,
+) -> Option<SimdVanillaSwapGrad> {
+    let &t_last = s.payment_times.last()?;
+    if t_m >= t_last - time_tol(t_last) {
+        return None;
+    }
+    let zi = p.cam.ir_state_idx(s.ccy_idx);
+    let (fl_pv, fl_dz, fl_rst) = simd_floating_leg_pv_and_grad(
+        p,
+        s.ccy_idx,
+        s.start_time,
+        &s.payment_times,
+        &s.accruals,
+        0.0,
+        t_m,
+        state[zi],
+        |ts| state_at_time(zi, ts),
+    );
+    let (fx_pv, fx_dz) = simd_fixed_leg_pv_and_grad(
+        p,
+        s.ccy_idx,
+        &s.payment_times,
+        &s.accruals,
+        s.fixed_rate,
+        t_m,
+        state[zi],
+    );
+    let sgn = if s.is_payer { s.notional } else { -s.notional };
+    let s_fx = p.fx_spot(state, s.ccy_idx);
+    let dz = (fl_dz - fx_dz) * s_fx * sgn;
+    let dfx = (s.ccy_idx > 0).then(|| {
+        (
+            p.cam.fx_state_idx(s.ccy_idx - 1),
+            (fl_pv - fx_pv) * s_fx * sgn,
+        )
+    });
+    let dr = fl_rst.map(|r| r * s_fx * sgn);
+    Some(SimdVanillaSwapGrad { zi, dz, dfx, dr })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_berm_physical_state_grad_simd_step(
+    pricing: &SimdPricingCtx<'_>,
+    berm_policies: &[FittedBermudanPolicy],
+    sim_k: usize,
+    base_path: usize,
+    valid_lanes: usize,
+    t_m: f64,
+    state: &[TapeVar8],
+    mut state_at_time: impl FnMut(usize, f64) -> Option<TapeVar8>,
+    grad_out: &mut [TapeVar8],
+    berm_reset_out: &mut [TapeVar8],
+    berm_reset_cursor: &mut usize,
+) {
+    if berm_policies.is_empty() {
+        return;
+    }
+    for pol in berm_policies {
+        if !matches!(pol.settlement, BermudanSettlement::Physical) {
+            continue;
+        }
+        for j in 0..pol.ex_times.len() {
+            if pol.ex_sim_indices[j] > sim_k {
+                continue;
+            }
+            let swap_j = &pol.ex_swaps[j];
+            let has_rst = vanilla_swap_active_reset_time(swap_j, t_m).is_some();
+            let slot_idx = if has_rst {
+                let s = *berm_reset_cursor;
+                *berm_reset_cursor += 1;
+                Some(s)
+            } else {
+                None
+            };
+            let mut cond_arr = [-1.0_f64; 8];
+            let mut any_lane = false;
+            for (lane, cond_slot) in cond_arr.iter_mut().enumerate().take(valid_lanes) {
+                if pol.tau_star[base_path + lane] == Some(j) {
+                    *cond_slot = 1.0;
+                    any_lane = true;
+                }
+            }
+            if any_lane
+                && let Some(g) =
+                    simd_vanilla_swap_state_grad(pricing, swap_j, t_m, state, &mut state_at_time)
+            {
+                let cond_mask = TapeVar8::from_array(cond_arr);
+                grad_out[g.zi] += cond_mask.select_ge_zero(g.dz, TapeVar8::zero());
+                if let Some((fx_i, g_fx)) = g.dfx {
+                    grad_out[fx_i] += cond_mask.select_ge_zero(g_fx, TapeVar8::zero());
+                }
+                if let (Some(r), Some(si)) = (g.dr, slot_idx)
+                    && si < berm_reset_out.len()
+                {
+                    berm_reset_out[si] = cond_mask.select_ge_zero(r, TapeVar8::zero());
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1774,41 +1985,14 @@ pub(crate) fn eval_trade_state_grad_simd(
 ) {
     match (trade, &p.precomp.entries[ti]) {
         (CgXvaTradeSpec::VanillaSwap(s), _) => {
-            let Some(&t_last) = s.payment_times.last() else {
-                return;
-            };
-            if t_m >= t_last - time_tol(t_last) {
-                return;
-            }
-            let zi = p.cam.ir_state_idx(s.ccy_idx);
-            let (fl_pv, fl_dz, fl_rst) = simd_floating_leg_pv_and_grad(
-                p,
-                s.ccy_idx,
-                s.start_time,
-                &s.payment_times,
-                &s.accruals,
-                0.0,
-                t_m,
-                state[zi],
-                |ts| state_at_time(zi, ts),
-            );
-            let (fx_pv, fx_dz) = simd_fixed_leg_pv_and_grad(
-                p,
-                s.ccy_idx,
-                &s.payment_times,
-                &s.accruals,
-                s.fixed_rate,
-                t_m,
-                state[zi],
-            );
-            let sgn = if s.is_payer { s.notional } else { -s.notional };
-            let s_fx = simd_fx_spot(p, state, s.ccy_idx);
-            grad_out[zi] += (fl_dz - fx_dz) * s_fx * sgn;
-            if s.ccy_idx > 0 {
-                grad_out[p.cam.fx_state_idx(s.ccy_idx - 1)] += (fl_pv - fx_pv) * s_fx * sgn;
-            }
-            if let Some(dr) = fl_rst {
-                resets_out.push(dr * s_fx * sgn);
+            if let Some(g) = simd_vanilla_swap_state_grad(p, s, t_m, state, state_at_time) {
+                grad_out[g.zi] += g.dz;
+                if let Some((fx_i, g_fx)) = g.dfx {
+                    grad_out[fx_i] += g_fx;
+                }
+                if let Some(r) = g.dr {
+                    resets_out.push(r);
+                }
             }
         }
         (CgXvaTradeSpec::FxForward(f), _) => {
@@ -1819,8 +2003,8 @@ pub(crate) fn eval_trade_state_grad_simd(
             let zf_i = p.cam.ir_state_idx(f.foreign_ccy_idx);
             let fx_i = p.cam.fx_state_idx(f.foreign_ccy_idx - 1);
             let s_fx = state[fx_i].exp();
-            let p0 = simd_discount_bond(p, 0, t_m, f.maturity, state[z0_i]);
-            let pf = simd_discount_bond(p, f.foreign_ccy_idx, t_m, f.maturity, state[zf_i]);
+            let p0 = p.discount_bond(0, t_m, f.maturity, state[z0_i]);
+            let pf = p.discount_bond(f.foreign_ccy_idx, t_m, f.maturity, state[zf_i]);
             let sgn = if f.receive_foreign { 1.0 } else { -1.0 };
             let f_leg = s_fx * pf * (sgn * f.foreign_notional);
             let d_leg = p0 * (sgn * f.domestic_notional);
@@ -1884,8 +2068,8 @@ pub(crate) fn eval_trade_state_grad_simd(
             let zf_i = p.cam.ir_state_idx(opt.foreign_ccy_idx);
             let fx_i = p.cam.fx_state_idx(opt.foreign_ccy_idx - 1);
             let s_fx = state[fx_i].exp();
-            let p0 = simd_discount_bond(p, 0, t_m, opt.expiry, state[z0_i]);
-            let pf = simd_discount_bond(p, opt.foreign_ccy_idx, t_m, opt.expiry, state[zf_i]);
+            let p0 = p.discount_bond(0, t_m, opt.expiry, state[z0_i]);
+            let pf = p.discount_bond(opt.foreign_ccy_idx, t_m, opt.expiry, state[zf_i]);
             let fwd = s_fx * pf / p0;
             let phi = if opt.is_call { 1.0 } else { -1.0 };
             let sgn = if opt.is_long {
@@ -1893,10 +2077,22 @@ pub(crate) fn eval_trade_state_grad_simd(
             } else {
                 -opt.foreign_notional
             };
-            let d1 = ((fwd / opt.strike).ln() + std * std * 0.5) / std;
-            let d2 = d1 - std;
-            let n1 = (d1 * phi).norm_cdf();
-            let n2 = (d2 * phi).norm_cdf();
+            let (n1, n2) = if std.val.to_array()[0] <= 1e-12 {
+                let fwd_arr = fwd.val.to_array();
+                let itm_arr = std::array::from_fn(|l| {
+                    if (fwd_arr[l] > opt.strike) == opt.is_call {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                });
+                let itm = TapeVar8::from_array(itm_arr);
+                (itm, itm)
+            } else {
+                let d1 = ((fwd / opt.strike).ln() + std * std * 0.5) / std;
+                let d2 = d1 - std;
+                ((d1 * phi).norm_cdf(), (d2 * phi).norm_cdf())
+            };
             let d_fx = s_fx * pf * n1 * (sgn * phi);
             grad_out[fx_i] += d_fx;
             grad_out[zf_i] -= d_fx
@@ -1943,7 +2139,7 @@ pub(crate) fn eval_trade_state_grad_simd(
             let nf = x.foreign_notional;
             let conv = &conv_per_eval[eval_idx];
             if x.exchange_initial_notional && t_m < x.start_time - time_tol(x.start_time) {
-                let pf_s = simd_discount_bond(p, f_ccy, t_m, x.start_time, state[zf_i]);
+                let pf_s = p.discount_bond(f_ccy, t_m, x.start_time, state[zf_i]);
                 let term = s_fx * pf_s * nf;
                 grad_out[fx_i] += term * sgn;
                 grad_out[zf_i] -= term * (sgn * (p.cam.ir[f_ccy].h(x.start_time) - hf_tm));
@@ -1967,14 +2163,14 @@ pub(crate) fn eval_trade_state_grad_simd(
                 if s_j <= t_m + time_tol(t_m) {
                     let z0_s = state_at_time(z0_i, s_j).unwrap_or(state[z0_i]);
                     let fx_s = state_at_time(fx_i, s_j).map_or(s_fx, |xv| xv.exp());
-                    let p0_tj = simd_discount_bond(p, 0, t_m, t_j, state[z0_i]);
+                    let p0_tj = p.discount_bond(0, t_m, t_j, state[z0_i]);
                     let (mult, dr_z0s) = match x.domestic_leg {
                         XccyLegKind::Fixed { rate } => {
                             let pr = if x.exchange_final_notional { 1.0 } else { 0.0 };
                             (TapeVar8::from_f64(rate * tau_j + pr), None)
                         }
                         XccyLegKind::Floating { spread } => {
-                            let p0_st = simd_discount_bond(p, 0, s_j, t_j, z0_s);
+                            let p0_st = p.discount_bond(0, s_j, t_j, z0_s);
                             let inv_p = TapeVar8::one() / p0_st;
                             let ex = if x.exchange_final_notional { 0.0 } else { -1.0 };
                             (
@@ -1990,9 +2186,9 @@ pub(crate) fn eval_trade_state_grad_simd(
                         resets_out.push(fx_s * dr * p0_tj * (-sgn * nf));
                     }
                 } else {
-                    let pf_sj = simd_discount_bond(p, f_ccy, t_m, s_j, state[zf_i]);
-                    let p0_sj = simd_discount_bond(p, 0, t_m, s_j, state[z0_i]);
-                    let p0_tj = simd_discount_bond(p, 0, t_m, t_j, state[z0_i]);
+                    let pf_sj = p.discount_bond(f_ccy, t_m, s_j, state[zf_i]);
+                    let p0_sj = p.discount_bond(0, t_m, s_j, state[z0_i]);
+                    let p0_tj = p.discount_bond(0, t_m, t_j, state[z0_i]);
                     let a_j = s_fx * pf_sj * (p0_tj / p0_sj) * conv[j];
                     let add_a = |c_a: f64, g: &mut [TapeVar8]| {
                         let t_a = a_j * (nf * c_a);
@@ -2025,7 +2221,7 @@ pub(crate) fn eval_trade_state_grad_simd(
                     }
                 }
                 if x.exchange_final_notional && j + 1 < n_per {
-                    let pf_tj = simd_discount_bond(p, f_ccy, t_m, t_j, state[zf_i]);
+                    let pf_tj = p.discount_bond(f_ccy, t_m, t_j, state[zf_i]);
                     let term = s_fx * pf_tj * nf;
                     grad_out[fx_i] += term * sgn;
                     grad_out[zf_i] -= term * (sgn * (p.cam.ir[f_ccy].h(t_j) - hf_tm));
@@ -2047,7 +2243,7 @@ pub(crate) fn eval_trade_state_grad_simd(
             let ccy = inf_comp.currency_idx();
             let (zi, yi) = p.cam.inf_state_indices(z.inf_idx);
             let zc_i = p.cam.ir_state_idx(ccy);
-            let nom = simd_discount_bond(p, ccy, t_m, z.maturity, state[zc_i]);
+            let nom = p.discount_bond(ccy, t_m, z.maturity, state[zc_i]);
             let h_it = inf_comp.h(z.maturity);
             let cpi_b =
                 *g0 * (state[zi] * h_it - state[yi] + delta_v_per_eval[eval_idx]).exp() * nom;
@@ -2058,7 +2254,7 @@ pub(crate) fn eval_trade_state_grad_simd(
             } else {
                 -z.notional
             };
-            let s_fx = simd_fx_spot(p, state, ccy);
+            let s_fx = p.fx_spot(state, ccy);
             let v_ccy = (cpi_b - fix_b) * sgn;
             grad_out[zc_i] -= v_ccy * s_fx * (p.cam.ir[ccy].h(z.maturity) - p.cam.ir[ccy].h(t_m));
             grad_out[zi] += cpi_b * s_fx * (sgn * h_it);
@@ -2099,7 +2295,7 @@ pub(crate) fn eval_trade_state_grad_simd(
             } else {
                 -c.notional
             };
-            let s_fx = simd_fx_spot(p, state, ccy);
+            let s_fx = p.fx_spot(state, ccy);
             let (mut v_ccy, mut dz_c, mut dz_cr, mut dy_cr) = (
                 TapeVar8::zero(),
                 TapeVar8::zero(),
@@ -2119,7 +2315,7 @@ pub(crate) fn eval_trade_state_grad_simd(
                 let h_tj = cr_comp.h(t_j);
                 let q_pay =
                     s0_pay[j] * (z_cr * (-h_tj) + y_cr + dv_t_pay_per_eval[eval_idx][j]).exp();
-                let p_pay = simd_discount_bond(p, ccy, t_m, t_j, z_c);
+                let p_pay = p.discount_bond(ccy, t_m, t_j, z_c);
                 let coup = q_pay * p_pay * (c.spread * tau_j);
                 v_ccy -= coup;
                 dz_c += coup * (p.cam.ir[ccy].h(t_j) - h_tm);
@@ -2127,7 +2323,7 @@ pub(crate) fn eval_trade_state_grad_simd(
                 dy_cr -= coup;
                 if t_m < m_j - time_tol(m_j) {
                     let h_sj = cr_comp.h(s_j);
-                    let p_mid = simd_discount_bond(p, ccy, t_m, m_j, z_c);
+                    let p_mid = p.discount_bond(ccy, t_m, m_j, z_c);
                     let net_c = lgd - 0.5 * c.spread * tau_j;
                     let q_end =
                         s0_pay[j] * (z_cr * (-h_tj) + y_cr + dv_t_mid_per_eval[eval_idx][j]).exp();

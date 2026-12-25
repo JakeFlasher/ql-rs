@@ -44,7 +44,8 @@ use crate::cam_amc_cube::{
 use crate::cg_xva_checkpoint::{CgXvaParPullback, date_window_lo};
 use crate::cg_xva_csa_wwr_predeal::{
     CgXvaCsaGradients, CgXvaCsaSpec, CgXvaKvaSpec, CgXvaKvaTradeAddonSpec, CgXvaWwrSpec,
-    compute_cr_v_dom,
+    build_addon_schedule_from_specs, compute_cr_v_dom, csa_partials, eval_csa_target,
+    eval_mta_gate, eval_unpaid_cf, mta_partials,
 };
 use crate::cg_xva_extensions::{
     CgXvaExtendedGradientBundle, CgXvaMarketExtensions, CgXvaParSwaptionVegaReport,
@@ -52,7 +53,7 @@ use crate::cg_xva_extensions::{
 };
 use crate::cg_xva_sensi::{
     CgSimulationGrid, CgXvaConfig, CgXvaEngine, CgXvaFrozenBermudanPolicy, CgXvaMarketInputs,
-    CgXvaTradeSpec, CgXvaZeroCurveSpec, FittedBermudanPolicy, MvaDimMode, Q_99,
+    CgXvaTradeSpec, CgXvaZeroCurveSpec, FittedBermudanPolicy, MvaDimMode, Q_99, build_sim_grid,
     eval_conditional_regression_dim_weighted_generic, eval_frozen_policy_on_states,
     eval_trade_at_ext, eval_trade_cashflows_in_interval_ext,
     eval_vanilla_swap_cashflows_in_interval, fit_single_bermudan_policy, primal_market,
@@ -734,6 +735,16 @@ impl<T: Real> DynamicCapitalKvaOptions<T> {
         if let Some(jy) = &self.inf_jy {
             if jy.real_zero_curve.pillar_times.is_empty()
                 || jy.real_zero_curve.pillar_times.len() != jy.real_zero_curve.zero_rates.len()
+                || jy
+                    .real_zero_curve
+                    .pillar_times
+                    .iter()
+                    .any(|t| !t.is_finite() || *t <= 0.0)
+                || jy
+                    .real_zero_curve
+                    .pillar_times
+                    .windows(2)
+                    .any(|w| w[1] <= w[0])
                 || jy
                     .real_zero_curve
                     .zero_rates

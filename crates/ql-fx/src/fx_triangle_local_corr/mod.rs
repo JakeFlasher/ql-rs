@@ -99,32 +99,9 @@ impl<T: Real> FxTriangleDiscountCurve<T> {
     /// Construct a validated log-linear discount-factor table.
     pub fn try_table(times: Vec<f64>, dfs: Vec<T>) -> Result<Self, FxTriangleError> {
         TapeScope::rollback_on_err(|| {
-            if times.len() < 2 || times.len() != dfs.len() {
-                return Err(FxTriangleError::InvalidInput(
-                    "discount table requires at least 2 matching (time, df) entries",
-                ));
-            }
-            if !times[0].is_finite() || times[0].abs() > 1e-14 {
-                return Err(FxTriangleError::InvalidInput(
-                    "discount table must start at time 0.0",
-                ));
-            }
-            if !times.iter().all(|t| t.is_finite()) || !times.windows(2).all(|w| w[1] > w[0]) {
-                return Err(FxTriangleError::InvalidInput(
-                    "discount table times must be finite and strictly increasing",
-                ));
-            }
-            if dfs.iter().any(|d| !d.all_lanes_finite() || d.val() <= 0.0) {
-                return Err(FxTriangleError::InvalidInput(
-                    "discount factors must be finite and strictly positive",
-                ));
-            }
-            if (dfs[0].val() - 1.0).abs() > 1e-12 {
-                return Err(FxTriangleError::InvalidInput(
-                    "discount factor at t = 0 must equal 1.0",
-                ));
-            }
-            Ok(Self::DiscountTable { times, dfs })
+            let curve = Self::DiscountTable { times, dfs };
+            curve.validate()?;
+            Ok(curve)
         })
     }
 
@@ -169,16 +146,30 @@ impl<T: Real> FxTriangleDiscountCurve<T> {
                 Ok(())
             }
             Self::DiscountTable { times, dfs } => {
-                if times.len() < 2
-                    || times.len() != dfs.len()
-                    || !times[0].is_finite()
-                    || times[0].abs() > 1e-14
-                    || !times.iter().all(|t| t.is_finite())
-                    || !times.windows(2).all(|w| w[1] > w[0])
-                    || dfs.iter().any(|d| !d.all_lanes_finite() || d.val() <= 0.0)
-                    || (dfs[0].val() - 1.0).abs() > 1e-12
-                {
-                    return Err(FxTriangleError::InvalidInput("invalid discount table"));
+                if times.len() < 2 || times.len() != dfs.len() {
+                    return Err(FxTriangleError::InvalidInput(
+                        "discount table requires at least 2 matching (time, df) entries",
+                    ));
+                }
+                if !times[0].is_finite() || times[0].abs() > 1e-14 {
+                    return Err(FxTriangleError::InvalidInput(
+                        "discount table must start at time 0.0",
+                    ));
+                }
+                if !times.iter().all(|t| t.is_finite()) || !times.windows(2).all(|w| w[1] > w[0]) {
+                    return Err(FxTriangleError::InvalidInput(
+                        "discount table times must be finite and strictly increasing",
+                    ));
+                }
+                if dfs.iter().any(|d| !d.all_lanes_finite() || d.val() <= 0.0) {
+                    return Err(FxTriangleError::InvalidInput(
+                        "discount factors must be finite and strictly positive",
+                    ));
+                }
+                if (dfs[0].val() - 1.0).abs() > 1e-12 {
+                    return Err(FxTriangleError::InvalidInput(
+                        "discount factor at t = 0 must equal 1.0",
+                    ));
                 }
                 Ok(())
             }
@@ -469,39 +460,38 @@ impl<T: Real> FxTriangleLocalVol<T> for FxVannaVolgaDupireSurface<T> {
     }
 }
 
-/// Smooth $C^2$ wing-damped Gatheral Dupire local-vol evaluation for a [`SabrFxDeltaSmileSection`].
-fn sabr_section_dupire_at_log_forward<T: Real>(
+/// Evaluate smooth $C^2$ wing-damped SABR lognormal implied volatility on `[2.2, 3.2] * sig * sqrt(t)`.
+fn sabr_section_damped_iv<T: Real>(
     section: &SabrFxDeltaSmileSection<T>,
     t: f64,
-    log_forward: T,
+    y: T,
 ) -> Result<T, FxTriangleError> {
-    if !t.is_finite() || t < 0.0 || !log_forward.all_lanes_finite() {
-        return Err(FxTriangleError::LocalVolFailed(
-            "invalid arguments for SABR Dupire surface",
-        ));
-    }
-    let t_eff = t.max(1e-3);
-    let eval_iv = |tt: f64, y: T| -> Result<T, FxTriangleError> {
-        let fwd_t = section.spot * ((section.r_dom - section.r_for) * tt).exp();
-        let atm_vol = try_sabr_lognormal_vol(fwd_t, fwd_t, T::from_f64(tt), &section.params)
-            .map_err(|_| FxTriangleError::LocalVolFailed("SABR ATM vol query failed"))?;
-        let sig_st = atm_vol * tt.sqrt();
-        let (y_in, y_cap) = (sig_st * 2.2, sig_st * 3.2);
-        let abs_y = y.abs();
-        let y_eff = if abs_y.val() <= y_in.val() {
-            y
-        } else {
-            let span = (y_cap - y_in).max_val(T::from_f64(1e-6));
-            let mag = y_in + span * ((abs_y - y_in) / span).tanh();
-            if y.val() >= 0.0 { mag } else { -mag }
-        };
-        let strike = fwd_t * y_eff.exp();
-        let vol = try_sabr_lognormal_vol(strike, fwd_t, T::from_f64(tt), &section.params)
-            .map_err(|_| FxTriangleError::LocalVolFailed("SABR wing vol query failed"))?
-            .max_val(T::from_f64(1e-4));
-        Ok(vol)
+    let fwd_t = section.spot * ((section.r_dom - section.r_for) * t).exp();
+    let atm_vol = try_sabr_lognormal_vol(fwd_t, fwd_t, T::from_f64(t), &section.params)
+        .map_err(|_| FxTriangleError::LocalVolFailed("SABR ATM vol query failed"))?;
+    let sig_st = atm_vol * t.sqrt();
+    let (y_in, y_cap) = (sig_st * 2.2, sig_st * 3.2);
+    let abs_y = y.abs();
+    let y_eff = if abs_y.val() <= y_in.val() {
+        y
+    } else {
+        let span = (y_cap - y_in).max_val(T::from_f64(1e-6));
+        let mag = y_in + span * ((abs_y - y_in) / span).tanh();
+        if y.val() >= 0.0 { mag } else { -mag }
     };
+    let vol = try_sabr_lognormal_vol(fwd_t * y_eff.exp(), fwd_t, T::from_f64(t), &section.params)
+        .map_err(|_| FxTriangleError::LocalVolFailed("SABR wing vol query failed"))?
+        .max_val(T::from_f64(1e-4));
+    Ok(vol)
+}
 
+/// Evaluate Gatheral Dupire local volatility by centered finite differences of an implied-vol oracle `eval_iv(t, y)`.
+fn gatheral_fd_dupire_local_vol<T: Real>(
+    t: f64,
+    log_forward: T,
+    eval_iv: impl Fn(f64, T) -> Result<T, FxTriangleError>,
+) -> Result<T, FxTriangleError> {
+    let t_eff = t.max(1e-3);
     let iv0 = eval_iv(t_eff, log_forward)?;
     let dy = (0.04 * iv0.val() * t_eff.sqrt()).clamp(5e-3, 0.08);
     let w0 = iv0 * iv0 * t_eff;
@@ -522,6 +512,22 @@ fn sabr_section_dupire_at_log_forward<T: Real>(
     };
     try_gatheral_dupire_local_vol(t_eff, log_forward, w0, dw_dt, dw_dy, d2w_dy2)
         .map_err(|_| FxTriangleError::LocalVolFailed("Gatheral SABR Dupire failed"))
+}
+
+/// Smooth $C^2$ wing-damped Gatheral Dupire local-vol evaluation for a [`SabrFxDeltaSmileSection`].
+fn sabr_section_dupire_at_log_forward<T: Real>(
+    section: &SabrFxDeltaSmileSection<T>,
+    t: f64,
+    log_forward: T,
+) -> Result<T, FxTriangleError> {
+    if !t.is_finite() || t < 0.0 || !log_forward.all_lanes_finite() {
+        return Err(FxTriangleError::LocalVolFailed(
+            "invalid arguments for SABR Dupire surface",
+        ));
+    }
+    gatheral_fd_dupire_local_vol(t, log_forward, |tt, y| {
+        sabr_section_damped_iv(section, tt, y)
+    })
 }
 
 impl<T: Real> FxTriangleLocalVol<T> for SabrFxDeltaSmileSection<T> {
@@ -595,31 +601,12 @@ impl<T: Real> SabrFxDupireSurface<T> {
                 ));
             }
             let t_eff = t.max(1e-3);
-            let eval_sec = |s: &SabrFxDeltaSmileSection<T>,
-                            tt: f64|
-             -> Result<T, FxTriangleError> {
-                let fwd_t = s.spot * ((s.r_dom - s.r_for) * tt).exp();
-                let atm_vol = try_sabr_lognormal_vol(fwd_t, fwd_t, T::from_f64(tt), &s.params)
-                    .map_err(|_| FxTriangleError::LocalVolFailed("SABR ATM vol query failed"))?;
-                let sig_st = atm_vol * tt.sqrt();
-                let (y_in, y_cap) = (sig_st * 2.2, sig_st * 3.2);
-                let abs_y = y.abs();
-                let y_eff = if abs_y.val() <= y_in.val() {
-                    y
-                } else {
-                    let span = (y_cap - y_in).max_val(T::from_f64(1e-6));
-                    let mag = y_in + span * ((abs_y - y_in) / span).tanh();
-                    if y.val() >= 0.0 { mag } else { -mag }
-                };
-                try_sabr_lognormal_vol(fwd_t * y_eff.exp(), fwd_t, T::from_f64(tt), &s.params)
-                    .map_err(|_| FxTriangleError::LocalVolFailed("SABR vol query failed"))
-            };
             let m = self.sections.len();
             if m == 1 || t_eff <= self.sections[0].expiry.val() {
-                return eval_sec(&self.sections[0], t_eff);
+                return sabr_section_damped_iv(&self.sections[0], t_eff, y);
             }
             if t_eff >= self.sections[m - 1].expiry.val() {
-                return eval_sec(&self.sections[m - 1], t_eff);
+                return sabr_section_damped_iv(&self.sections[m - 1], t_eff, y);
             }
             let hi = self
                 .sections
@@ -628,8 +615,8 @@ impl<T: Real> SabrFxDupireSurface<T> {
             let (s0, s1) = (&self.sections[hi - 1], &self.sections[hi]);
             let (t0, t1) = (s0.expiry.val(), s1.expiry.val());
             let alpha = (t_eff - t0) / (t1 - t0);
-            let v0 = eval_sec(s0, t0)?;
-            let v1 = eval_sec(s1, t1)?;
+            let v0 = sabr_section_damped_iv(s0, t0, y)?;
+            let v1 = sabr_section_damped_iv(s1, t1, y)?;
             let w = v0 * v0 * t0 + (v1 * v1 * t1 - v0 * v0 * t0) * alpha;
             if w.val() <= 0.0 || !w.all_lanes_finite() {
                 return Err(FxTriangleError::LocalVolFailed(
@@ -662,27 +649,9 @@ impl<T: Real> FxTriangleLocalVol<T> for SabrFxDupireSurface<T> {
             if self.sections.len() == 1 {
                 return sabr_section_dupire_at_log_forward(&self.sections[0], t, log_forward);
             }
-            let t_eff = t.max(1e-3);
-            let iv0 = self.implied_vol_at_log_forward(t_eff, log_forward)?;
-            let dy = (0.04 * iv0.val() * t_eff.sqrt()).clamp(5e-3, 0.08);
-            let w0 = iv0 * iv0 * t_eff;
-            let ivp = self.implied_vol_at_log_forward(t_eff, log_forward + dy)?;
-            let ivm = self.implied_vol_at_log_forward(t_eff, log_forward - dy)?;
-            let wp = ivp * ivp * t_eff;
-            let wm = ivm * ivm * t_eff;
-            let dw_dy = (wp - wm) / (2.0 * dy);
-            let d2w_dy2 = (wp - w0 * 2.0 + wm) / (dy * dy);
-            let dt = (0.2 * t_eff).min(5e-3);
-            let dw_dt = if t_eff > 1.5e-3 {
-                let iv_tp = self.implied_vol_at_log_forward(t_eff + dt, log_forward)?;
-                let iv_tm = self.implied_vol_at_log_forward(t_eff - dt, log_forward)?;
-                (iv_tp * iv_tp * (t_eff + dt) - iv_tm * iv_tm * (t_eff - dt)) / (2.0 * dt)
-            } else {
-                let iv_tp = self.implied_vol_at_log_forward(t_eff + dt, log_forward)?;
-                (iv_tp * iv_tp * (t_eff + dt) - w0) / dt
-            };
-            try_gatheral_dupire_local_vol(t_eff, log_forward, w0, dw_dt, dw_dy, d2w_dy2)
-                .map_err(|_| FxTriangleError::LocalVolFailed("Gatheral SABR Dupire failed"))
+            gatheral_fd_dupire_local_vol(t, log_forward, |tt, y| {
+                self.implied_vol_at_log_forward(tt, y)
+            })
         })
     }
 }
@@ -694,9 +663,14 @@ impl<T: Real> FxTriangleLocalVol<T> for SabrFxDupireSurface<T> {
 /// Exact $C^2$ correlation clamp mapping $\mathbb{R} \to (-\rho_{\max}, \rho_{\max})$:
 /// exact identity on $[-a, a]$ where $a = \rho_{\max} - \delta$ ($\delta = \min(0.04, 0.1\,\rho_{\max})$),
 /// and smooth $\tanh$ saturation for $|r| > a$ with continuous value, 1st, and 2nd derivatives at $\pm a$.
+///
+/// If `rho_max` is non-finite or non-positive (or underflows `delta`), returns `(0, rho_raw != 0)`.
 #[inline]
 pub fn smooth_clamp_correlation<T: Real>(rho_raw: T, rho_max: f64) -> (T, bool) {
     let delta = 0.04_f64.min(0.1 * rho_max);
+    if !(rho_max.is_finite() && rho_max > 0.0 && delta > 0.0) {
+        return (T::zero(), rho_raw.val() != 0.0);
+    }
     let inner = rho_max - delta;
     let rv = rho_raw.val();
     if rv > inner {
@@ -965,26 +939,27 @@ impl<T: Real> AdiWorkspace2D<T> {
         }
     }
 
-    pub(crate) fn step_into(
-        &mut self,
-        u_in: &[T],
-        u_out: &mut [T],
-        h: f64,
-        theta: f64,
-        is_rannacher: bool,
-        ops: &mut impl AdiOps2D<T>,
-    ) {
-        let th_h = if is_rannacher { h } else { theta * h };
-        ops.apply(false, u_in, &mut self.a0, &mut self.a1, &mut self.a2);
-        for k in 0..u_in.len() {
-            self.y0[k] = u_in[k] + (self.a0[k] + self.a1[k] + self.a2[k]) * h;
+    fn predictor(&mut self, u: &[T], h: f64, th_h: f64, ops: &mut impl AdiOps2D<T>) {
+        ops.apply(false, u, &mut self.a0, &mut self.a1, &mut self.a2);
+        for k in 0..u.len() {
+            self.y0[k] = u[k] + (self.a0[k] + self.a1[k] + self.a2[k]) * h;
             self.tmp[k] = self.y0[k] - self.a1[k] * th_h;
         }
         ops.sweep_1(&self.tmp, &mut self.y1, th_h);
-        for k in 0..u_in.len() {
+        for k in 0..u.len() {
             self.tmp[k] = self.y1[k] - self.a2[k] * th_h;
         }
         ops.sweep_2(&self.tmp, &mut self.y2, th_h);
+    }
+
+    fn corrector(
+        &mut self,
+        u_out: &mut [T],
+        h: f64,
+        th_h: f64,
+        is_rannacher: bool,
+        ops: &mut impl AdiOps2D<T>,
+    ) {
         if is_rannacher {
             u_out.copy_from_slice(&self.y2);
             return;
@@ -1009,6 +984,20 @@ impl<T: Real> AdiWorkspace2D<T> {
         ops.sweep_2(&self.tmp, u_out, th_h);
     }
 
+    pub(crate) fn step_into(
+        &mut self,
+        u_in: &[T],
+        u_out: &mut [T],
+        h: f64,
+        theta: f64,
+        is_rannacher: bool,
+        ops: &mut impl AdiOps2D<T>,
+    ) {
+        let th_h = if is_rannacher { h } else { theta * h };
+        self.predictor(u_in, h, th_h, ops);
+        self.corrector(u_out, h, th_h, is_rannacher, ops);
+    }
+
     pub(crate) fn step_in_place(
         &mut self,
         u: &mut [T],
@@ -1018,39 +1007,47 @@ impl<T: Real> AdiWorkspace2D<T> {
         ops: &mut impl AdiOps2D<T>,
     ) {
         let th_h = if is_rannacher { h } else { theta * h };
-        ops.apply(false, u, &mut self.a0, &mut self.a1, &mut self.a2);
-        for k in 0..u.len() {
-            self.y0[k] = u[k] + (self.a0[k] + self.a1[k] + self.a2[k]) * h;
-            self.tmp[k] = self.y0[k] - self.a1[k] * th_h;
-        }
-        ops.sweep_1(&self.tmp, &mut self.y1, th_h);
-        for k in 0..u.len() {
-            self.tmp[k] = self.y1[k] - self.a2[k] * th_h;
-        }
-        ops.sweep_2(&self.tmp, &mut self.y2, th_h);
-        if is_rannacher {
-            u.copy_from_slice(&self.y2);
-            return;
-        }
-        ops.apply(
-            true,
-            &self.y2,
-            &mut self.a0_y2,
-            &mut self.a1_y2,
-            &mut self.a2_y2,
-        );
-        for k in 0..u.len() {
-            let dl = (self.a0_y2[k] - self.a0[k])
-                + (self.a1_y2[k] - self.a1[k])
-                + (self.a2_y2[k] - self.a2[k]);
-            self.tmp[k] = self.y0[k] + dl * (0.5 * h) - self.a1_y2[k] * th_h;
-        }
-        ops.sweep_1(&self.tmp, &mut self.y1, th_h);
-        for k in 0..u.len() {
-            self.tmp[k] = self.y1[k] - self.a2_y2[k] * th_h;
-        }
-        ops.sweep_2(&self.tmp, u, th_h);
+        self.predictor(u, h, th_h, ops);
+        self.corrector(u, h, th_h, is_rannacher, ops);
     }
+}
+
+/// Build strictly increasing time knots `(time, is_obs)` spanning `[0.0, expiry]`, tagging
+/// discrete barrier observation dates prior to sorting and deduplicating via `last.1 |= is_obs`.
+pub(crate) fn build_time_knots(
+    expiry: f64,
+    base_steps: usize,
+    discrete_times: &[f64],
+) -> Vec<(f64, bool)> {
+    let mut raw = Vec::with_capacity(base_steps + discrete_times.len() + 2);
+    raw.push((0.0, false));
+    for m in 1..base_steps {
+        raw.push((expiry * (m as f64 / base_steps as f64), false));
+    }
+    for &td in discrete_times {
+        raw.push((td.min(expiry), true));
+    }
+    raw.push((expiry, false));
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let tol = 1e-12 * expiry;
+    let mut unique: Vec<(f64, bool)> = Vec::with_capacity(raw.len());
+    for (t, is_obs) in raw {
+        if let Some(last) = unique.last_mut()
+            && t - last.0 <= tol
+        {
+            last.1 |= is_obs;
+        } else {
+            unique.push((t, is_obs));
+        }
+    }
+    if let Some(first) = unique.first_mut() {
+        first.0 = 0.0;
+    }
+    if let Some(last) = unique.last_mut() {
+        last.0 = expiry;
+    }
+    unique
 }
 
 /// Linear interpolation index and weight on a strictly increasing 1D `f64` grid with flat clamping.
@@ -1067,6 +1064,22 @@ pub(crate) fn linear_bracket(nodes: &[f64], x: f64) -> (usize, f64) {
     let lo = hi - 1;
     let w = (x - nodes[lo]) / (nodes[hi] - nodes[lo]);
     (lo, w)
+}
+
+/// Linear interpolation index and live `<T: Real>` weight on a strictly increasing 1D `f64` grid with flat clamping.
+#[inline]
+pub(crate) fn linear_bracket_real<T: Real>(nodes: &[f64], x: T) -> (usize, T) {
+    let n = nodes.len();
+    let xv = x.val();
+    if n <= 1 || xv <= nodes[0] {
+        return (0, T::zero());
+    }
+    if xv >= nodes[n - 1] {
+        return (n - 2, T::one());
+    }
+    let hi = nodes.partition_point(|&nd| nd < xv).clamp(1, n - 1);
+    let lo = hi - 1;
+    (lo, (x - nodes[lo]) / (nodes[hi] - nodes[lo]))
 }
 
 /// Checked `<T: Real>` Black-76 implied volatility inversion lifted through [`ql_ad::try_ift_lift_1d`].
@@ -1111,25 +1124,52 @@ pub fn try_implied_black_vol_ift<T: Real>(
         }
         // Two safeguarded Newton polish iterations for machine-precision primal root.
         let sq = expiry.sqrt();
-        let log_fk = (f0 / k0).ln();
+        let rel_spread = (f0 - k0) / k0;
+        let use_ln_1p = rel_spread.abs() <= 1e-4;
+        let log_fk = if use_ln_1p {
+            rel_spread.ln_1p()
+        } else {
+            (f0 / k0).ln()
+        };
+        let vega_floor = 1e-14 * f0 * sq;
         for _ in 0..2 {
             let err = ql_vol::black76_undiscounted(f0, k0, sigma, expiry, is_call) - p0;
             let d1 = (log_fk + 0.5 * sigma * sigma * expiry) / (sigma * sq);
             let vega = f0 * d1.norm_pdf() * sq;
-            if vega <= 1e-24 {
+            if vega <= vega_floor {
                 break;
             }
             let next = sigma - err / vega;
             if next.is_finite() && next > 0.0 {
-                sigma = next;
+                let next_err =
+                    (ql_vol::black76_undiscounted(f0, k0, next, expiry, is_call) - p0).abs();
+                if next_err <= err.abs() {
+                    sigma = next;
+                }
             }
+        }
+        let final_err = (ql_vol::black76_undiscounted(f0, k0, sigma, expiry, is_call) - p0).abs();
+        if !final_err.is_finite() || final_err > 1e-8 * upper {
+            return Err(FxTriangleError::ImpliedVolFailed(
+                "Black-76 implied volatility residual exceeds tolerance",
+            ));
         }
         let s = T::from_f64(sigma);
         let t_real = T::from_f64(expiry);
         let sq_real = t_real.sqrt();
-        let d1 = ((forward / strike).ln() + s * s * t_real * 0.5) / (s * sq_real);
+        let log_fk_real = if use_ln_1p {
+            ((forward - strike) / strike).ln_1p()
+        } else {
+            (forward / strike).ln()
+        };
+        let d1 = (log_fk_real + s * s * t_real * 0.5) / (s * sq_real);
         let d2 = d1 - s * sq_real;
         let vega = forward * d1.norm_pdf() * sq_real;
+        if !vega.all_lanes_finite() || vega.val() <= vega_floor {
+            return Err(FxTriangleError::ImpliedVolFailed(
+                "near-zero Black-76 vega prevents stable IFT lift",
+            ));
+        }
         let volga = (vega * d1 * d2 / s).val();
         let lifted = ql_ad::try_ift_lift_1d(
             sigma,

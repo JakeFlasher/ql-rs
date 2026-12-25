@@ -2345,3 +2345,879 @@ fn ad_four_modes_error_contracts_and_zero_tape_leaks() {
     assert!((c_vg.2 - c_bsm.2).abs() < 1e-13);
     assert!((c_vg.3 - c_bsm.3).abs() < 1e-13);
 }
+
+// ============================================================================
+// TEST 8: TCLP Shifted Riccati Continuous Phase Winding & CIR Moment Explosion
+// ============================================================================
+
+/// Independent branch-cut-free RK4 ODE oracle integrating the exact complex CIR Riccati system
+/// $B'(t) = -\Lambda - \kappa^* B + \frac{1}{2}\xi^2 B^2$, $A'(t) = \kappa\theta B$ from $t = 0$ to $T$.
+fn rk4_tclp_log_cf_oracle<L: LevyModel<f64>>(
+    model: &TimeChangedLevy<f64, L>,
+    u: f64,
+    eta: f64,
+    rate: f64,
+    div_yield: f64,
+    expiry: f64,
+    steps: usize,
+) -> (f64, f64) {
+    let omega_base = model.base.martingale_compensator();
+    let (psi_re, psi_im) = model.base.char_exponent_shifted(u, eta);
+    let psi_tilde = (psi_re + eta * omega_base, psi_im + u * omega_base);
+    let half_sig2 = 0.5 * model.sigma_diff * model.sigma_diff;
+    let lam = (
+        half_sig2 * (u * u - eta * eta + eta) - psi_tilde.0,
+        half_sig2 * (u * (1.0 - 2.0 * eta)) - psi_tilde.1,
+    );
+    let c_lev = model.rho * model.sigma_diff * model.clock.xi;
+    let kstar = (model.clock.kappa - eta * c_lev, -u * c_lev);
+    let half_xi2 = 0.5 * model.clock.xi * model.clock.xi;
+    let kt = model.clock.kappa * model.clock.theta;
+
+    let c_mul = |a: (f64, f64), b: (f64, f64)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    let rhs = |b: (f64, f64)| -> ((f64, f64), (f64, f64)) {
+        let kb = c_mul(kstar, b);
+        let b2 = c_mul(b, b);
+        let db = (
+            -lam.0 - kb.0 + half_xi2 * b2.0,
+            -lam.1 - kb.1 + half_xi2 * b2.1,
+        );
+        let da = (kt * b.0, kt * b.1);
+        (da, db)
+    };
+
+    let h = expiry / steps as f64;
+    let (mut a, mut b) = ((0.0, 0.0), (0.0, 0.0));
+    for _ in 0..steps {
+        let (da1, db1) = rhs(b);
+        let (da2, db2) = rhs((b.0 + 0.5 * h * db1.0, b.1 + 0.5 * h * db1.1));
+        let (da3, db3) = rhs((b.0 + 0.5 * h * db2.0, b.1 + 0.5 * h * db2.1));
+        let (da4, db4) = rhs((b.0 + h * db3.0, b.1 + h * db3.1));
+        a.0 += (h / 6.0) * (da1.0 + 2.0 * da2.0 + 2.0 * da3.0 + da4.0);
+        a.1 += (h / 6.0) * (da1.1 + 2.0 * da2.1 + 2.0 * da3.1 + da4.1);
+        b.0 += (h / 6.0) * (db1.0 + 2.0 * db2.0 + 2.0 * db3.0 + db4.0);
+        b.1 += (h / 6.0) * (db1.1 + 2.0 * db2.1 + 2.0 * db3.1 + db4.1);
+    }
+    let carry_t = (rate - div_yield) * expiry;
+    (
+        eta * carry_t + a.0 + b.0 * model.clock.v0,
+        u * carry_t + a.1 + b.1 * model.clock.v0,
+    )
+}
+
+#[test]
+fn tclp_shifted_riccati_continuous_phase_and_cir_moment_explosion() {
+    let (r, q) = (0.04, 0.015);
+
+    // 1. Long-maturity Re(kstar) < 0 continuous phase:
+    //    - Branch 1 (|g| = 0.7743 < 1) at T = 8.0, eta = 1.0, u = 2.0 (true phase < -pi)
+    //    - Branch 2 (|g_+| = 0.665 < 1) with |g_+ e^{dT}| > 1 across tau_* ~ 1.968 and |Im| > pi at T = 30.0
+    let heston_neg_kstar = TimeChangedLevy::heston(0.05, 0.4, 0.05, 0.65, 0.85);
+    for (u, eta, expiry) in [
+        (2.0, 1.0, 8.0),
+        (2.0, 1.0, 16.0),
+        (5.0, 1.0, 8.0),
+        (0.2, 1.0, 0.5),
+        (0.2, 1.0, 1.97),
+        (0.2, 1.0, 10.0),
+        (0.2, 1.0, 30.0),
+    ] {
+        let (re, im) = heston_neg_kstar
+            .log_char_function_shifted(u, eta, r, q, expiry)
+            .unwrap();
+        let (ref_re, ref_im) =
+            rk4_tclp_log_cf_oracle(&heston_neg_kstar, u, eta, r, q, expiry, 4000);
+        assert!(
+            (re - ref_re).abs() < 1e-10 && (im - ref_im).abs() < 1e-10,
+            "Continuous Riccati log-CF mismatch at (u={u}, eta={eta}, T={expiry}): got=({re}, {im}), rk4=({ref_re}, {ref_im})"
+        );
+    }
+
+    // Verify smooth Dual derivative in Branch 2 with |g_+ e^{dT}| > 1 (T = 30.0, u = 0.2, eta = 1.0):
+    let h_fd = 1e-6;
+    let heston_d = TimeChangedLevy::heston(
+        Dual::<2>::from_value(0.05),
+        Dual::variable(0.4, 0),
+        Dual::from_value(0.05),
+        Dual::from_value(0.65),
+        Dual::from_value(0.85),
+    );
+    let (re_d, im_d) = heston_d
+        .log_char_function_shifted(
+            Dual::from_value(0.2),
+            Dual::from_value(1.0),
+            Dual::from_value(r),
+            Dual::from_value(q),
+            Dual::variable(30.0, 1),
+        )
+        .unwrap();
+    let (re_kp, im_kp) = TimeChangedLevy::heston(0.05, 0.4 + h_fd, 0.05, 0.65, 0.85)
+        .log_char_function_shifted(0.2, 1.0, r, q, 30.0)
+        .unwrap();
+    let (re_km, im_km) = TimeChangedLevy::heston(0.05, 0.4 - h_fd, 0.05, 0.65, 0.85)
+        .log_char_function_shifted(0.2, 1.0, r, q, 30.0)
+        .unwrap();
+    let (re_tp, im_tp) = heston_neg_kstar
+        .log_char_function_shifted(0.2, 1.0, r, q, 30.0 + h_fd)
+        .unwrap();
+    let (re_tm, im_tm) = heston_neg_kstar
+        .log_char_function_shifted(0.2, 1.0, r, q, 30.0 - h_fd)
+        .unwrap();
+    assert!((re_d.d[0] - (re_kp - re_km) / (2.0 * h_fd)).abs() < 1e-7);
+    assert!((im_d.d[0] - (im_kp - im_km) / (2.0 * h_fd)).abs() < 1e-7);
+    assert!((re_d.d[1] - (re_tp - re_tm) / (2.0 * h_fd)).abs() < 1e-7);
+    assert!((im_d.d[1] - (im_tp - im_tm) / (2.0 * h_fd)).abs() < 1e-7);
+
+    // 2. CIR moment-explosion horizon T*(eta) rejection (Delta_0 < 0 and Delta_0 > 0, k0* < 0):
+    // Standard Heston: eta = -5.0 => T*(-5) = 1.33749...
+    let heston_std = TimeChangedLevy::heston(0.04, 1.8, 0.05, 0.45, -0.72);
+    assert!(matches!(
+        heston_std.log_char_function_shifted(0.0, -5.0, r, q, 2.0),
+        Err(TimeChangedSatoError::MomentStripViolated(_))
+    ));
+    assert!(matches!(
+        heston_std.log_char_function_shifted(1.5, -5.0, r, q, 2.0),
+        Err(TimeChangedSatoError::MomentStripViolated(_))
+    ));
+    assert!(matches!(
+        heston_std.log_char_function_shifted(0.0, -5.0, r, q, 1.3375),
+        Err(TimeChangedSatoError::MomentStripViolated(_))
+    ));
+    // Strictly below T*(-5): finite purely real log-MGF matching RK4 oracle!
+    let (re_ok, im_ok) = heston_std
+        .log_char_function_shifted(0.0, -5.0, r, q, 1.20)
+        .unwrap();
+    let (rk_re, rk_im) = rk4_tclp_log_cf_oracle(&heston_std, 0.0, -5.0, r, q, 1.20, 4000);
+    assert!(
+        im_ok.abs() < 1e-13 && (re_ok - rk_re).abs() < 1e-9 && rk_im.abs() < 1e-13,
+        "Sub-explosion MGF mismatch: got=({re_ok}, {im_ok}), rk4=({rk_re}, {rk_im})"
+    );
+
+    // Delta_0 > 0 with k0* < 0 explosion regime (T*(1.1) ~ 7.674):
+    let heston_pos_delta = TimeChangedLevy::heston(0.04, 0.2, 0.05, 0.60, 0.90);
+    assert!(matches!(
+        heston_pos_delta.log_char_function_shifted(0.0, 1.1, r, q, 8.0),
+        Err(TimeChangedSatoError::MomentStripViolated(_))
+    ));
+    let (re_dpos, im_dpos) = heston_pos_delta
+        .log_char_function_shifted(0.0, 1.1, r, q, 5.0)
+        .unwrap();
+    let (rk_dpos_re, _) = rk4_tclp_log_cf_oracle(&heston_pos_delta, 0.0, 1.1, r, q, 5.0, 4000);
+    assert!(im_dpos.abs() < 1e-13 && (re_dpos - rk_dpos_re).abs() < 1e-9);
+
+    // Zero tape leak on TapeVar moment-explosion rejection:
+    {
+        let _guard = TapeScope::guard();
+        let t_var = TapeScope::with_active(|t| t.input(2.0));
+        let mark = TapeScope::with_active(|t| t.len());
+        let h_tape = TimeChangedLevy::heston(
+            TapeVar::from_f64(0.04),
+            TapeVar::from_f64(1.8),
+            TapeVar::from_f64(0.05),
+            TapeVar::from_f64(0.45),
+            TapeVar::from_f64(-0.72),
+        );
+        assert!(matches!(
+            h_tape.log_char_function_shifted(
+                TapeVar::from_f64(0.0),
+                TapeVar::from_f64(-5.0),
+                TapeVar::from_f64(r),
+                TapeVar::from_f64(q),
+                t_var,
+            ),
+            Err(TimeChangedSatoError::MomentStripViolated(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), mark);
+    }
+
+    // Custom LevyModel returning Ok(None) for exponential_moment_is_finite must be rejected at eta != 0:
+    #[derive(Clone, Copy)]
+    struct UnknownStripLevy;
+    impl LevyModel<f64> for UnknownStripLevy {
+        fn martingale_compensator(&self) -> f64 {
+            -0.02
+        }
+        fn char_exponent(&self, u: f64) -> (f64, f64) {
+            (-0.02 * u * u, 0.0)
+        }
+        fn char_exponent_shifted(&self, u: f64, eta: f64) -> (f64, f64) {
+            (0.02 * (eta * eta - u * u), 0.04 * u * eta)
+        }
+        fn cumulants(&self, rate: f64, div_yield: f64, expiry: f64) -> (f64, f64, f64) {
+            ((rate - div_yield - 0.02) * expiry, 0.04 * expiry, 0.0)
+        }
+    }
+    let tclp_unknown =
+        TimeChangedLevy::unleveraged(UnknownStripLevy, CirClockParams::new(1.0, 1.5, 1.0, 0.4));
+    assert!(matches!(
+        tclp_unknown.log_char_function_shifted(0.5, 1.0, r, q, 1.0),
+        Err(TimeChangedSatoError::MomentStripViolated(_))
+    ));
+}
+
+// ============================================================================
+// TEST 9: Small-v0 (v0 = 1e-4, theta = 0.20) CTMC Monotonicity & Parity
+// ============================================================================
+
+#[test]
+fn tclp_ctmc_harmonic_floor_small_v0_monotonicity_and_accuracy() {
+    let (spot, strike, r, q, expiry) = (100.0, 100.0, 0.03, 0.01, 1.0);
+    // Extreme v0 << 0.01 * theta regime where arithmetic floor v_mid * 0.02 folded the sinh mesh!
+    let heston_small_v0 = TimeChangedLevy::heston(1.0e-4, 1.8, 0.20, 0.50, -0.65);
+
+    let cos_ref = try_cos_tclp_price_strip(
+        &heston_small_v0,
+        spot,
+        &[strike],
+        r,
+        q,
+        expiry,
+        OptionType::Call,
+        &MomentCertifiedCosConfig::default(),
+    )
+    .unwrap()
+    .prices[0];
+
+    let eur = price_tclp_ctmc_bproj_barrier_bermudan(
+        &heston_small_v0,
+        &BarrierBermudanSpec {
+            spot,
+            strike,
+            rate: r,
+            div_yield: q,
+            expiry,
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::None,
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: 4,
+            grid_power: 10,
+        },
+        21,
+    )
+    .unwrap();
+    let ko = price_tclp_ctmc_bproj_barrier_bermudan(
+        &heston_small_v0,
+        &BarrierBermudanSpec {
+            spot,
+            strike,
+            rate: r,
+            div_yield: q,
+            expiry,
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::DownAndOut { barrier: 85.0 },
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: 4,
+            grid_power: 10,
+        },
+        21,
+    )
+    .unwrap();
+    let ki = price_tclp_ctmc_bproj_barrier_bermudan(
+        &heston_small_v0,
+        &BarrierBermudanSpec {
+            spot,
+            strike,
+            rate: r,
+            div_yield: q,
+            expiry,
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::DownAndIn { barrier: 85.0 },
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: 4,
+            grid_power: 10,
+        },
+        21,
+    )
+    .unwrap();
+
+    let eur_fine = price_tclp_ctmc_bproj_barrier_bermudan(
+        &heston_small_v0,
+        &BarrierBermudanSpec {
+            spot,
+            strike,
+            rate: r,
+            div_yield: q,
+            expiry,
+            option_type: OptionType::Call,
+            barrier_kind: BarrierBermudanKind::None,
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: 4,
+            grid_power: 10,
+        },
+        45,
+    )
+    .unwrap();
+    let err_coarse = (eur.price - cos_ref).abs();
+    let err_fine = (eur_fine.price - cos_ref).abs();
+
+    assert!(eur.price.is_finite() && eur.price > 0.0);
+    assert!(eur.max_step_mass_error < 1e-8);
+    assert!(eur.max_step_martingale_error < 1e-4);
+    assert!(
+        err_fine < err_coarse && err_fine < 0.08,
+        "Small-v0 CTMC-BPROJ must converge monotonically toward COS: coarse={} (err={err_coarse}), fine={} (err={err_fine}), cos={cos_ref}",
+        eur.price,
+        eur_fine.price
+    );
+    assert!(
+        (ko.price + ki.price - eur.price).abs() < 5e-5,
+        "Small-v0 KI + KO != European: {} + {} vs {}",
+        ko.price,
+        ki.price,
+        eur.price
+    );
+    assert!(ko.price > 0.0 && ki.price > 0.0 && ko.price < eur.price);
+
+    // Smooth Dual derivative w.r.t. v0 at v0 = 1e-4 matches central FD (Put has bounded payoff <= K,
+    // avoiding exp(x_max) amplification of 18-squaring Padé rounding in finite differences):
+    let h_v0 = 1e-6;
+    let heston_d = TimeChangedLevy::heston(
+        Dual::<1>::variable(1.0e-4, 0),
+        Dual::from_value(1.8),
+        Dual::from_value(0.20),
+        Dual::from_value(0.50),
+        Dual::from_value(-0.65),
+    );
+    let put_d = price_tclp_ctmc_bproj_barrier_bermudan(
+        &heston_d,
+        &BarrierBermudanSpec {
+            spot: Dual::from_value(spot),
+            strike: Dual::from_value(strike),
+            rate: Dual::from_value(r),
+            div_yield: Dual::from_value(q),
+            expiry: Dual::from_value(expiry),
+            option_type: OptionType::Put,
+            barrier_kind: BarrierBermudanKind::None,
+            exercise_style: ExerciseStyle::European,
+            monitoring_dates: 2,
+            grid_power: 7,
+        },
+        13,
+    )
+    .unwrap()
+    .price;
+    let eval_put_v0 = |v0: f64| {
+        price_tclp_ctmc_bproj_barrier_bermudan(
+            &TimeChangedLevy::heston(v0, 1.8, 0.20, 0.50, -0.65),
+            &BarrierBermudanSpec {
+                spot,
+                strike,
+                rate: r,
+                div_yield: q,
+                expiry,
+                option_type: OptionType::Put,
+                barrier_kind: BarrierBermudanKind::None,
+                exercise_style: ExerciseStyle::European,
+                monitoring_dates: 2,
+                grid_power: 7,
+            },
+            13,
+        )
+        .unwrap()
+        .price
+    };
+    let fd_v0 = (eval_put_v0(1.0e-4 + h_v0) - eval_put_v0(1.0e-4 - h_v0)) / (2.0 * h_v0);
+    assert!(
+        (put_d.d[0] - fd_v0).abs() < 1e-3 * (1.0 + fd_v0.abs()),
+        "Small-v0 CTMC Dual derivative mismatch: dual={}, fd={fd_v0}",
+        put_d.d[0]
+    );
+}
+
+// ============================================================================
+// TEST 10: SIMD vs Scalar COS Parity (expiry = 0, c2 = 0) & Zero-Vol Right-Vega
+// ============================================================================
+
+#[test]
+fn cos_simd_scalar_parity_edge_cases_and_zero_vol_right_vega() {
+    let (spot, r, q) = (100.0, 0.04, 0.01);
+    let cfg = MomentCertifiedCosConfig::default();
+    let nig_sato = SatoProcess::new(NormalInverseGaussian::pure_jump(15.0, -3.0, 0.45), 0.65);
+    let nig_cir = TimeChangedLevy::unleveraged(
+        NormalInverseGaussian::pure_jump(15.0, -3.0, 0.45),
+        CirClockParams::new(1.0, 1.8, 1.0, 0.5),
+    );
+
+    // 1. Invalid strikes (negative, zero, NaN) at expiry = 0.0 must be rejected identically by SIMD & scalar:
+    for bad_k in [-10.0, 0.0, f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            try_cos_sato_price_strip_simd(
+                &nig_sato,
+                spot,
+                &[bad_k],
+                &[OptionType::Call],
+                r,
+                q,
+                0.0,
+                &cfg
+            ),
+            Err(TimeChangedSatoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            try_cos_tclp_price_strip_simd(
+                &nig_cir,
+                spot,
+                &[bad_k],
+                &[OptionType::Put],
+                r,
+                q,
+                0.0,
+                &cfg
+            ),
+            Err(TimeChangedSatoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            try_cos_sato_price_strip(&nig_sato, spot, &[bad_k], r, q, 0.0, OptionType::Call, &cfg),
+            Err(TimeChangedSatoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            try_cos_tclp_price_strip(&nig_cir, spot, &[bad_k], r, q, 0.0, OptionType::Put, &cfg),
+            Err(TimeChangedSatoError::InvalidInput(_))
+        ));
+    }
+
+    // Valid strikes at expiry = 0.0 match exact intrinsic in SIMD and scalar:
+    let strikes = [85.0, 100.0, 115.0];
+    let ots = [OptionType::Call, OptionType::Call, OptionType::Call];
+    let (sato_t0_simd, _) =
+        try_cos_sato_price_strip_simd(&nig_sato, spot, &strikes, &ots, r, q, 0.0, &cfg).unwrap();
+    let sato_t0_scalar =
+        try_cos_sato_price_strip(&nig_sato, spot, &strikes, r, q, 0.0, OptionType::Call, &cfg)
+            .unwrap()
+            .prices;
+    assert_eq!(sato_t0_simd, vec![15.0, 0.0, 0.0]);
+    assert_eq!(sato_t0_scalar, sato_t0_simd);
+
+    // 2. Zero-variance (c2 == 0.0) models succeed with exact discounted forward intrinsic in BOTH SIMD & scalar:
+    let zero_nig = NormalInverseGaussian::pure_jump(15.0, -3.0, 0.0);
+    let zero_sato = SatoProcess::new(zero_nig, 0.65);
+    let zero_tclp = TimeChangedLevy::unleveraged(zero_nig, CirClockParams::new(1.0, 1.8, 1.0, 0.5));
+    let expiry = 1.25;
+    let fwd = spot * ((r - q) * expiry).exp();
+    let df_r = (-r * expiry).exp();
+
+    for opt_type in [OptionType::Call, OptionType::Put] {
+        let ot_slice = vec![opt_type; strikes.len()];
+        let (sato_simd, _) = try_cos_sato_price_strip_simd(
+            &zero_sato, spot, &strikes, &ot_slice, r, q, expiry, &cfg,
+        )
+        .unwrap();
+        let sato_scalar =
+            try_cos_sato_price_strip(&zero_sato, spot, &strikes, r, q, expiry, opt_type, &cfg)
+                .unwrap()
+                .prices;
+        let (tclp_simd, _) = try_cos_tclp_price_strip_simd(
+            &zero_tclp, spot, &strikes, &ot_slice, r, q, expiry, &cfg,
+        )
+        .unwrap();
+        let tclp_scalar =
+            try_cos_tclp_price_strip(&zero_tclp, spot, &strikes, r, q, expiry, opt_type, &cfg)
+                .unwrap()
+                .prices;
+        for (j, &k) in strikes.iter().enumerate() {
+            let expected = df_r
+                * if opt_type.is_call() {
+                    (fwd - k).max(0.0)
+                } else {
+                    (k - fwd).max(0.0)
+                };
+            assert!((sato_simd[j] - expected).abs() < 1e-13);
+            assert!((sato_scalar[j] - expected).abs() < 1e-13);
+            assert!((tclp_simd[j] - expected).abs() < 1e-13);
+            assert!((tclp_scalar[j] - expected).abs() < 1e-13);
+        }
+    }
+
+    // 3. Zero-vol ATM right-vega AD lane preserved through try_cos_levy_certified_price_strip:
+    let k_atm = spot * ((r - q) * expiry).exp();
+    let bsm_zero = BlackScholesLevy {
+        sigma: Dual::<1>::variable(0.0, 0),
+    };
+    let cert_zero = try_cos_levy_certified_price_strip(
+        &bsm_zero,
+        Dual::from_value(spot),
+        &[Dual::from_value(k_atm)],
+        Dual::from_value(r),
+        Dual::from_value(q),
+        Dual::from_value(expiry),
+        OptionType::Call,
+        &cfg,
+    )
+    .unwrap()
+    .prices[0];
+    let exact_right_vega = df_r * fwd * (expiry / std::f64::consts::TAU).sqrt();
+    assert!(
+        cert_zero.val.abs() < 1e-14 && (cert_zero.d[0] - exact_right_vega).abs() < 1e-12,
+        "Zero-vol ATM right-vega dropped: got={}, expected={exact_right_vega}",
+        cert_zero.d[0]
+    );
+
+    // Also verify zero-vol right-vega in Sato(BS, gamma=0.5) & TCLP(BS, v0=theta=1):
+    let sato_bs_zero = SatoProcess::new(bsm_zero, Dual::from_value(0.5));
+    let sato_zero_p = try_cos_sato_price_strip(
+        &sato_bs_zero,
+        Dual::from_value(spot),
+        &[Dual::from_value(k_atm)],
+        Dual::from_value(r),
+        Dual::from_value(q),
+        Dual::from_value(expiry),
+        OptionType::Call,
+        &cfg,
+    )
+    .unwrap()
+    .prices[0];
+    assert!(
+        (sato_zero_p.d[0] - exact_right_vega).abs() < 1e-12,
+        "Sato zero-vol ATM right-vega mismatch: got={}, expected={exact_right_vega}",
+        sato_zero_p.d[0]
+    );
+}
+
+// ============================================================================
+// TEST 11: Active AD Time-Derivative Lanes at T = 0 / t_start = 0 & Cal Guards
+// ============================================================================
+
+#[test]
+fn active_ad_time_derivative_lanes_at_zero_and_calibration_guards() {
+    let (r, q) = (0.04, 0.015);
+    let h = 1e-6;
+
+    // 1. TimeChangedLevy at expiry = Dual::variable(0.0, 0) and Dual2::variable(0.0, 0):
+    let nig_cir_d = TimeChangedLevy::new(
+        NormalInverseGaussian::pure_jump(
+            Dual::<1>::from_value(16.0),
+            Dual::from_value(-3.5),
+            Dual::from_value(0.45),
+        ),
+        CirClockParams::new(
+            Dual::from_value(1.2),
+            Dual::from_value(1.8),
+            Dual::from_value(0.9),
+            Dual::from_value(0.75),
+        ),
+        Dual::from_value(0.12),
+        Dual::from_value(-0.65),
+    );
+    let nig_cir_f = TimeChangedLevy::new(
+        NormalInverseGaussian::pure_jump(16.0, -3.5, 0.45),
+        CirClockParams::new(1.2, 1.8, 0.9, 0.75),
+        0.12,
+        -0.65,
+    );
+
+    // Check log_char_function_shifted at T = 0 in BOTH Branch 1 (standard) and Branch 2 (Re(kstar) < 0):
+    let (lre_0, lim_0) = nig_cir_d
+        .log_char_function_shifted(
+            Dual::from_value(1.7),
+            Dual::from_value(0.4),
+            Dual::from_value(r),
+            Dual::from_value(q),
+            Dual::variable(0.0, 0),
+        )
+        .unwrap();
+    let (lre_h, lim_h) = nig_cir_f
+        .log_char_function_shifted(1.7, 0.4, r, q, h)
+        .unwrap();
+    let (lre_2h, lim_2h) = nig_cir_f
+        .log_char_function_shifted(1.7, 0.4, r, q, 2.0 * h)
+        .unwrap();
+    // 2nd-order one-sided FD (-3 f(0) + 4 f(h) - f(2h)) / (2h):
+    let fd_re = (4.0 * lre_h - lre_2h) / (2.0 * h);
+    let fd_im = (4.0 * lim_h - lim_2h) / (2.0 * h);
+    assert!(lre_0.val == 0.0 && lim_0.val == 0.0);
+    assert!(
+        (lre_0.d[0] - fd_re).abs() < 1e-8 && (lim_0.d[0] - fd_im).abs() < 1e-8,
+        "TCLP log_cf d/dT at T=0 mismatch: got=({}, {}), fd=({fd_re}, {fd_im})",
+        lre_0.d[0],
+        lim_0.d[0]
+    );
+    assert!(lre_0.d[0].abs() > 1e-3 && lim_0.d[0].abs() > 1e-3);
+
+    // Branch 2 (Re(kstar) < 0, |g_+| < 1) at expiry = Dual2::variable(0.0, 0):
+    let heston_b2_d2 = TimeChangedLevy::heston(
+        Dual2::<1>::from_value(0.05),
+        Dual2::from_value(0.4),
+        Dual2::from_value(0.08),
+        Dual2::from_value(0.65),
+        Dual2::from_value(0.85),
+    );
+    let heston_b2_f = TimeChangedLevy::heston(0.05, 0.4, 0.08, 0.65, 0.85);
+    let (b2_re, b2_im) = heston_b2_d2
+        .log_char_function_shifted(
+            Dual2::from_value(0.2),
+            Dual2::from_value(1.0),
+            Dual2::from_value(r),
+            Dual2::from_value(q),
+            Dual2::variable(0.0, 0),
+        )
+        .unwrap();
+    let (b2_re_h, b2_im_h) = heston_b2_f
+        .log_char_function_shifted(0.2, 1.0, r, q, h)
+        .unwrap();
+    let (b2_re_2h, b2_im_2h) = heston_b2_f
+        .log_char_function_shifted(0.2, 1.0, r, q, 2.0 * h)
+        .unwrap();
+    assert!((b2_re.d1[0] - (4.0 * b2_re_h - b2_re_2h) / (2.0 * h)).abs() < 1e-8);
+    assert!((b2_im.d1[0] - (4.0 * b2_im_h - b2_im_2h) / (2.0 * h)).abs() < 1e-8);
+    // 2nd time derivative d^2/dT^2 at T = 0:
+    let h2 = 1e-4;
+    let (b2_re_h2, b2_im_h2) = heston_b2_f
+        .log_char_function_shifted(0.2, 1.0, r, q, h2)
+        .unwrap();
+    let (b2_re_2h2, b2_im_2h2) = heston_b2_f
+        .log_char_function_shifted(0.2, 1.0, r, q, 2.0 * h2)
+        .unwrap();
+    let fd2_re = (b2_re_2h2 - 2.0 * b2_re_h2) / (h2 * h2);
+    let fd2_im = (b2_im_2h2 - 2.0 * b2_im_h2) / (h2 * h2);
+    assert!((b2_re.d2[0][0] - fd2_re).abs() < 1e-5);
+    assert!((b2_im.d2[0][0] - fd2_im).abs() < 1e-5);
+
+    // TCLP cumulants at expiry = Dual::variable(0.0, 0):
+    let (c1_0, c2_0, c3_0, c4_0) = nig_cir_d
+        .cumulants(
+            Dual::from_value(r),
+            Dual::from_value(q),
+            Dual::variable(0.0, 0),
+        )
+        .unwrap();
+    let (c1_h, c2_h, c3_h, c4_h) = nig_cir_f.cumulants(r, q, h).unwrap();
+    let (c1_2h, c2_2h, c3_2h, c4_2h) = nig_cir_f.cumulants(r, q, 2.0 * h).unwrap();
+    for (got, f1, f2) in [
+        (c1_0, c1_h, c1_2h),
+        (c2_0, c2_h, c2_2h),
+        (c3_0, c3_h, c3_2h),
+        (c4_0, c4_h, c4_2h),
+    ] {
+        let fd = (4.0 * f1 - f2) / (2.0 * h);
+        assert!(got.val == 0.0 && (got.d[0] - fd).abs() < 1e-7 * (1.0 + fd.abs()));
+        assert!(got.d[0].abs() > 1e-4);
+    }
+
+    // TCLP forward_start_cf at t_start = Dual::variable(0.0, 0):
+    for spot_prop in [false, true] {
+        let (fs_re, fs_im) = nig_cir_d
+            .forward_start_cf(
+                Dual::from_value(1.5),
+                Dual::from_value(r),
+                Dual::from_value(q),
+                Dual::variable(0.0, 0),
+                Dual::from_value(1.0),
+                spot_prop,
+            )
+            .unwrap();
+        let (f0_r, f0_i) = nig_cir_f
+            .forward_start_cf(1.5, r, q, 0.0, 1.0, spot_prop)
+            .unwrap();
+        let (f1_r, f1_i) = nig_cir_f
+            .forward_start_cf(1.5, r, q, h, 1.0, spot_prop)
+            .unwrap();
+        let (f2_r, f2_i) = nig_cir_f
+            .forward_start_cf(1.5, r, q, 2.0 * h, 1.0, spot_prop)
+            .unwrap();
+        let fd_r = (-3.0 * f0_r + 4.0 * f1_r - f2_r) / (2.0 * h);
+        let fd_i = (-3.0 * f0_i + 4.0 * f1_i - f2_i) / (2.0 * h);
+        assert!((fs_re.d[0] - fd_r).abs() < 1e-7 && (fs_im.d[0] - fd_i).abs() < 1e-7);
+    }
+
+    // 2. SatoProcess active time-derivative lanes at t_end == t_start > 0 and t_start == 0 (gamma = 1):
+    let sato_d = SatoProcess::new(
+        NormalInverseGaussian::pure_jump(
+            Dual::<1>::from_value(15.0),
+            Dual::from_value(-3.2),
+            Dual::from_value(0.45),
+        ),
+        Dual::from_value(0.65),
+    );
+    let sato_f = SatoProcess::new(NormalInverseGaussian::pure_jump(15.0, -3.2, 0.45), 0.65);
+    let (inc_re, inc_im) = sato_d
+        .increment_log_cf(
+            Dual::from_value(2.0),
+            Dual::from_value(r),
+            Dual::from_value(q),
+            Dual::from_value(0.5),
+            Dual::variable(0.5, 0),
+        )
+        .unwrap();
+    let (m_p_r, m_p_i) = sato_f
+        .marginal_log_cf_shifted(2.0, 0.0, r, q, 0.5 + h)
+        .unwrap();
+    let (m_m_r, m_m_i) = sato_f
+        .marginal_log_cf_shifted(2.0, 0.0, r, q, 0.5 - h)
+        .unwrap();
+    assert!(inc_re.val == 0.0 && inc_im.val == 0.0);
+    assert!((inc_re.d[0] - (m_p_r - m_m_r) / (2.0 * h)).abs() < 1e-8);
+    assert!((inc_im.d[0] - (m_p_i - m_m_i) / (2.0 * h)).abs() < 1e-8);
+    assert!(inc_re.d[0].abs() > 1e-3);
+
+    // Sato increment_cumulants at t_start = Dual::variable(0.0, 0) with gamma = 1.0:
+    let sato_g1_d = SatoProcess::new(
+        NormalInverseGaussian::pure_jump(
+            Dual::<1>::from_value(15.0),
+            Dual::from_value(-3.2),
+            Dual::from_value(0.45),
+        ),
+        Dual::from_value(1.0),
+    );
+    let (ic1, _, _, _) = sato_g1_d
+        .increment_cumulants(
+            Dual::from_value(r),
+            Dual::from_value(q),
+            Dual::variable(0.0, 0),
+            Dual::from_value(1.0),
+        )
+        .unwrap();
+    assert!((ic1.d[0] - (-(r - q))).abs() < 1e-12);
+
+    // 3. Calibration guards: adaptive fixed_terms: None, invalid grad_tol/step_tol, and IFT vjp/jvp guards:
+    let spot = 100.0;
+    let expiries = [0.5, 1.0];
+    let strikes_per_slice = vec![vec![90.0, 100.0, 110.0], vec![90.0, 100.0, 110.0]];
+    let true_sato = SatoProcess::new(NormalInverseGaussian::pure_jump(15.0, -3.5, 0.45), 0.65);
+    let adaptive_cos = MomentCertifiedCosConfig {
+        fixed_terms: None,
+        ..MomentCertifiedCosConfig::default()
+    };
+    let slices = build_synthetic_surface_from_prices(
+        spot,
+        &expiries,
+        &strikes_per_slice,
+        r,
+        q,
+        |t, ks, ots| {
+            try_cos_sato_price_strip_simd(&true_sato, spot, ks, ots, r, q, t, &adaptive_cos)
+                .unwrap()
+                .0
+        },
+        None,
+    );
+    let init_family = SatoCalibrationFamily::NigSato(SatoProcess::new(
+        NormalInverseGaussian::pure_jump(13.5, -3.0, 0.40),
+        0.58,
+    ));
+
+    // Invalid grad_tol / step_tol rejected:
+    for (gt, st) in [
+        (f64::NAN, 1e-12),
+        (0.0, 1e-12),
+        (-1e-8, 1e-12),
+        (1e-11, f64::NAN),
+        (1e-11, -1e-12),
+    ] {
+        let bad_cfg = SurfaceCalibrationConfig {
+            cos_config: adaptive_cos,
+            grad_tol: gt,
+            step_tol: st,
+            ..SurfaceCalibrationConfig::default()
+        };
+        assert!(matches!(
+            calibrate_sato_surface_ift(spot, &slices, &init_family, &bad_cfg),
+            Err(TimeChangedSatoError::InvalidInput(_))
+        ));
+    }
+
+    // Adaptive fixed_terms: None succeeds with tight Stage-1/Stage-2 parity:
+    let adaptive_cfg = SurfaceCalibrationConfig {
+        cos_config: adaptive_cos,
+        ..SurfaceCalibrationConfig::default()
+    };
+    let rep = calibrate_sato_surface_ift(spot, &slices, &init_family, &adaptive_cfg).unwrap();
+    assert!(rep.converged && rep.rmse_iv < 1e-7 && rep.grad_norm_inf < 1e-9);
+
+    // IFT vjp / jvp reject non-finite inputs and corrupted operator shapes without panicking:
+    assert!(matches!(
+        rep.ift.vjp(&[1.0, f64::NAN, 0.0, 0.0]),
+        Err(TimeChangedSatoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        rep.ift.jvp(&[f64::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        Err(TimeChangedSatoError::InvalidInput(_))
+    ));
+    let mut bad_hess = rep.ift.clone();
+    bad_hess.hessian_g_theta.pop();
+    assert!(matches!(
+        bad_hess.vjp(&[1.0, 0.0, 0.0, 0.0]),
+        Err(TimeChangedSatoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        bad_hess.jvp(&[0.0; 6]),
+        Err(TimeChangedSatoError::InvalidInput(_))
+    ));
+    let mut bad_jac = rep.ift.clone();
+    bad_jac.jac_f_sigma.push(0.0);
+    assert!(matches!(
+        bad_jac.vjp(&[1.0, 0.0, 0.0, 0.0]),
+        Err(TimeChangedSatoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        bad_jac.jvp(&[0.0; 6]),
+        Err(TimeChangedSatoError::InvalidInput(_))
+    ));
+
+    // 5. Long-maturity Re(d)*T > 37.5 martingale Phi_T(-i), disc == 0 + 0i Dual/Dual2 AD,
+    //    and small-v0 CTMC-PROJ SV arithmetic Asian harmonic floor regression:
+    let long_m = TimeChangedLevy::heston(0.05, 1.0, 0.05, 4.0, 0.75);
+    let (re_m, im_m) = long_m
+        .log_char_function_shifted(0.0, 1.0, 0.03, 0.01, 20.0)
+        .unwrap();
+    assert!((re_m - 0.02 * 20.0).abs() < 1e-12 && im_m.abs() < 1e-12);
+    let (re_sm, im_sm) = long_m
+        .log_char_function_shifted(1e-11, 1.0, 0.03, 0.01, 24.5)
+        .unwrap();
+    assert!(re_sm.is_finite() && im_sm.is_finite());
+
+    let kappa_d2 = Dual2::<1>::variable(0.9375, 0);
+    let disc0_m = TimeChangedLevy::heston(
+        Dual2::<1>::from_f64(0.05),
+        kappa_d2,
+        Dual2::<1>::from_f64(0.05),
+        Dual2::<1>::from_f64(1.0),
+        Dual2::<1>::zero(),
+    );
+    let (re_d0, _) = disc0_m
+        .log_char_function_shifted(
+            Dual2::<1>::zero(),
+            Dual2::<1>::from_f64(1.5625),
+            Dual2::<1>::zero(),
+            Dual2::<1>::zero(),
+            Dual2::<1>::from_f64(2.0),
+        )
+        .unwrap();
+    let eval_disc0 = |k: f64| {
+        TimeChangedLevy::heston(0.05, k, 0.05, 1.0, 0.0)
+            .log_char_function_shifted(0.0, 1.5625, 0.0, 0.0, 2.0)
+            .unwrap()
+            .0
+    };
+    let h_k = 1e-4;
+    let fd_k1 = (eval_disc0(0.9375 + h_k) - eval_disc0(0.9375 - h_k)) / (2.0 * h_k);
+    let fd_k2 = (eval_disc0(0.9375 + h_k) - 2.0 * eval_disc0(0.9375) + eval_disc0(0.9375 - h_k))
+        / (h_k * h_k);
+    assert!(
+        (re_d0.d1[0] - fd_k1).abs() < 1e-7,
+        "disc == 0 Dual2 d1 mismatch: ad={} vs fd={}",
+        re_d0.d1[0],
+        fd_k1
+    );
+    assert!(
+        (re_d0.d2[0][0] - fd_k2).abs() < 1e-5,
+        "disc == 0 Dual2 d2 mismatch: ad={} vs fd={}",
+        re_d0.d2[0][0],
+        fd_k2
+    );
+
+    let small_v0_sv = ql_levy::CtmcSvHestonBatesParams::heston(1.0e-4, 1.8, 0.20, 0.50, -0.65, 21);
+    let asian_spec = ql_levy::ProjAsianSpec {
+        spot: 100.0,
+        strike: 100.0,
+        rate: 0.03,
+        div_yield: 0.01,
+        expiry: 1.0,
+        option_type: OptionType::Call,
+        monitoring_dates: 12,
+        grid_power: 9,
+        include_spot_in_average: false,
+    };
+    let asian_rep =
+        ql_levy::price_ctmc_proj_sv_arithmetic_asian(&small_v0_sv, &asian_spec).unwrap();
+    assert!(asian_rep.price.is_finite() && asian_rep.price > 0.5 && asian_rep.price < 35.0);
+}

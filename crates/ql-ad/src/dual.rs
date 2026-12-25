@@ -218,306 +218,221 @@ fn simd_lanes_in_division_box<const L: usize>(v: Simd<f64, L>) -> Mask<i64, L> {
         & ax.simd_le(Simd::splat(DIVISION_UPPER))
 }
 
-#[inline(always)]
-fn dual_lanes_in_division_box<const N: usize>(d: &[f64; N]) -> bool {
-    let mut i = 0;
-    let mut ok = true;
-    if N >= 4 {
-        let mut m4 = Mask::splat(true);
-        while i + 4 <= N {
-            m4 &= simd_lanes_in_division_box(Simd::<f64, 4>::from_slice(&d[i..i + 4]));
+macro_rules! simd_map_lanes {
+    (
+        $n:ident,
+        $dst:expr,
+        splats: [$($sp:ident = $sp_val:expr),* $(,)?],
+        loads: [$($ld:ident = $ld_src:expr),+ $(,)?],
+        $body:expr
+    ) => {{
+        let mut i = 0;
+        if $n >= 8 {
+            $(let $sp = Simd::<f64, 8>::splat($sp_val);)*
+            while i + 8 <= $n {
+                $(let $ld = Simd::<f64, 8>::from_slice(&$ld_src[i..i + 8]);)*
+                let res = $body;
+                res.copy_to_slice(&mut $dst[i..i + 8]);
+                i += 8;
+            }
+        }
+        if i + 4 <= $n {
+            $(let $sp = Simd::<f64, 4>::splat($sp_val);)*
+            $(let $ld = Simd::<f64, 4>::from_slice(&$ld_src[i..i + 4]);)*
+            let res = $body;
+            res.copy_to_slice(&mut $dst[i..i + 4]);
             i += 4;
         }
-        ok &= m4.all();
-    }
-    if i + 2 <= N {
-        ok &= simd_lanes_in_division_box(Simd::<f64, 2>::from_slice(&d[i..i + 2])).all();
-        i += 2;
-    }
-    if i < N {
-        ok &= lane_in_division_box(d[i]);
-    }
-    ok
+        if i + 2 <= $n {
+            $(let $sp = Simd::<f64, 2>::splat($sp_val);)*
+            $(let $ld = Simd::<f64, 2>::from_slice(&$ld_src[i..i + 2]);)*
+            let res = $body;
+            res.copy_to_slice(&mut $dst[i..i + 2]);
+            i += 2;
+        }
+        if i < $n {
+            $(let $sp = $sp_val;)*
+            $(let $ld = $ld_src[i];)*
+            $dst[i] = $body;
+        }
+    }};
+}
+
+macro_rules! simd_mask_reduce {
+    (@reduce $init:expr, $op:tt, $method:ident, $n:ident,
+        splats: [$($sp:ident = $sp_val:expr),* $(,)?],
+        loads: [$($ld:ident = $ld_src:expr),+ $(,)?],
+        simd: $simd_mask:expr,
+        scalar: $scalar_pred:expr
+    ) => {{
+        let mut i = 0;
+        let mut acc = $init;
+        if $n >= 4 {
+            $(let $sp = Simd::<f64, 4>::splat($sp_val);)*
+            let mut m4 = Mask::splat($init);
+            while i + 4 <= $n {
+                $(let $ld = Simd::<f64, 4>::from_slice(&$ld_src[i..i + 4]);)*
+                m4 $op $simd_mask;
+                i += 4;
+            }
+            acc $op m4.$method();
+        }
+        if i + 2 <= $n {
+            $(let $sp = Simd::<f64, 2>::splat($sp_val);)*
+            $(let $ld = Simd::<f64, 2>::from_slice(&$ld_src[i..i + 2]);)*
+            let m2 = $simd_mask;
+            acc $op m2.$method();
+            i += 2;
+        }
+        if i < $n {
+            $(let $sp = $sp_val;)*
+            $(let $ld = $ld_src[i];)*
+            acc $op $scalar_pred;
+        }
+        acc
+    }};
+    (all, $($rest:tt)*) => {
+        simd_mask_reduce!(@reduce true, &=, all, $($rest)*)
+    };
+    (any, $($rest:tt)*) => {
+        simd_mask_reduce!(@reduce false, |=, any, $($rest)*)
+    };
+    (
+        checked,
+        $n:ident,
+        init: $init_ok:expr,
+        splats: [$($sp:ident = $sp_val:expr),* $(,)?],
+        loads: [$($ld:ident = $ld_src:expr),+ $(,)?],
+        value: |$res:ident| $val_expr:expr,
+        simd: $simd_mask:expr,
+        scalar: $scalar_pred:expr
+    ) => {{
+        let mut out = [0.0; $n];
+        let mut i = 0;
+        let mut ok = $init_ok;
+        if $n >= 4 {
+            $(let $sp = Simd::<f64, 4>::splat($sp_val);)*
+            let mut m4 = Mask::splat(true);
+            while i + 4 <= $n {
+                $(let $ld = Simd::<f64, 4>::from_slice(&$ld_src[i..i + 4]);)*
+                let $res = $val_expr;
+                m4 &= $simd_mask;
+                $res.copy_to_slice(&mut out[i..i + 4]);
+                i += 4;
+            }
+            ok &= m4.all();
+        }
+        if i + 2 <= $n {
+            $(let $sp = Simd::<f64, 2>::splat($sp_val);)*
+            $(let $ld = Simd::<f64, 2>::from_slice(&$ld_src[i..i + 2]);)*
+            let $res = $val_expr;
+            let m2 = $simd_mask;
+            ok &= m2.all();
+            $res.copy_to_slice(&mut out[i..i + 2]);
+            i += 2;
+        }
+        if i < $n {
+            $(let $sp = $sp_val;)*
+            $(let $ld = $ld_src[i];)*
+            let $res = $val_expr;
+            ok &= $scalar_pred;
+            out[i] = $res;
+        }
+        ok.then_some(out)
+    }};
+}
+
+#[inline(always)]
+fn dual_lanes_in_division_box<const N: usize>(d: &[f64; N]) -> bool {
+    simd_mask_reduce!(
+        all,
+        N,
+        splats: [],
+        loads: [vd = d],
+        simd: simd_lanes_in_division_box(vd),
+        scalar: lane_in_division_box(vd)
+    )
 }
 
 #[inline(always)]
 fn simd_all_finite<const N: usize>(d: &[f64; N]) -> bool {
-    let mut i = 0;
-    let mut ok = true;
-    if N >= 4 {
-        let inf4 = Simd::<f64, 4>::splat(f64::INFINITY);
-        let mut m4 = Mask::splat(true);
-        while i + 4 <= N {
-            m4 &= Simd::<f64, 4>::from_slice(&d[i..i + 4]).abs().simd_lt(inf4);
-            i += 4;
-        }
-        ok &= m4.all();
-    }
-    if i + 2 <= N {
-        let inf2 = Simd::<f64, 2>::splat(f64::INFINITY);
-        ok &= Simd::<f64, 2>::from_slice(&d[i..i + 2])
-            .abs()
-            .simd_lt(inf2)
-            .all();
-        i += 2;
-    }
-    if i < N {
-        ok &= is_finite_fp(d[i]);
-    }
-    ok
+    simd_mask_reduce!(
+        all,
+        N,
+        splats: [inf = f64::INFINITY],
+        loads: [vd = d],
+        simd: vd.abs().simd_lt(inf),
+        scalar: vd.abs() < inf
+    )
 }
 
 #[inline(always)]
 fn simd_any_nonzero<const N: usize>(d: &[f64; N]) -> bool {
-    let mut i = 0;
-    let mut any = false;
-    if N >= 4 {
-        let z4 = Simd::<f64, 4>::splat(0.0);
-        let mut m4 = Mask::splat(false);
-        while i + 4 <= N {
-            m4 |= Simd::<f64, 4>::from_slice(&d[i..i + 4]).simd_ne(z4);
-            i += 4;
-        }
-        any |= m4.any();
-    }
-    if i + 2 <= N {
-        any |= Simd::<f64, 2>::from_slice(&d[i..i + 2])
-            .simd_ne(Simd::splat(0.0))
-            .any();
-        i += 2;
-    }
-    if i < N {
-        any |= d[i] != 0.0;
-    }
-    any
+    simd_mask_reduce!(
+        any,
+        N,
+        splats: [z = 0.0],
+        loads: [vd = d],
+        simd: vd.simd_ne(z),
+        scalar: vd != z
+    )
 }
 
 #[inline(always)]
 fn simd_add<const N: usize>(a: &[f64; N], b: &[f64; N]) -> [f64; N] {
     let mut out = [0.0; N];
-    let mut i = 0;
-    while i + 8 <= N {
-        let va = Simd::<f64, 8>::from_slice(&a[i..i + 8]);
-        let vb = Simd::<f64, 8>::from_slice(&b[i..i + 8]);
-        (va + vb).copy_to_slice(&mut out[i..i + 8]);
-        i += 8;
-    }
-    if i + 4 <= N {
-        let va = Simd::<f64, 4>::from_slice(&a[i..i + 4]);
-        let vb = Simd::<f64, 4>::from_slice(&b[i..i + 4]);
-        (va + vb).copy_to_slice(&mut out[i..i + 4]);
-        i += 4;
-    }
-    if i + 2 <= N {
-        let va = Simd::<f64, 2>::from_slice(&a[i..i + 2]);
-        let vb = Simd::<f64, 2>::from_slice(&b[i..i + 2]);
-        (va + vb).copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        out[i] = a[i] + b[i];
-    }
+    simd_map_lanes!(N, out, splats: [], loads: [va = a, vb = b], va + vb);
     out
 }
 
 #[inline(always)]
 fn simd_add_assign<const N: usize>(a: &mut [f64; N], b: &[f64; N]) {
-    let mut i = 0;
-    while i + 8 <= N {
-        let va = Simd::<f64, 8>::from_slice(&a[i..i + 8]);
-        let vb = Simd::<f64, 8>::from_slice(&b[i..i + 8]);
-        (va + vb).copy_to_slice(&mut a[i..i + 8]);
-        i += 8;
-    }
-    if i + 4 <= N {
-        let va = Simd::<f64, 4>::from_slice(&a[i..i + 4]);
-        let vb = Simd::<f64, 4>::from_slice(&b[i..i + 4]);
-        (va + vb).copy_to_slice(&mut a[i..i + 4]);
-        i += 4;
-    }
-    if i + 2 <= N {
-        let va = Simd::<f64, 2>::from_slice(&a[i..i + 2]);
-        let vb = Simd::<f64, 2>::from_slice(&b[i..i + 2]);
-        (va + vb).copy_to_slice(&mut a[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        a[i] += b[i];
-    }
+    simd_map_lanes!(N, a, splats: [], loads: [va = a, vb = b], va + vb);
 }
 
 #[inline(always)]
 fn simd_sub<const N: usize>(a: &[f64; N], b: &[f64; N]) -> [f64; N] {
     let mut out = [0.0; N];
-    let mut i = 0;
-    while i + 8 <= N {
-        let va = Simd::<f64, 8>::from_slice(&a[i..i + 8]);
-        let vb = Simd::<f64, 8>::from_slice(&b[i..i + 8]);
-        (va - vb).copy_to_slice(&mut out[i..i + 8]);
-        i += 8;
-    }
-    if i + 4 <= N {
-        let va = Simd::<f64, 4>::from_slice(&a[i..i + 4]);
-        let vb = Simd::<f64, 4>::from_slice(&b[i..i + 4]);
-        (va - vb).copy_to_slice(&mut out[i..i + 4]);
-        i += 4;
-    }
-    if i + 2 <= N {
-        let va = Simd::<f64, 2>::from_slice(&a[i..i + 2]);
-        let vb = Simd::<f64, 2>::from_slice(&b[i..i + 2]);
-        (va - vb).copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        out[i] = a[i] - b[i];
-    }
+    simd_map_lanes!(N, out, splats: [], loads: [va = a, vb = b], va - vb);
     out
 }
 
 #[inline(always)]
 fn simd_sub_assign<const N: usize>(a: &mut [f64; N], b: &[f64; N]) {
-    let mut i = 0;
-    while i + 8 <= N {
-        let va = Simd::<f64, 8>::from_slice(&a[i..i + 8]);
-        let vb = Simd::<f64, 8>::from_slice(&b[i..i + 8]);
-        (va - vb).copy_to_slice(&mut a[i..i + 8]);
-        i += 8;
-    }
-    if i + 4 <= N {
-        let va = Simd::<f64, 4>::from_slice(&a[i..i + 4]);
-        let vb = Simd::<f64, 4>::from_slice(&b[i..i + 4]);
-        (va - vb).copy_to_slice(&mut a[i..i + 4]);
-        i += 4;
-    }
-    if i + 2 <= N {
-        let va = Simd::<f64, 2>::from_slice(&a[i..i + 2]);
-        let vb = Simd::<f64, 2>::from_slice(&b[i..i + 2]);
-        (va - vb).copy_to_slice(&mut a[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        a[i] -= b[i];
-    }
+    simd_map_lanes!(N, a, splats: [], loads: [va = a, vb = b], va - vb);
 }
 
 #[inline(always)]
 fn simd_neg<const N: usize>(a: &[f64; N]) -> [f64; N] {
     let mut out = [0.0; N];
-    let mut i = 0;
-    while i + 8 <= N {
-        (-Simd::<f64, 8>::from_slice(&a[i..i + 8])).copy_to_slice(&mut out[i..i + 8]);
-        i += 8;
-    }
-    if i + 4 <= N {
-        (-Simd::<f64, 4>::from_slice(&a[i..i + 4])).copy_to_slice(&mut out[i..i + 4]);
-        i += 4;
-    }
-    if i + 2 <= N {
-        (-Simd::<f64, 2>::from_slice(&a[i..i + 2])).copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        out[i] = -a[i];
-    }
+    simd_map_lanes!(N, out, splats: [], loads: [va = a], -va);
     out
 }
 
 #[inline(always)]
 fn simd_scale_finite<const N: usize>(a: &[f64; N], s: f64) -> [f64; N] {
     let mut out = [0.0; N];
-    let mut i = 0;
-    if N >= 8 {
-        let vs = Simd::<f64, 8>::splat(s);
-        let z = Simd::<f64, 8>::splat(0.0);
-        while i + 8 <= N {
-            (Simd::<f64, 8>::from_slice(&a[i..i + 8]) * vs + z).copy_to_slice(&mut out[i..i + 8]);
-            i += 8;
-        }
-    }
-    if i + 4 <= N {
-        let vs = Simd::<f64, 4>::splat(s);
-        let z = Simd::<f64, 4>::splat(0.0);
-        (Simd::<f64, 4>::from_slice(&a[i..i + 4]) * vs + z).copy_to_slice(&mut out[i..i + 4]);
-        i += 4;
-    }
-    if i + 2 <= N {
-        let vs = Simd::<f64, 2>::splat(s);
-        let z = Simd::<f64, 2>::splat(0.0);
-        (Simd::<f64, 2>::from_slice(&a[i..i + 2]) * vs + z).copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        out[i] = (a[i] * s) + 0.0;
-    }
+    simd_map_lanes!(N, out, splats: [vs = s, z = 0.0], loads: [va = a], va * vs + z);
     out
 }
 
 #[inline(always)]
 fn simd_div_scalar_add_zero<const N: usize>(a: &[f64; N], u: f64) -> [f64; N] {
     let mut out = [0.0; N];
-    let mut i = 0;
-    if N >= 8 {
-        let vu = Simd::<f64, 8>::splat(u);
-        let z = Simd::<f64, 8>::splat(0.0);
-        while i + 8 <= N {
-            (Simd::<f64, 8>::from_slice(&a[i..i + 8]) / vu + z).copy_to_slice(&mut out[i..i + 8]);
-            i += 8;
-        }
-    }
-    if i + 4 <= N {
-        let vu = Simd::<f64, 4>::splat(u);
-        let z = Simd::<f64, 4>::splat(0.0);
-        (Simd::<f64, 4>::from_slice(&a[i..i + 4]) / vu + z).copy_to_slice(&mut out[i..i + 4]);
-        i += 4;
-    }
-    if i + 2 <= N {
-        let vu = Simd::<f64, 2>::splat(u);
-        let z = Simd::<f64, 2>::splat(0.0);
-        (Simd::<f64, 2>::from_slice(&a[i..i + 2]) / vu + z).copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        out[i] = (a[i] / u) + 0.0;
-    }
+    simd_map_lanes!(N, out, splats: [vu = u, z = 0.0], loads: [va = a], va / vu + z);
     out
 }
 
 #[inline(always)]
 fn simd_bilinear_finite<const N: usize>(dx: &[f64; N], a: f64, dy: &[f64; N], b: f64) -> [f64; N] {
     let mut out = [0.0; N];
-    let mut i = 0;
-    if N >= 8 {
-        let va = Simd::<f64, 8>::splat(a);
-        let vb = Simd::<f64, 8>::splat(b);
-        let z = Simd::<f64, 8>::splat(0.0);
-        while i + 8 <= N {
-            let vdx = Simd::<f64, 8>::from_slice(&dx[i..i + 8]);
-            let vdy = Simd::<f64, 8>::from_slice(&dy[i..i + 8]);
-            ((vdx * va + vb * vdy) + z).copy_to_slice(&mut out[i..i + 8]);
-            i += 8;
-        }
-    }
-    if i + 4 <= N {
-        let va = Simd::<f64, 4>::splat(a);
-        let vb = Simd::<f64, 4>::splat(b);
-        let z = Simd::<f64, 4>::splat(0.0);
-        let vdx = Simd::<f64, 4>::from_slice(&dx[i..i + 4]);
-        let vdy = Simd::<f64, 4>::from_slice(&dy[i..i + 4]);
-        ((vdx * va + vb * vdy) + z).copy_to_slice(&mut out[i..i + 4]);
-        i += 4;
-    }
-    if i + 2 <= N {
-        let va = Simd::<f64, 2>::splat(a);
-        let vb = Simd::<f64, 2>::splat(b);
-        let z = Simd::<f64, 2>::splat(0.0);
-        let vdx = Simd::<f64, 2>::from_slice(&dx[i..i + 2]);
-        let vdy = Simd::<f64, 2>::from_slice(&dy[i..i + 2]);
-        ((vdx * va + vb * vdy) + z).copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        out[i] = (dx[i] * a + b * dy[i]) + 0.0;
-    }
+    simd_map_lanes!(
+        N,
+        out,
+        splats: [va = a, vb = b, z = 0.0],
+        loads: [vdx = dx, vdy = dy],
+        (vdx * va + vb * vdy) + z
+    );
     out
 }
 
@@ -527,34 +442,16 @@ fn simd_scale_in_division_box<const N: usize>(
     s: f64,
     scalars_ok: bool,
 ) -> Option<[f64; N]> {
-    let mut out = [0.0; N];
-    let mut i = 0;
-    let mut ok = scalars_ok;
-    if N >= 4 {
-        let vs = Simd::<f64, 4>::splat(s);
-        let z = Simd::<f64, 4>::splat(0.0);
-        let mut m4 = Mask::splat(true);
-        while i + 4 <= N {
-            let vd = Simd::<f64, 4>::from_slice(&d[i..i + 4]);
-            m4 &= simd_lanes_in_division_box(vd);
-            (vd * vs + z).copy_to_slice(&mut out[i..i + 4]);
-            i += 4;
-        }
-        ok &= m4.all();
-    }
-    if i + 2 <= N {
-        let vs = Simd::<f64, 2>::splat(s);
-        let z = Simd::<f64, 2>::splat(0.0);
-        let vd = Simd::<f64, 2>::from_slice(&d[i..i + 2]);
-        ok &= simd_lanes_in_division_box(vd).all();
-        (vd * vs + z).copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        ok &= lane_in_division_box(d[i]);
-        out[i] = (d[i] * s) + 0.0;
-    }
-    ok.then_some(out)
+    simd_mask_reduce!(
+        checked,
+        N,
+        init: scalars_ok,
+        splats: [vs = s, z = 0.0],
+        loads: [vd = d],
+        value: |res| vd * vs + z,
+        simd: simd_lanes_in_division_box(vd),
+        scalar: lane_in_division_box(vd)
+    )
 }
 
 #[inline(always)]
@@ -566,38 +463,16 @@ fn simd_div_fast_box<const N: usize>(
     inv_b: f64,
     scalars_ok: bool,
 ) -> Option<[f64; N]> {
-    let mut out = [0.0; N];
-    let mut i = 0;
-    let mut ok = scalars_ok;
-    if N >= 4 {
-        let vav = Simd::<f64, 4>::splat(av);
-        let vbv = Simd::<f64, 4>::splat(bv);
-        let vinv = Simd::<f64, 4>::splat(inv_b);
-        let mut m4 = Mask::splat(true);
-        while i + 4 <= N {
-            let vad = Simd::<f64, 4>::from_slice(&ad[i..i + 4]);
-            let vbd = Simd::<f64, 4>::from_slice(&bd[i..i + 4]);
-            m4 &= simd_lanes_in_division_box(vad) & simd_lanes_in_division_box(vbd);
-            (((vad * vbv - vav * vbd) * vinv) * vinv).copy_to_slice(&mut out[i..i + 4]);
-            i += 4;
-        }
-        ok &= m4.all();
-    }
-    if i + 2 <= N {
-        let vav = Simd::<f64, 2>::splat(av);
-        let vbv = Simd::<f64, 2>::splat(bv);
-        let vinv = Simd::<f64, 2>::splat(inv_b);
-        let vad = Simd::<f64, 2>::from_slice(&ad[i..i + 2]);
-        let vbd = Simd::<f64, 2>::from_slice(&bd[i..i + 2]);
-        ok &= (simd_lanes_in_division_box(vad) & simd_lanes_in_division_box(vbd)).all();
-        (((vad * vbv - vav * vbd) * vinv) * vinv).copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        ok &= lane_in_division_box(ad[i]) & lane_in_division_box(bd[i]);
-        out[i] = ((ad[i] * bv - av * bd[i]) * inv_b) * inv_b;
-    }
-    ok.then_some(out)
+    simd_mask_reduce!(
+        checked,
+        N,
+        init: scalars_ok,
+        splats: [vav = av, vbv = bv, vinv = inv_b],
+        loads: [vad = ad, vbd = bd],
+        value: |res| ((vad * vbv - vav * vbd) * vinv) * vinv,
+        simd: simd_lanes_in_division_box(vad) & simd_lanes_in_division_box(vbd),
+        scalar: lane_in_division_box(vad) & lane_in_division_box(vbd)
+    )
 }
 
 #[inline(always)]
@@ -609,45 +484,16 @@ fn simd_mul_add_finite<const N: usize>(
     bd: &[f64; N],
     scalars_ok: bool,
 ) -> Option<[f64; N]> {
-    let mut out = [0.0; N];
-    let mut i = 0;
-    let mut ok = scalars_ok;
-    if N >= 4 {
-        let vxv = Simd::<f64, 4>::splat(xv);
-        let vav = Simd::<f64, 4>::splat(av);
-        let z = Simd::<f64, 4>::splat(0.0);
-        let inf = Simd::<f64, 4>::splat(f64::INFINITY);
-        let mut m4 = Mask::splat(true);
-        while i + 4 <= N {
-            let vxd = Simd::<f64, 4>::from_slice(&xd[i..i + 4]);
-            let vad = Simd::<f64, 4>::from_slice(&ad[i..i + 4]);
-            let vbd = Simd::<f64, 4>::from_slice(&bd[i..i + 4]);
-            let res = ((vxd * vav + vxv * vad) + z) + vbd;
-            m4 &= res.abs().simd_lt(inf);
-            res.copy_to_slice(&mut out[i..i + 4]);
-            i += 4;
-        }
-        ok &= m4.all();
-    }
-    if i + 2 <= N {
-        let vxv = Simd::<f64, 2>::splat(xv);
-        let vav = Simd::<f64, 2>::splat(av);
-        let z = Simd::<f64, 2>::splat(0.0);
-        let inf = Simd::<f64, 2>::splat(f64::INFINITY);
-        let vxd = Simd::<f64, 2>::from_slice(&xd[i..i + 2]);
-        let vad = Simd::<f64, 2>::from_slice(&ad[i..i + 2]);
-        let vbd = Simd::<f64, 2>::from_slice(&bd[i..i + 2]);
-        let res = ((vxd * vav + vxv * vad) + z) + vbd;
-        ok &= res.abs().simd_lt(inf).all();
-        res.copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        let res = ((xd[i] * av + xv * ad[i]) + 0.0) + bd[i];
-        ok &= is_finite_fp(res);
-        out[i] = res;
-    }
-    ok.then_some(out)
+    simd_mask_reduce!(
+        checked,
+        N,
+        init: scalars_ok,
+        splats: [vxv = xv, vav = av, z = 0.0, inf = f64::INFINITY],
+        loads: [vxd = xd, vad = ad, vbd = bd],
+        value: |res| ((vxd * vav + vxv * vad) + z) + vbd,
+        simd: res.abs().simd_lt(inf),
+        scalar: res.abs() < inf
+    )
 }
 
 #[inline(always)]
@@ -658,39 +504,13 @@ fn simd_dual2_ln_row<const N: usize>(
     d1: &[f64; N],
 ) -> [f64; N] {
     let mut out = [0.0; N];
-    let mut i = 0;
-    if N >= 8 {
-        let vu = Simd::<f64, 8>::splat(u);
-        let vd1_i = Simd::<f64, 8>::splat(d1_i);
-        let z = Simd::<f64, 8>::splat(0.0);
-        while i + 8 <= N {
-            let first = Simd::<f64, 8>::from_slice(&d2_row[i..i + 8]) / vu;
-            let second = vd1_i * Simd::<f64, 8>::from_slice(&d1[i..i + 8]);
-            ((first - second) + z).copy_to_slice(&mut out[i..i + 8]);
-            i += 8;
-        }
-    }
-    if i + 4 <= N {
-        let vu = Simd::<f64, 4>::splat(u);
-        let vd1_i = Simd::<f64, 4>::splat(d1_i);
-        let z = Simd::<f64, 4>::splat(0.0);
-        let first = Simd::<f64, 4>::from_slice(&d2_row[i..i + 4]) / vu;
-        let second = vd1_i * Simd::<f64, 4>::from_slice(&d1[i..i + 4]);
-        ((first - second) + z).copy_to_slice(&mut out[i..i + 4]);
-        i += 4;
-    }
-    if i + 2 <= N {
-        let vu = Simd::<f64, 2>::splat(u);
-        let vd1_i = Simd::<f64, 2>::splat(d1_i);
-        let z = Simd::<f64, 2>::splat(0.0);
-        let first = Simd::<f64, 2>::from_slice(&d2_row[i..i + 2]) / vu;
-        let second = vd1_i * Simd::<f64, 2>::from_slice(&d1[i..i + 2]);
-        ((first - second) + z).copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        out[i] = ((d2_row[i] / u) - d1_i * d1[i]) + 0.0;
-    }
+    simd_map_lanes!(
+        N,
+        out,
+        splats: [vu = u, vd1_i = d1_i, z = 0.0],
+        loads: [vd2 = d2_row, vd1 = d1],
+        ((vd2 / vu) - vd1_i * vd1) + z
+    );
     out
 }
 
@@ -703,51 +523,13 @@ fn simd_dual2_mul_row_finite<const N: usize>(
     [ov, sd1_i, od1_i, sv]: [f64; 4],
 ) -> [f64; N] {
     let mut out = [0.0; N];
-    let mut i = 0;
-    if N >= 8 {
-        let vov = Simd::<f64, 8>::splat(ov);
-        let vsd1_i = Simd::<f64, 8>::splat(sd1_i);
-        let vod1_i = Simd::<f64, 8>::splat(od1_i);
-        let vsv = Simd::<f64, 8>::splat(sv);
-        let z = Simd::<f64, 8>::splat(0.0);
-        while i + 8 <= N {
-            let a = Simd::<f64, 8>::from_slice(&sd2_row[i..i + 8]) * vov;
-            let b = vsd1_i * Simd::<f64, 8>::from_slice(&od1[i..i + 8]);
-            let c = Simd::<f64, 8>::from_slice(&sd1[i..i + 8]) * vod1_i;
-            let d = vsv * Simd::<f64, 8>::from_slice(&od2_row[i..i + 8]);
-            (((a + b) + c) + d + z).copy_to_slice(&mut out[i..i + 8]);
-            i += 8;
-        }
-    }
-    if i + 4 <= N {
-        let vov = Simd::<f64, 4>::splat(ov);
-        let vsd1_i = Simd::<f64, 4>::splat(sd1_i);
-        let vod1_i = Simd::<f64, 4>::splat(od1_i);
-        let vsv = Simd::<f64, 4>::splat(sv);
-        let z = Simd::<f64, 4>::splat(0.0);
-        let a = Simd::<f64, 4>::from_slice(&sd2_row[i..i + 4]) * vov;
-        let b = vsd1_i * Simd::<f64, 4>::from_slice(&od1[i..i + 4]);
-        let c = Simd::<f64, 4>::from_slice(&sd1[i..i + 4]) * vod1_i;
-        let d = vsv * Simd::<f64, 4>::from_slice(&od2_row[i..i + 4]);
-        (((a + b) + c) + d + z).copy_to_slice(&mut out[i..i + 4]);
-        i += 4;
-    }
-    if i + 2 <= N {
-        let vov = Simd::<f64, 2>::splat(ov);
-        let vsd1_i = Simd::<f64, 2>::splat(sd1_i);
-        let vod1_i = Simd::<f64, 2>::splat(od1_i);
-        let vsv = Simd::<f64, 2>::splat(sv);
-        let z = Simd::<f64, 2>::splat(0.0);
-        let a = Simd::<f64, 2>::from_slice(&sd2_row[i..i + 2]) * vov;
-        let b = vsd1_i * Simd::<f64, 2>::from_slice(&od1[i..i + 2]);
-        let c = Simd::<f64, 2>::from_slice(&sd1[i..i + 2]) * vod1_i;
-        let d = vsv * Simd::<f64, 2>::from_slice(&od2_row[i..i + 2]);
-        (((a + b) + c) + d + z).copy_to_slice(&mut out[i..i + 2]);
-        i += 2;
-    }
-    if i < N {
-        out[i] = (((sd2_row[i] * ov + sd1_i * od1[i]) + sd1[i] * od1_i) + sv * od2_row[i]) + 0.0;
-    }
+    simd_map_lanes!(
+        N,
+        out,
+        splats: [vov = ov, vsd1_i = sd1_i, vod1_i = od1_i, vsv = sv, z = 0.0],
+        loads: [vsd2 = sd2_row, vod1 = od1, vsd1 = sd1, vod2 = od2_row],
+        (((vsd2 * vov + vsd1_i * vod1) + vsd1 * vod1_i) + vsv * vod2) + z
+    );
     out
 }
 
@@ -1799,7 +1581,11 @@ fn dual2_unary_slow<const N: usize>(x: Dual2<N>, g: f64, g1: f64, g2: f64) -> Du
     let mut d1 = [0.0; N];
     let mut d2 = [[0.0; N]; N];
     for i in 0..N {
-        d1[i] = if x.d1[i] == 0.0 { 0.0 } else { g1 * x.d1[i] };
+        d1[i] = if x.d1[i] == 0.0 {
+            0.0
+        } else {
+            (g1 * x.d1[i]) + 0.0
+        };
         for j in 0..N {
             let first = if x.d2[i][j] == 0.0 {
                 0.0
@@ -1811,7 +1597,7 @@ fn dual2_unary_slow<const N: usize>(x: Dual2<N>, g: f64, g1: f64, g2: f64) -> Du
             } else {
                 g2 * x.d1[i] * x.d1[j]
             };
-            d2[i][j] = first + second;
+            d2[i][j] = (first + second) + 0.0;
         }
     }
     Dual2 { val: g, d1, d2 }
@@ -1825,7 +1611,7 @@ fn dual2_mul_slow<const N: usize>(a: Dual2<N>, b: Dual2<N>) -> Dual2<N> {
     for i in 0..N {
         let lhs = if a.d1[i] == 0.0 { 0.0 } else { a.d1[i] * b.val };
         let rhs = if b.d1[i] == 0.0 { 0.0 } else { a.val * b.d1[i] };
-        d1[i] = lhs + rhs;
+        d1[i] = (lhs + rhs) + 0.0;
         for j in 0..N {
             let t0 = if a.d2[i][j] == 0.0 {
                 0.0
@@ -1847,7 +1633,7 @@ fn dual2_mul_slow<const N: usize>(a: Dual2<N>, b: Dual2<N>) -> Dual2<N> {
             } else {
                 a.val * b.d2[i][j]
             };
-            d2[i][j] = t0 + t1 + t2 + t3;
+            d2[i][j] = (t0 + t1 + t2 + t3) + 0.0;
         }
     }
     Dual2 {
@@ -2024,7 +1810,6 @@ fn dual2_division_slow<const N: usize>(a: Dual2<N>, b: Dual2<N>) -> Dual2<N> {
 
     let inv_b = 1.0 / b.val;
     let inv_b2 = inv_b * inv_b;
-    let _inv_b3 = inv_b2 * inv_b;
     let reciprocal = b.unary(inv_b, -inv_b2, 2.0 * inv_b2 * inv_b);
     let mut needs_scaled = !inv_b.is_finite()
         || product_lost_scale(inv_b, inv_b)
@@ -2113,7 +1898,6 @@ impl<const N: usize> Div for Dual2<N> {
         if dual2_division_in_fast_box(&self, &o) {
             let inv_b = 1.0 / o.val;
             let inv_b2 = inv_b * inv_b;
-            let _inv_b3 = inv_b2 * inv_b;
             return self * o.unary(inv_b, -inv_b2, 2.0 * inv_b2 * inv_b);
         }
         dual2_division_slow(self, o)

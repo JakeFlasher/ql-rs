@@ -1,7 +1,7 @@
 //! Bit-exact and IEEE-754 edge-case parity tests for portable-SIMD `Dual<N>` and `Dual2<N>`.
 //!
 //! Verifies every SIMD chunk path (`N = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 32` for `Dual<N>`
-//! and `N = 1, 2, 3, 4, 5, 6, 8` for `Dual2<N>`) against scalar `Dual<1>` / `Dual2` references
+//! and `N = 0, 1, 2, 3, 4, 5, 6, 8` for `Dual2<N>`) against scalar `Dual<1>` / `Dual2` references
 //! across normal, subnormal, division-box boundary, signed-zero, huge-overflow, and `NaN`/`Inf`
 //! inputs.
 
@@ -507,11 +507,23 @@ fn dual_simd_parity_across_all_chunk_shapes() {
     check_dual_arithmetic_and_predicates::<32>();
 }
 
+fn ref_norm_cdf(x: f64) -> f64 {
+    0.5 * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
+}
+
+fn ref_norm_pdf(x: f64) -> f64 {
+    (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
+}
+
 fn scalar_ref_dual2_unary<const N: usize>(x: Dual2<N>, g: f64, g1: f64, g2: f64) -> Dual2<N> {
     let mut d1 = [0.0; N];
     let mut d2 = [[0.0; N]; N];
     for i in 0..N {
-        d1[i] = if x.d1[i] == 0.0 { 0.0 } else { g1 * x.d1[i] };
+        d1[i] = if x.d1[i] == 0.0 {
+            0.0
+        } else {
+            (g1 * x.d1[i]) + 0.0
+        };
         for j in 0..N {
             let first = if x.d2[i][j] == 0.0 {
                 0.0
@@ -523,7 +535,7 @@ fn scalar_ref_dual2_unary<const N: usize>(x: Dual2<N>, g: f64, g1: f64, g2: f64)
             } else {
                 g2 * x.d1[i] * x.d1[j]
             };
-            d2[i][j] = first + second;
+            d2[i][j] = (first + second) + 0.0;
         }
     }
     Dual2 { val: g, d1, d2 }
@@ -535,7 +547,7 @@ fn scalar_ref_dual2_mul<const N: usize>(a: Dual2<N>, b: Dual2<N>) -> Dual2<N> {
     for i in 0..N {
         let lhs = if a.d1[i] == 0.0 { 0.0 } else { a.d1[i] * b.val };
         let rhs = if b.d1[i] == 0.0 { 0.0 } else { a.val * b.d1[i] };
-        d1[i] = lhs + rhs;
+        d1[i] = (lhs + rhs) + 0.0;
         for j in 0..N {
             let t0 = if a.d2[i][j] == 0.0 {
                 0.0
@@ -557,13 +569,23 @@ fn scalar_ref_dual2_mul<const N: usize>(a: Dual2<N>, b: Dual2<N>) -> Dual2<N> {
             } else {
                 a.val * b.d2[i][j]
             };
-            d2[i][j] = t0 + t1 + t2 + t3;
+            d2[i][j] = (t0 + t1 + t2 + t3) + 0.0;
         }
     }
     Dual2 {
         val: a.val * b.val,
         d1,
         d2,
+    }
+}
+
+fn assert_dual2_bits_eq<const N: usize>(actual: Dual2<N>, expected: Dual2<N>, ctx: &str) {
+    assert_bits_eq(actual.val, expected.val, ctx);
+    for i in 0..N {
+        assert_bits_eq(actual.d1[i], expected.d1[i], ctx);
+        for j in 0..N {
+            assert_bits_eq(actual.d2[i][j], expected.d2[i][j], ctx);
+        }
     }
 }
 
@@ -589,10 +611,13 @@ fn check_dual2_parity<const N: usize>() {
         }),
     };
 
-    // Normal/box bit-exact parity for add, sub, neg, mul, mul_f64, div, div_f64, ln, exp, sqrt, norm_cdf.
-    for (idx, &av) in [0.5_f64, 1.75, 4.25, -2.5].iter().enumerate() {
+    // Normal/box bit-exact parity for add, sub, neg, mul, mul_f64, div, div_f64, ln, exp, sqrt,
+    // sin, cos, norm_cdf, norm_pdf (including av = ±0.0).
+    for (idx, &av) in [0.5_f64, 1.75, 4.25, -2.5, 0.0, -0.0].iter().enumerate() {
         let a = make(av, &box_vals, idx * 2);
         let b = make(2.25 + idx as f64 * 0.5, &box_vals, idx * 3 + 1);
+        let s = b.val;
+        let inv_s = 1.0 / s;
 
         let sum = a + b;
         let mut sum_eq = a;
@@ -603,7 +628,10 @@ fn check_dual2_parity<const N: usize>() {
         let neg = -a;
         let prod = a * b;
         let prod_ref = scalar_ref_dual2_mul(a, b);
+        let mul_s = a * s;
+        let s_mul = s * a;
         let div = a / b;
+        let div_s = a / s;
         let inv_b = 1.0 / b.val;
         let inv_b2 = inv_b * inv_b;
         let div_ref = scalar_ref_dual2_mul(
@@ -617,7 +645,10 @@ fn check_dual2_parity<const N: usize>() {
         assert_bits_eq(diff_eq.val, diff.val, "d2 sub_assign.val");
         assert_bits_eq(neg.val, -a.val, "d2 neg.val");
         assert_bits_eq(prod.val, prod_ref.val, "d2 mul.val");
+        assert_bits_eq(mul_s.val, a.val * s, "d2 mul_f64.val");
+        assert_bits_eq(s_mul.val, a.val * s, "d2 f64_mul.val");
         assert_bits_eq(div.val, div_ref.val, "d2 div.val");
+        assert_bits_eq(div_s.val, a.val * inv_s, "d2 div_f64.val");
         for i in 0..N {
             assert_bits_eq(sum.d1[i], a.d1[i] + b.d1[i], "d2 add.d1");
             assert_bits_eq(sum_eq.d1[i], sum.d1[i], "d2 add_assign.d1");
@@ -625,7 +656,14 @@ fn check_dual2_parity<const N: usize>() {
             assert_bits_eq(diff_eq.d1[i], diff.d1[i], "d2 sub_assign.d1");
             assert_bits_eq(neg.d1[i], -a.d1[i], "d2 neg.d1");
             assert_bits_eq(prod.d1[i], prod_ref.d1[i], "d2 mul.d1");
+            assert_bits_eq(
+                mul_s.d1[i],
+                scalar_ref_mul_scalar_lane(a.d1[i], s),
+                "d2 mul_f64.d1",
+            );
+            assert_bits_eq(s_mul.d1[i], mul_s.d1[i], "d2 f64_mul.d1");
             assert_bits_eq(div.d1[i], div_ref.d1[i], "d2 div.d1");
+            assert_bits_eq(div_s.d1[i], (a.d1[i] * inv_s) + 0.0, "d2 div_f64.d1");
             for j in 0..N {
                 assert_bits_eq(sum.d2[i][j], a.d2[i][j] + b.d2[i][j], "d2 add.d2");
                 assert_bits_eq(sum_eq.d2[i][j], sum.d2[i][j], "d2 add_assign.d2");
@@ -633,7 +671,14 @@ fn check_dual2_parity<const N: usize>() {
                 assert_bits_eq(diff_eq.d2[i][j], diff.d2[i][j], "d2 sub_assign.d2");
                 assert_bits_eq(neg.d2[i][j], -a.d2[i][j], "d2 neg.d2");
                 assert_bits_eq(prod.d2[i][j], prod_ref.d2[i][j], "d2 mul.d2");
+                assert_bits_eq(
+                    mul_s.d2[i][j],
+                    scalar_ref_mul_scalar_lane(a.d2[i][j], s),
+                    "d2 mul_f64.d2",
+                );
+                assert_bits_eq(s_mul.d2[i][j], mul_s.d2[i][j], "d2 f64_mul.d2");
                 assert_bits_eq(div.d2[i][j], div_ref.d2[i][j], "d2 div.d2");
+                assert_bits_eq(div_s.d2[i][j], (a.d2[i][j] * inv_s) + 0.0, "d2 div_f64.d2");
             }
         }
 
@@ -656,23 +701,55 @@ fn check_dual2_parity<const N: usize>() {
             }
         }
 
-        // exp & sin parity vs scalar_ref_dual2_unary
-        let e = a.exp();
-        let g = av.exp();
-        let e_ref = scalar_ref_dual2_unary(a, g, g, g);
-        let s = a.sin();
-        let s_ref = scalar_ref_dual2_unary(a, av.sin(), av.cos(), -av.sin());
-        for i in 0..N {
-            assert_bits_eq(e.d1[i], e_ref.d1[i], "d2 exp.d1");
-            assert_bits_eq(s.d1[i], s_ref.d1[i], "d2 sin.d1");
-            for j in 0..N {
-                assert_bits_eq(e.d2[i][j], e_ref.d2[i][j], "d2 exp.d2");
-                assert_bits_eq(s.d2[i][j], s_ref.d2[i][j], "d2 sin.d2");
-            }
+        // sqrt parity (positive box values and av = ±0.0)
+        if av >= 0.0 {
+            let g = av.sqrt();
+            let (g1, g2) = if g == 0.0 {
+                (0.0, 0.0)
+            } else {
+                (0.5 / g, -0.25 / (g * g * g))
+            };
+            assert_dual2_bits_eq(a.sqrt(), scalar_ref_dual2_unary(a, g, g1, g2), "d2 sqrt");
         }
+
+        // exp, sin, cos, cosh, norm_cdf, norm_pdf parity vs scalar_ref_dual2_unary
+        let g = av.exp();
+        assert_dual2_bits_eq(a.exp(), scalar_ref_dual2_unary(a, g, g, g), "d2 exp");
+        assert_dual2_bits_eq(
+            a.sin(),
+            scalar_ref_dual2_unary(a, av.sin(), av.cos(), -av.sin()),
+            "d2 sin",
+        );
+        assert_dual2_bits_eq(
+            a.cos(),
+            scalar_ref_dual2_unary(a, av.cos(), -av.sin(), -av.cos()),
+            "d2 cos",
+        );
+        assert_dual2_bits_eq(
+            a.cosh(),
+            scalar_ref_dual2_unary(a, av.cosh(), av.sinh(), av.cosh()),
+            "d2 cosh",
+        );
+        let cdf = ref_norm_cdf(av);
+        let pdf = ref_norm_pdf(av);
+        assert_dual2_bits_eq(
+            a.norm_cdf(),
+            scalar_ref_dual2_unary(a, cdf, pdf, -av * pdf),
+            "d2 norm_cdf",
+        );
+        let pdf_g2 = if pdf == 0.0 && av.is_finite() {
+            0.0
+        } else {
+            (av * av - 1.0) * pdf
+        };
+        assert_dual2_bits_eq(
+            a.norm_pdf(),
+            scalar_ref_dual2_unary(a, pdf, -av * pdf, pdf_g2),
+            "d2 norm_pdf",
+        );
     }
 
-    // Edge cases: overflow in g2 * d1[i] with inactive d1[j] == 0 must NOT produce Inf * 0 = NaN.
+    // Edge cases: single-lane overflow / NaN / Inf sibling isolation in Dual2<N>.
     if N >= 2 {
         // Test unary directly via sinh at a point where g2 = sinh(450) ~ 1e195,
         // so g2 * d1[0] overflows to +Inf while d1[N-1] == 0.0.
@@ -683,9 +760,119 @@ fn check_dual2_parity<const N: usize>() {
         assert_bits_eq(sh.d2[0][N - 1], 0.0, "d2 overflow rank1 inactive col");
         assert_bits_eq(sh.d2[N - 1][0], 0.0, "d2 overflow rank1 inactive row");
         assert_bits_eq(sh.d2[N - 1][N - 1], 0.0, "d2 overflow rank1 inactive diag");
+
+        // 100%-finite-input overflow sibling isolation: g2 * d1[N-1] overflows to +Inf,
+        // routing to dual2_unary_slow, while clean lane 0 must still canonicalize -0.0 -> +0.0.
+        let mut pow_in = Dual2::<N>::from_value(0.01);
+        pow_in.d1[0] = -f64::from_bits(1);
+        pow_in.d1[N - 1] = 1e308;
+        let pow_out = pow_in.powf(1.5);
+        let pow_ref1 = Dual2::<1> {
+            val: 0.01,
+            d1: [-f64::from_bits(1)],
+            d2: [[0.0]],
+        }
+        .powf(1.5);
+        assert_bits_eq(pow_out.val, pow_ref1.val, "d2 powf overflow val");
+        assert_bits_eq(pow_out.d1[0], pow_ref1.d1[0], "d2 powf overflow d1[0]");
+        assert_bits_eq(pow_out.d1[0], 0.0, "d2 powf overflow d1[0] +0.0");
+        assert_bits_eq(
+            pow_out.d2[0][0],
+            pow_ref1.d2[0][0],
+            "d2 powf overflow d2[0][0]",
+        );
+        assert_bits_eq(pow_out.d2[0][0], 0.0, "d2 powf overflow d2[0][0] +0.0");
+
+        // Sibling NaN / Inf isolation for ATM ±0.0 unaries (g1 = -0.0 or g2 = -0.0),
+        // deep-tail norm_cdf(40.0), and Dual2::mul underflowing signed zeros.
+        for poison_lane in [0, N / 2, N - 1] {
+            let clean_lane = if poison_lane == 0 { N - 1 } else { 0 };
+            for poison in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                for (name, val, d1_clean, d2_clean, f) in [
+                    (
+                        "cos(0.0)",
+                        0.0_f64,
+                        1.0_f64,
+                        0.0_f64,
+                        Real::cos as fn(Dual2<N>) -> Dual2<N>,
+                    ),
+                    ("cos(-0.0)", -0.0, 1.0, 0.0, Real::cos),
+                    ("norm_pdf(0.0)", 0.0, 1.0, 0.0, Real::norm_pdf),
+                    ("norm_pdf(-0.0)", -0.0, 1.0, 0.0, Real::norm_pdf),
+                    ("cosh(-0.0)", -0.0, 1.0, 0.0, Real::cosh),
+                    ("norm_cdf(0.0)", 0.0, 1.0, -1.0, Real::norm_cdf),
+                    ("norm_cdf(40.0)", 40.0, 1.0, -1.0, Real::norm_cdf),
+                ] {
+                    let mut clean = Dual2::<N>::from_value(val);
+                    clean.d1[clean_lane] = d1_clean;
+                    clean.d2[clean_lane][clean_lane] = d2_clean;
+                    let mut poisoned = clean;
+                    poisoned.d1[poison_lane] = poison;
+
+                    let got_clean = f(clean);
+                    let got_poison = f(poisoned);
+                    assert_bits_eq(got_poison.val, got_clean.val, name);
+                    for i in 0..N {
+                        if i == poison_lane {
+                            continue;
+                        }
+                        assert_bits_eq(got_poison.d1[i], got_clean.d1[i], name);
+                        for j in 0..N {
+                            if j == poison_lane {
+                                continue;
+                            }
+                            assert_bits_eq(got_poison.d2[i][j], got_clean.d2[i][j], name);
+                        }
+                    }
+                }
+
+                // Dual2::mul sibling poisoning: stress both d1 (-0.0 + -0.0) and
+                // d2 (-0.0 + -0.0 + -0.0 + -0.0) signed-zero canonicalization.
+                for b_d1_clean in [1e-200_f64, -1e-200] {
+                    let mut a = Dual2::<N>::from_value(-1e-200);
+                    a.d1[clean_lane] = 1e-200;
+                    a.d2[clean_lane][clean_lane] = 1e-200;
+                    let mut b_clean = Dual2::<N>::from_value(-1e-200);
+                    b_clean.d1[clean_lane] = b_d1_clean;
+                    b_clean.d2[clean_lane][clean_lane] = 1e-200;
+                    let mut b_poison = b_clean;
+                    b_poison.d1[poison_lane] = poison;
+
+                    let prod_clean = a * b_clean;
+                    let prod_poison = a * b_poison;
+                    assert_bits_eq(prod_poison.val, prod_clean.val, "d2 mul poison val");
+                    assert_bits_eq(
+                        prod_poison.d1[clean_lane],
+                        0.0,
+                        "d2 mul poison clean d1 +0.0",
+                    );
+                    assert_bits_eq(
+                        prod_poison.d2[clean_lane][clean_lane],
+                        0.0,
+                        "d2 mul poison clean d2 +0.0",
+                    );
+                    for i in 0..N {
+                        if i == poison_lane {
+                            continue;
+                        }
+                        assert_bits_eq(prod_poison.d1[i], prod_clean.d1[i], "d2 mul poison d1");
+                        for j in 0..N {
+                            if j == poison_lane {
+                                continue;
+                            }
+                            assert_bits_eq(
+                                prod_poison.d2[i][j],
+                                prod_clean.d2[i][j],
+                                "d2 mul poison d2",
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // Edge cases: NaN/Inf in Dual2 mul and unary match scalar reference bit-for-bit.
+    // Edge cases: NaN/Inf in Dual2 mul, mul_f64, and unary match scalar reference bit-for-bit.
     for (idx, &av) in edge_vals.iter().enumerate() {
         let a = make(av, &edge_vals, idx * 2);
         let b = make(
@@ -695,13 +882,30 @@ fn check_dual2_parity<const N: usize>() {
         );
         let prod = a * b;
         let prod_ref = scalar_ref_dual2_mul(a, b);
-        assert_bits_eq(prod.val, prod_ref.val, "d2 edge mul.val");
+        assert_dual2_bits_eq(prod, prod_ref, "d2 edge mul");
+
+        let s = b.val;
+        let mul_s = a * s;
+        let s_mul = s * a;
+        assert_bits_eq(mul_s.val, a.val * s, "d2 edge mul_f64.val");
+        assert_bits_eq(s_mul.val, a.val * s, "d2 edge f64_mul.val");
         for i in 0..N {
-            assert_bits_eq(prod.d1[i], prod_ref.d1[i], "d2 edge mul.d1");
+            assert_bits_eq(
+                mul_s.d1[i],
+                scalar_ref_mul_scalar_lane(a.d1[i], s),
+                "d2 edge mul_f64.d1",
+            );
+            assert_bits_eq(s_mul.d1[i], mul_s.d1[i], "d2 edge f64_mul.d1");
             for j in 0..N {
-                assert_bits_eq(prod.d2[i][j], prod_ref.d2[i][j], "d2 edge mul.d2");
+                assert_bits_eq(
+                    mul_s.d2[i][j],
+                    scalar_ref_mul_scalar_lane(a.d2[i][j], s),
+                    "d2 edge mul_f64.d2",
+                );
+                assert_bits_eq(s_mul.d2[i][j], mul_s.d2[i][j], "d2 edge f64_mul.d2");
             }
         }
+
         assert_eq!(
             a.all_lanes_finite(),
             a.val.is_finite()
@@ -719,6 +923,7 @@ fn check_dual2_parity<const N: usize>() {
 
 #[test]
 fn dual2_simd_parity_across_dimensions() {
+    check_dual2_parity::<0>();
     check_dual2_parity::<1>();
     check_dual2_parity::<2>();
     check_dual2_parity::<3>();
@@ -726,6 +931,29 @@ fn dual2_simd_parity_across_dimensions() {
     check_dual2_parity::<5>();
     check_dual2_parity::<6>();
     check_dual2_parity::<8>();
+
+    // Exact 100%-finite-input overflow repro from audit #218.
+    let overflow_pow = Dual2::<2> {
+        val: 0.01,
+        d1: [-f64::from_bits(1), 1e308],
+        d2: [[0.0; 2]; 2],
+    }
+    .powf(1.5);
+    let single_pow = Dual2::<1> {
+        val: 0.01,
+        d1: [-f64::from_bits(1)],
+        d2: [[0.0]],
+    }
+    .powf(1.5);
+    assert_bits_eq(overflow_pow.val, single_pow.val, "d2 audit repro val");
+    assert_bits_eq(overflow_pow.d1[0], single_pow.d1[0], "d2 audit repro d1[0]");
+    assert_bits_eq(overflow_pow.d1[0], 0.0, "d2 audit repro d1[0] +0.0");
+    assert_bits_eq(
+        overflow_pow.d2[0][0],
+        single_pow.d2[0][0],
+        "d2 audit repro d2[0][0]",
+    );
+    assert_bits_eq(overflow_pow.d2[0][0], 0.0, "d2 audit repro d2[0][0] +0.0");
 }
 
 fn black_scholes_call<T: Real>(s: T, k: T, r: T, t: T, vol: T) -> T {

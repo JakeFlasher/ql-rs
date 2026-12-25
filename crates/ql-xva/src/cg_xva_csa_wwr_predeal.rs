@@ -577,7 +577,7 @@ pub(crate) fn compute_cr_v_dom<T: Real>(cam: &CrossAssetModel<T>, cr_idx: usize,
 }
 
 #[inline]
-fn eval_csa_target<T: Real>(v: T, csa: &CgXvaCsaSpec<T>) -> T {
+pub(crate) fn eval_csa_target<T: Real>(v: T, csa: &CgXvaCsaSpec<T>) -> T {
     let x = v + csa.independent_amount;
     if x.val() > csa.threshold_call.val() {
         x - csa.threshold_call
@@ -589,7 +589,7 @@ fn eval_csa_target<T: Real>(v: T, csa: &CgXvaCsaSpec<T>) -> T {
 }
 
 #[inline]
-fn csa_partials<T: Real>(v: f64, csa: &CgXvaCsaSpec<T>) -> (f64, f64, f64, f64) {
+pub(crate) fn csa_partials<T: Real>(v: f64, csa: &CgXvaCsaSpec<T>) -> (f64, f64, f64, f64) {
     let x = v + csa.independent_amount.val();
     if x > csa.threshold_call.val() {
         (1.0, -1.0, 0.0, 1.0)
@@ -601,7 +601,7 @@ fn csa_partials<T: Real>(v: f64, csa: &CgXvaCsaSpec<T>) -> (f64, f64, f64, f64) 
 }
 
 #[inline]
-fn eval_mta_gate<T: Real>(delta: T, csa: &CgXvaCsaSpec<T>) -> T {
+pub(crate) fn eval_mta_gate<T: Real>(delta: T, csa: &CgXvaCsaSpec<T>) -> T {
     let (mta, abs_d) = if delta.val() >= 0.0 {
         (csa.mta_call, delta)
     } else {
@@ -632,7 +632,7 @@ fn eval_mta_gate<T: Real>(delta: T, csa: &CgXvaCsaSpec<T>) -> T {
 }
 
 #[inline]
-fn mta_partials<T: Real>(delta: f64, csa: &CgXvaCsaSpec<T>) -> (f64, f64, bool) {
+pub(crate) fn mta_partials<T: Real>(delta: f64, csa: &CgXvaCsaSpec<T>) -> (f64, f64, bool) {
     let ic = delta >= 0.0;
     let (mta, abs_d, sgn) = if ic {
         (csa.mta_call.val(), delta, 1.0)
@@ -775,7 +775,7 @@ fn eval_saccr_ead<T: Real>(exp: T, a_m: T, alpha: f64) -> (T, T, T, T) {
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_unpaid_cf<T: Real>(
+pub(crate) fn eval_unpaid_cf<T: Real>(
     inc: bool,
     lag: usize,
     m: usize,
@@ -805,8 +805,8 @@ fn eval_unpaid_cf<T: Real>(
     acc
 }
 
-fn build_addon_schedule<T: Real>(
-    kva: Option<&CgXvaKvaSpec<T>>,
+pub(crate) fn build_addon_schedule_from_specs<T: Real>(
+    trade_addons: &[CgXvaKvaTradeAddonSpec],
     trades: &[CgXvaTradeSpec],
     mkt: &CgXvaMarketInputs<T>,
     ext: &CgXvaMarketExtensions<T>,
@@ -815,13 +815,10 @@ fn build_addon_schedule<T: Real>(
     mpor: f64,
 ) -> (Vec<T>, Vec<T>, Vec<f64>) {
     let (nt, n_fx) = (times.len(), mkt.fx_spots.len());
-    let Some(spec) = kva else {
-        return (Vec::new(), vec![T::zero(); nt], vec![0.0; nt * n_fx]);
-    };
-    let pairs: Vec<(CgXvaKvaTradeAddonSpec, Option<usize>)> = if spec.trade_addons.is_empty() {
+    let pairs: Vec<(CgXvaKvaTradeAddonSpec, Option<usize>)> = if trade_addons.is_empty() {
         map_v(trades, |t| addon_from_trade_with_fx(t, mkt, Some(ext)))
     } else {
-        map_v(&spec.trade_addons, |a| (a.clone(), None))
+        map_v(trade_addons, |a| (a.clone(), None))
     };
     let mut per_tr = vec![T::zero(); pairs.len() * nt];
     let mut agg = vec![T::zero(); nt];
@@ -844,6 +841,22 @@ fn build_addon_schedule<T: Real>(
         }
     }
     (per_tr, agg, dfx)
+}
+
+fn build_addon_schedule<T: Real>(
+    kva: Option<&CgXvaKvaSpec<T>>,
+    trades: &[CgXvaTradeSpec],
+    mkt: &CgXvaMarketInputs<T>,
+    ext: &CgXvaMarketExtensions<T>,
+    times: &[f64],
+    margined: bool,
+    mpor: f64,
+) -> (Vec<T>, Vec<T>, Vec<f64>) {
+    let (nt, n_fx) = (times.len(), mkt.fx_spots.len());
+    let Some(spec) = kva else {
+        return (Vec::new(), vec![T::zero(); nt], vec![0.0; nt * n_fx]);
+    };
+    build_addon_schedule_from_specs(&spec.trade_addons, trades, mkt, ext, times, margined, mpor)
 }
 
 struct ExposurePathState<T: Real> {

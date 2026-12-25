@@ -2286,3 +2286,917 @@ fn failure_contracts_work_caps_and_zero_tape_leaks_on_err() {
     }
     assert!(SimdTapeScope::try_with_active(|_| ()).is_none());
 }
+
+// ===========================================================================
+// 5. Targeted Adversarial Audit Regression Tests
+// ===========================================================================
+
+#[test]
+fn cms_forward_gh_pivoted_cholesky_ad_parity_at_zero_factor_vols() {
+    let curve_f = LinearZeroCurve::upward(0.025_f64, 0.0016);
+    let sw_10y = annual_schedule(2.0, 10);
+    let sw_2y = annual_schedule(2.0, 2);
+    let tf = 2.0;
+    let tp = 3.0;
+
+    let build_model = |s1: f64, s2: f64, r12: f64| {
+        Qg2fSvModel::new_constant(
+            0.035, 0.42, s1, s2, 0.0, 0.0, 0.0, 0.0, 0.85, 0.45, r12, -0.25, 0.20, 10.0,
+        )
+        .with_initial_variance(1.12)
+    };
+
+    // Test both boundary regimes: (sigma_1 = 0, sigma_2 > 0) and (sigma_1 > 0, sigma_2 = 0)
+    // with nonzero rho_12 so cross-covariance y_12 has nonzero derivative wrt the zero-vol factor.
+    for &(zero_first, label) in &[(true, "sigma_1=0"), (false, "sigma_2=0")] {
+        let (s1_0, s2_0) = if zero_first {
+            (0.0, 0.011)
+        } else {
+            (0.011, 0.0)
+        };
+        let r12_0 = -0.60;
+
+        let eval_f = |s_sub: f64, r12: f64| {
+            let (s1, s2) = if zero_first {
+                (s_sub, s2_0)
+            } else {
+                (s1_0, s_sub)
+            };
+            let m = build_model(s1, s2, r12);
+            let proj = project_qg2f_sv_cms_spread(
+                &m, &curve_f, &curve_f, tf, tp, &sw_10y, &sw_2y, 1.0, 1.0, 0.0,
+            )
+            .unwrap();
+            let rep = price_qg2f_sv_cms_spread_riccati(
+                &m, &curve_f, &curve_f, 10_000.0, tf, tp, 1.0, &sw_10y, &sw_2y, 1.0, 1.0, 0.0,
+                0.005, true,
+            )
+            .unwrap();
+            (proj.cms_expected_rate_1, proj.forward_spread, rep.caplet_pv)
+        };
+
+        let (f_e1, f_spd, f_cap) = eval_f(0.0, r12_0);
+
+        // One-sided 2nd-order accurate forward FD in sigma_sub >= 0.
+        let h1 = 2e-5;
+        let (p1_e1, p1_spd, p1_cap) = eval_f(h1, r12_0);
+        let (p2_e1, p2_spd, p2_cap) = eval_f(2.0 * h1, r12_0);
+        let fd1_e1 = (-3.0 * f_e1 + 4.0 * p1_e1 - p2_e1) / (2.0 * h1);
+        let fd1_spd = (-3.0 * f_spd + 4.0 * p1_spd - p2_spd) / (2.0 * h1);
+        let fd1_cap = (-3.0 * f_cap + 4.0 * p1_cap - p2_cap) / (2.0 * h1);
+
+        let h2 = 5e-4;
+        let (q1_e1, q1_spd, _) = eval_f(h2, r12_0);
+        let (q2_e1, q2_spd, _) = eval_f(2.0 * h2, r12_0);
+        let (q3_e1, q3_spd, _) = eval_f(3.0 * h2, r12_0);
+        let fd2_e1 = (2.0 * f_e1 - 5.0 * q1_e1 + 4.0 * q2_e1 - q3_e1) / (h2 * h2);
+        let fd2_spd = (2.0 * f_spd - 5.0 * q1_spd + 4.0 * q2_spd - q3_spd) / (h2 * h2);
+
+        // Mixed 2nd derivative d^2 / (d sigma_sub d rho_12) via forward in sigma_sub, central in rho_12.
+        let hr = 1e-3;
+        let f_rp = eval_f(0.0, r12_0 + hr).0;
+        let p1_rp = eval_f(h1, r12_0 + hr).0;
+        let p2_rp = eval_f(2.0 * h1, r12_0 + hr).0;
+        let d1_rp = (-3.0 * f_rp + 4.0 * p1_rp - p2_rp) / (2.0 * h1);
+        let f_rm = eval_f(0.0, r12_0 - hr).0;
+        let p1_rm = eval_f(h1, r12_0 - hr).0;
+        let p2_rm = eval_f(2.0 * h1, r12_0 - hr).0;
+        let d1_rm = (-3.0 * f_rm + 4.0 * p1_rm - p2_rm) / (2.0 * h1);
+        let fd_mix_e1 = (d1_rp - d1_rm) / (2.0 * hr);
+
+        // Dual<2>: lane 0 = sigma_sub, lane 1 = rho_12.
+        let c_d2 = LinearZeroCurve::upward(Dual::<2>::from_value(0.025), 0.0016);
+        let (s1_d, s2_d) = if zero_first {
+            (Dual::<2>::variable(0.0, 0), Dual::<2>::from_value(s2_0))
+        } else {
+            (Dual::<2>::from_value(s1_0), Dual::<2>::variable(0.0, 0))
+        };
+        let m_d = Qg2fSvModel::new_constant(
+            Dual::from_value(0.035),
+            Dual::from_value(0.42),
+            s1_d,
+            s2_d,
+            Dual::from_value(0.0),
+            Dual::from_value(0.0),
+            Dual::from_value(0.0),
+            Dual::from_value(0.0),
+            Dual::from_value(0.85),
+            Dual::from_value(0.45),
+            Dual::variable(r12_0, 1),
+            Dual::from_value(-0.25),
+            Dual::from_value(0.20),
+            10.0,
+        )
+        .with_initial_variance(Dual::from_value(1.12));
+        let proj_d = project_qg2f_sv_cms_spread(
+            &m_d,
+            &c_d2,
+            &c_d2,
+            tf,
+            tp,
+            &sw_10y,
+            &sw_2y,
+            Dual::from_value(1.0),
+            Dual::from_value(1.0),
+            Dual::from_value(0.0),
+        )
+        .unwrap();
+        let rep_d = price_qg2f_sv_cms_spread_riccati(
+            &m_d,
+            &c_d2,
+            &c_d2,
+            Dual::from_value(10_000.0),
+            tf,
+            tp,
+            1.0,
+            &sw_10y,
+            &sw_2y,
+            Dual::from_value(1.0),
+            Dual::from_value(1.0),
+            Dual::from_value(0.0),
+            Dual::from_value(0.005),
+            true,
+        )
+        .unwrap();
+
+        assert_rel_close(proj_d.cms_expected_rate_1.val, f_e1, 1e-13, 1e-13, label);
+        assert_rel_close(proj_d.cms_expected_rate_1.d[0], fd1_e1, 1e-5, 1e-8, label);
+        assert_rel_close(proj_d.forward_spread.d[0], fd1_spd, 1e-5, 1e-8, label);
+        assert_rel_close(rep_d.caplet_pv.d[0], fd1_cap, 2e-5, 1e-5, label);
+
+        // Dual2<2>: lane 0 = sigma_sub, lane 1 = rho_12 — verifies 2nd derivative & mixed derivative!
+        let c_h2 = LinearZeroCurve::upward(Dual2::<2>::from_value(0.025), 0.0016);
+        let (s1_h, s2_h) = if zero_first {
+            (Dual2::<2>::variable(0.0, 0), Dual2::<2>::from_value(s2_0))
+        } else {
+            (Dual2::<2>::from_value(s1_0), Dual2::<2>::variable(0.0, 0))
+        };
+        let m_h = Qg2fSvModel::new_constant(
+            Dual2::from_value(0.035),
+            Dual2::from_value(0.42),
+            s1_h,
+            s2_h,
+            Dual2::from_value(0.0),
+            Dual2::from_value(0.0),
+            Dual2::from_value(0.0),
+            Dual2::from_value(0.0),
+            Dual2::from_value(0.85),
+            Dual2::from_value(0.45),
+            Dual2::variable(r12_0, 1),
+            Dual2::from_value(-0.25),
+            Dual2::from_value(0.20),
+            10.0,
+        )
+        .with_initial_variance(Dual2::from_value(1.12));
+        let proj_h = project_qg2f_sv_cms_spread(
+            &m_h,
+            &c_h2,
+            &c_h2,
+            tf,
+            tp,
+            &sw_10y,
+            &sw_2y,
+            Dual2::from_value(1.0),
+            Dual2::from_value(1.0),
+            Dual2::from_value(0.0),
+        )
+        .unwrap();
+
+        assert_rel_close(proj_h.cms_expected_rate_1.val, f_e1, 1e-13, 1e-13, label);
+        assert_rel_close(
+            proj_h.cms_expected_rate_1.d1[0],
+            proj_d.cms_expected_rate_1.d[0],
+            1e-12,
+            1e-12,
+            label,
+        );
+        assert_rel_close(
+            proj_h.cms_expected_rate_1.d2[0][0],
+            fd2_e1,
+            2e-4,
+            1e-6,
+            &format!("{label} Dual2 d2(E[S1])/d(s_sub)^2"),
+        );
+        assert_rel_close(
+            proj_h.forward_spread.d2[0][0],
+            fd2_spd,
+            2e-4,
+            1e-6,
+            &format!("{label} Dual2 d2(spread)/d(s_sub)^2"),
+        );
+        assert_rel_close(
+            proj_h.cms_expected_rate_1.d2[0][1],
+            fd_mix_e1,
+            5e-4,
+            1e-6,
+            &format!("{label} Dual2 mixed d2(E[S1])/(d s_sub d rho_12)"),
+        );
+
+        // TapeVar: put ALL parameters including kappa_1, kappa_2, theta_v, v0, sigma_1, sigma_2, rho_12
+        // on the active tape so `y_bar[0]` / `y_bar[2]` have val == 0.0 and active tape index!
+        let _guard = TapeScope::guard();
+        let (tv_k1, tv_k2, tv_s1, tv_s2, tv_th, tv_v0, tv_r12) = TapeScope::with_active(|t| {
+            (
+                t.input(0.035),
+                t.input(0.42),
+                t.input(s1_0),
+                t.input(s2_0),
+                t.input(0.85),
+                t.input(1.12),
+                t.input(r12_0),
+            )
+        });
+        let c_tv = LinearZeroCurve::upward(ql_ad::TapeVar::from_f64(0.025), 0.0016);
+        let m_tv = Qg2fSvModel::new_constant(
+            tv_k1,
+            tv_k2,
+            tv_s1,
+            tv_s2,
+            ql_ad::TapeVar::from_f64(0.0),
+            ql_ad::TapeVar::from_f64(0.0),
+            ql_ad::TapeVar::from_f64(0.0),
+            ql_ad::TapeVar::from_f64(0.0),
+            tv_th,
+            ql_ad::TapeVar::from_f64(0.45),
+            tv_r12,
+            ql_ad::TapeVar::from_f64(-0.25),
+            ql_ad::TapeVar::from_f64(0.20),
+            10.0,
+        )
+        .with_initial_variance(tv_v0);
+        let rep_tv = price_qg2f_sv_cms_spread_riccati(
+            &m_tv,
+            &c_tv,
+            &c_tv,
+            ql_ad::TapeVar::from_f64(10_000.0),
+            tf,
+            tp,
+            1.0,
+            &sw_10y,
+            &sw_2y,
+            ql_ad::TapeVar::from_f64(1.0),
+            ql_ad::TapeVar::from_f64(1.0),
+            ql_ad::TapeVar::from_f64(0.0),
+            ql_ad::TapeVar::from_f64(0.005),
+            true,
+        )
+        .unwrap();
+        assert_rel_close(rep_tv.caplet_pv.val(), f_cap, 1e-12, 1e-12, label);
+        let g_e1 = TapeScope::gradient_from(rep_tv.projection.cms_expected_rate_1);
+        let g_cap = TapeScope::gradient_from(rep_tv.caplet_pv);
+        let tv_sub = if zero_first { tv_s1 } else { tv_s2 };
+        assert_rel_close(
+            g_e1.gradient(tv_sub),
+            proj_d.cms_expected_rate_1.d[0],
+            1e-11,
+            1e-11,
+            &format!("{label} TapeVar vs Dual E[S1]"),
+        );
+        assert_rel_close(
+            g_cap.gradient(tv_sub),
+            rep_d.caplet_pv.d[0],
+            1e-11,
+            1e-11,
+            &format!("{label} TapeVar vs Dual caplet_pv"),
+        );
+    }
+}
+
+#[test]
+fn fixed_rho12_elliptope_calibration_invariance_and_ift() {
+    let curve_f = LinearZeroCurve::upward(0.025_f64, 0.0014);
+    let kappa_1 = 0.03;
+    let kappa_2 = 0.50;
+    let theta_v = 0.85;
+    let fixed_r12 = -0.80;
+    let true_r1v = -0.50;
+    let true_r2v = 0.65;
+    let truth = Qg2fSvModel::new_constant(
+        kappa_1, kappa_2, 0.0080, 0.0105, 0.0, 0.0, 0.0, 0.0, theta_v, 0.52, fixed_r12, true_r1v,
+        true_r2v, 15.0,
+    );
+    assert!(truth.correlation_determinant() > 0.15);
+
+    let expiry = 2.0;
+    let sw_2y = annual_schedule(expiry, 2);
+    let sw_10y = annual_schedule(expiry, 10);
+    let (s2_0, _) = truth
+        .swap_rate_and_annuity(&curve_f, &curve_f, 0.0, &sw_2y, [0.0; 2], [0.0; 3])
+        .unwrap();
+    let (s10_0, _) = truth
+        .swap_rate_and_annuity(&curve_f, &curve_f, 0.0, &sw_10y, [0.0; 2], [0.0; 3])
+        .unwrap();
+
+    let make_quotes = |bump_idx: Option<usize>, bump: f64| -> Vec<Qg2fSvCalibrationQuote<f64>> {
+        let mut qs = Vec::new();
+        for &(sw, k, is_p) in &[
+            (&sw_2y, s2_0 - 0.010, false),
+            (&sw_2y, s2_0, true),
+            (&sw_2y, s2_0 + 0.010, true),
+            (&sw_10y, s10_0 - 0.010, false),
+            (&sw_10y, s10_0, true),
+            (&sw_10y, s10_0 + 0.010, true),
+        ] {
+            let p = price_qg2f_sv_european_swaption(
+                &truth,
+                &curve_f,
+                &curve_f,
+                &Qg2fSvEuropeanSwaptionSpec {
+                    notional: 10_000.0,
+                    expiry,
+                    swap_times: sw.to_vec(),
+                    strike: k,
+                    is_payer: is_p,
+                },
+            )
+            .unwrap()
+            .price;
+            qs.push(Qg2fSvCalibrationQuote {
+                notional: 10_000.0,
+                instrument: Qg2fSvCalibrationInstrument::EuropeanSwaption {
+                    expiry,
+                    swap_times: sw.to_vec(),
+                    strike: k,
+                    is_payer: is_p,
+                },
+                market_price: p,
+                weight: 1.0,
+            });
+        }
+        if let Some(bi) = bump_idx {
+            qs[bi].market_price += bump;
+        }
+        qs
+    };
+    let quotes = make_quotes(None, 0.0);
+
+    // 1. Fixed rho_12 = -0.80, calibrate BOTH rho_1v and rho_2v starting from opposite signs
+    //    so naive independent box mapping would immediately step outside the 3x3 PSD elliptope.
+    let mut cfg_both = Qg2fSvCalibrationConfig::new(kappa_1, kappa_2, theta_v, vec![15.0]);
+    cfg_both.initial_sigma_1 = vec![0.0065];
+    cfg_both.initial_sigma_2 = vec![0.0090];
+    cfg_both.initial_rho_12 = fixed_r12;
+    cfg_both.initial_epsilon_v = 0.35;
+    cfg_both.initial_rho_1v = 0.45;
+    cfg_both.initial_rho_2v = -0.35;
+    cfg_both.calibrate_rho_12 = false;
+    cfg_both.calibrate_rho_1v = true;
+    cfg_both.calibrate_rho_2v = true;
+    let res_both = calibrate_qg2f_sv(&curve_f, &curve_f, &quotes, &cfg_both).unwrap();
+    assert!(
+        res_both.rmse < 1e-8,
+        "fixed-rho12 (both) rmse={:.3e}",
+        res_both.rmse
+    );
+    assert!(res_both.model.validate().is_ok());
+    assert!(res_both.model.correlation_determinant() > 0.0);
+    assert_rel_close(
+        res_both.model.rho_12,
+        fixed_r12,
+        1e-14,
+        1e-14,
+        "fixed rho_12",
+    );
+    assert_rel_close(
+        res_both.model.rho_1v,
+        true_r1v,
+        1e-4,
+        1e-5,
+        "recovered rho_1v (both)",
+    );
+    assert_rel_close(
+        res_both.model.rho_2v,
+        true_r2v,
+        1e-4,
+        1e-5,
+        "recovered rho_2v (both)",
+    );
+
+    // 2. Fixed rho_12 = -0.80 & fixed rho_1v = -0.50, calibrate rho_2v only.
+    let mut cfg_2v = cfg_both.clone();
+    cfg_2v.initial_rho_1v = true_r1v;
+    cfg_2v.initial_rho_2v = 0.05;
+    cfg_2v.calibrate_rho_1v = false;
+    cfg_2v.calibrate_rho_2v = true;
+    let res_2v = calibrate_qg2f_sv(&curve_f, &curve_f, &quotes, &cfg_2v).unwrap();
+    assert!(
+        res_2v.rmse < 1e-8,
+        "fixed-rho12 (rho_2v only) rmse={:.3e}",
+        res_2v.rmse
+    );
+    assert_rel_close(
+        res_2v.model.rho_2v,
+        true_r2v,
+        1e-5,
+        1e-6,
+        "recovered rho_2v (only)",
+    );
+
+    // 3. Fixed rho_12 = -0.80 & fixed rho_2v = 0.65, calibrate rho_1v only.
+    let mut cfg_1v = cfg_both.clone();
+    cfg_1v.initial_rho_1v = -0.15;
+    cfg_1v.initial_rho_2v = true_r2v;
+    cfg_1v.calibrate_rho_1v = true;
+    cfg_1v.calibrate_rho_2v = false;
+    let res_1v = calibrate_qg2f_sv(&curve_f, &curve_f, &quotes, &cfg_1v).unwrap();
+    assert!(
+        res_1v.rmse < 1e-8,
+        "fixed-rho12 (rho_1v only) rmse={:.3e}",
+        res_1v.rmse
+    );
+    assert_rel_close(
+        res_1v.model.rho_1v,
+        true_r1v,
+        1e-5,
+        1e-6,
+        "recovered rho_1v (only)",
+    );
+
+    // 4. Verify Dual<1> IFT derivative wrt quote 0 under fixed-rho_12 (both active) matches FD.
+    let q_d1: Vec<Qg2fSvCalibrationQuote<Dual<1>>> = quotes
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let mp = if i == 0 {
+                Dual::<1>::variable(q.market_price, 0)
+            } else {
+                Dual::from_value(q.market_price)
+            };
+            let inst = match &q.instrument {
+                Qg2fSvCalibrationInstrument::EuropeanSwaption {
+                    expiry,
+                    swap_times,
+                    strike,
+                    is_payer,
+                } => Qg2fSvCalibrationInstrument::EuropeanSwaption {
+                    expiry: *expiry,
+                    swap_times: swap_times.clone(),
+                    strike: Dual::from_value(*strike),
+                    is_payer: *is_payer,
+                },
+                _ => unreachable!(),
+            };
+            Qg2fSvCalibrationQuote {
+                notional: Dual::from_value(q.notional),
+                instrument: inst,
+                market_price: mp,
+                weight: q.weight,
+            }
+        })
+        .collect();
+    let cfg_d1 = Qg2fSvCalibrationConfig {
+        kappa_1: Dual::from_value(kappa_1),
+        kappa_2: Dual::from_value(kappa_2),
+        theta_v: Dual::from_value(theta_v),
+        v0: Dual::from_value(1.0),
+        pillar_times: cfg_both.pillar_times.clone(),
+        initial_sigma_1: cfg_both.initial_sigma_1.clone(),
+        initial_sigma_2: cfg_both.initial_sigma_2.clone(),
+        initial_b_11: cfg_both.initial_b_11.clone(),
+        initial_b_12: cfg_both.initial_b_12.clone(),
+        initial_b_21: cfg_both.initial_b_21.clone(),
+        initial_b_22: cfg_both.initial_b_22.clone(),
+        initial_rho_12: cfg_both.initial_rho_12,
+        initial_epsilon_v: cfg_both.initial_epsilon_v,
+        initial_rho_1v: cfg_both.initial_rho_1v,
+        initial_rho_2v: cfg_both.initial_rho_2v,
+        calibrate_sigma_1: true,
+        calibrate_sigma_2: true,
+        calibrate_b_11: false,
+        calibrate_b_22: false,
+        calibrate_cross_skews: false,
+        calibrate_rho_12: false,
+        calibrate_epsilon_v: true,
+        calibrate_rho_1v: true,
+        calibrate_rho_2v: true,
+        tol: cfg_both.tol,
+        max_iter: cfg_both.max_iter,
+    };
+    let c_d1 = LinearZeroCurve::upward(Dual::<1>::from_value(0.025), 0.0014);
+    let cal_d1 = calibrate_qg2f_sv(&c_d1, &c_d1, &q_d1, &cfg_d1).unwrap();
+    let h_q = 1e-3;
+    let m_p = calibrate_qg2f_sv(&curve_f, &curve_f, &make_quotes(Some(0), h_q), &cfg_both)
+        .unwrap()
+        .model;
+    let m_m = calibrate_qg2f_sv(&curve_f, &curve_f, &make_quotes(Some(0), -h_q), &cfg_both)
+        .unwrap()
+        .model;
+    assert_rel_close(
+        cal_d1.model.rho_2v.d[0],
+        (m_p.rho_2v - m_m.rho_2v) / (2.0 * h_q),
+        5e-4,
+        1e-5,
+        "fixed-rho12 IFT d(rho_2v)/d(quote0)",
+    );
+}
+
+#[test]
+fn rho12_minus_one_swap_projection_and_zero_discriminant_riccati() {
+    let curve = LinearZeroCurve::upward(0.025_f64, 0.0015);
+    let kappa_1 = 0.03;
+    let kappa_2 = 0.40;
+    let expiry = 0.5;
+    let swap_times = annual_schedule(expiry, 5);
+
+    // Tune sigma_2 so w1_mid == w2_mid exactly at the first sub-step midpoint tm = 0.125.
+    // With rho_12 = -1.0, var_mid == 0.0 at tm = 0.125 while interval var_avg > 0 (kappa_1 < kappa_2).
+    let probe = Qg2fSvModel::new_constant(
+        kappa_1, kappa_2, 0.01, 0.01, 0.0, 0.0, 0.0, 0.0, 0.85, 0.0, -1.0, 0.0, 0.0, 10.0,
+    );
+    let derivs = probe
+        .swap_gradient_and_hessian(&curve, &curve, expiry, &swap_times)
+        .unwrap();
+    let tm = 0.125;
+    let sigma_1 = 0.01;
+    let sigma_2 = sigma_1 * (derivs.gradient_q[0] * (-kappa_1 * (expiry - tm)).exp())
+        / (derivs.gradient_q[1] * (-kappa_2 * (expiry - tm)).exp());
+
+    for &eps_v in &[0.0, 0.40] {
+        let model = Qg2fSvModel::new_constant(
+            kappa_1, kappa_2, sigma_1, sigma_2, 0.0, 0.0, 0.0, 0.0, 0.85, eps_v, -1.0, 0.0, 0.0,
+            10.0,
+        );
+        let proj = project_qg2f_sv_swaption(&model, &curve, &curve, expiry, &swap_times).unwrap();
+        assert!(proj.effective_rho_sv.is_finite() && proj.effective_rho_sv.abs() <= 1e-14);
+        assert!(proj.effective_skew_alpha.is_finite());
+        assert!(proj.effective_normal_vol.is_finite() && proj.effective_normal_vol > 0.0);
+        assert!(proj.total_normal_variance.is_finite() && proj.total_normal_variance > 0.0);
+
+        let spec = Qg2fSvEuropeanSwaptionSpec {
+            notional: 10_000.0,
+            expiry,
+            swap_times: swap_times.clone(),
+            strike: derivs.forward_swap_rate,
+            is_payer: true,
+        };
+        let rep = price_qg2f_sv_european_swaption(&model, &curve, &curve, &spec).unwrap();
+        assert!(rep.price.is_finite() && rep.price > 0.0);
+        assert!(rep.projection.effective_rho_sv.is_finite());
+    }
+
+    // Exact disc = 0 + 0i inside `Cplx::{sqrt_cut_plane, sqrt_right_half}` during Riccati quadrature:
+    // Segment 1 (t in [0, 0.25]) has sigma_2 = 0 and gearing ratio tuned so qz[0] == 0 (sigma_z == 0)
+    // while theta_v cancels the T_p-forward CIR drift shift -> tilde_theta_v == 0, beta == 0, gamma == 0.
+    let sw_10y = annual_schedule(0.5, 10);
+    let sw_2y = annual_schedule(0.5, 2);
+    let d10 = probe
+        .swap_gradient_and_hessian(&curve, &curve, 0.5, &sw_10y)
+        .unwrap();
+    let d2 = probe
+        .swap_gradient_and_hessian(&curve, &curve, 0.5, &sw_2y)
+        .unwrap();
+    let g1 = d2.gradient_q[0] / d10.gradient_q[0];
+    let g2 = 1.0;
+    let s1_p1 = 0.02;
+    let eps_p = 0.80;
+    let r1v_p = -0.50;
+    let g1_pay_tm = probe.g_factors(0.125, 1.5)[0];
+    let exact_theta_v = -(eps_p * r1v_p * g1_pay_tm * s1_p1);
+    assert!(exact_theta_v > 0.0);
+
+    let zero_disc_model = Qg2fSvModel::new(
+        kappa_1,
+        kappa_2,
+        exact_theta_v,
+        eps_p,
+        0.0,
+        r1v_p,
+        0.0,
+        vec![
+            Qg2fSvPillar::gaussian(0.25, s1_p1, 0.0),
+            Qg2fSvPillar::gaussian(10.0, s1_p1, 0.015),
+        ],
+    );
+    // Test both ATM (mid-strip `sqrt_cut_plane`) and far-OTM wing (shifted contour `sqrt_right_half`).
+    let proj_zero_disc = project_qg2f_sv_cms_spread(
+        &zero_disc_model,
+        &curve,
+        &curve,
+        0.5,
+        1.5,
+        &sw_10y,
+        &sw_2y,
+        g1,
+        g2,
+        0.0,
+    )
+    .unwrap();
+    for &strike in &[
+        proj_zero_disc.forward_spread,
+        proj_zero_disc.forward_spread + 4.0 * proj_zero_disc.total_normal_variance.sqrt(),
+    ] {
+        let rep = price_qg2f_sv_cms_spread_riccati(
+            &zero_disc_model,
+            &curve,
+            &curve,
+            10_000.0,
+            0.5,
+            1.5,
+            1.0,
+            &sw_10y,
+            &sw_2y,
+            g1,
+            g2,
+            0.0,
+            strike,
+            true,
+        )
+        .unwrap();
+        assert!(rep.caplet_pv.is_finite() && rep.caplet_pv >= 0.0);
+        assert!(rep.floorlet_pv.is_finite() && rep.floorlet_pv >= 0.0);
+    }
+
+    // Verify primal continuity across `exact_theta_v` (zero-discriminant CIR diffusion preserved)
+    // and exact Dual / Dual2 / TapeVar AD parity vs central FD wrt `theta_v` at `exact_theta_v`.
+    let k_atm = proj_zero_disc.forward_spread;
+    let eval_f64 = |tv: f64| -> f64 {
+        let m = Qg2fSvModel::new(
+            kappa_1,
+            kappa_2,
+            tv,
+            eps_p,
+            0.0,
+            r1v_p,
+            0.0,
+            vec![
+                Qg2fSvPillar::gaussian(0.25, s1_p1, 0.0),
+                Qg2fSvPillar::gaussian(10.0, s1_p1, 0.015),
+            ],
+        );
+        price_qg2f_sv_cms_spread_riccati(
+            &m, &curve, &curve, 10_000.0, 0.5, 1.5, 1.0, &sw_10y, &sw_2y, g1, g2, 0.0, k_atm, true,
+        )
+        .unwrap()
+        .caplet_pv
+    };
+    let pv0 = eval_f64(exact_theta_v);
+    let h_cont = 1e-10;
+    let pv_cont = eval_f64(exact_theta_v + h_cont);
+    assert!(
+        (pv_cont - pv0).abs() < 1e-7 * pv0.abs().max(1.0),
+        "zero-discriminant primal discontinuity: pv0={pv0}, pv+1e-10={pv_cont}"
+    );
+
+    let h_fd = 1e-5;
+    let pv_p = eval_f64(exact_theta_v + h_fd);
+    let pv_m = eval_f64(exact_theta_v - h_fd);
+    let fd_d1 = (pv_p - pv_m) / (2.0 * h_fd);
+    let h_d2 = 5e-4;
+    let fd_d2 = (eval_f64(exact_theta_v + h_d2) - 2.0 * pv0 + eval_f64(exact_theta_v - h_d2))
+        / (h_d2 * h_d2);
+
+    let eval_real = |tv: Dual2<1>| {
+        let c_t = LinearZeroCurve::upward(Dual2::<1>::from_f64(0.025), 0.0015);
+        let m = Qg2fSvModel::new(
+            Dual2::<1>::from_f64(kappa_1),
+            Dual2::<1>::from_f64(kappa_2),
+            tv,
+            Dual2::<1>::from_f64(eps_p),
+            Dual2::<1>::zero(),
+            Dual2::<1>::from_f64(r1v_p),
+            Dual2::<1>::zero(),
+            vec![
+                Qg2fSvPillar::gaussian(0.25, Dual2::<1>::from_f64(s1_p1), Dual2::<1>::zero()),
+                Qg2fSvPillar::gaussian(
+                    10.0,
+                    Dual2::<1>::from_f64(s1_p1),
+                    Dual2::<1>::from_f64(0.015),
+                ),
+            ],
+        );
+        price_qg2f_sv_cms_spread_riccati(
+            &m,
+            &c_t,
+            &c_t,
+            Dual2::<1>::from_f64(10_000.0),
+            0.5,
+            1.5,
+            1.0,
+            &sw_10y,
+            &sw_2y,
+            Dual2::<1>::from_f64(g1),
+            Dual2::<1>::from_f64(g2),
+            Dual2::<1>::zero(),
+            Dual2::<1>::from_f64(k_atm),
+            true,
+        )
+        .unwrap()
+        .caplet_pv
+    };
+    let d2_rep = eval_real(Dual2::<1>::variable(exact_theta_v, 0));
+    assert!(d2_rep.all_lanes_finite());
+    assert!((d2_rep.val - pv0).abs() < 1e-12 * pv0.abs().max(1.0));
+    assert!(
+        (d2_rep.d1[0] - fd_d1).abs() < 1e-6 * fd_d1.abs().max(1e-4),
+        "zero-discriminant Dual2 d1 mismatch: ad={} vs fd={}",
+        d2_rep.d1[0],
+        fd_d1
+    );
+    assert!(
+        (d2_rep.d2[0][0] - fd_d2).abs() < 1e-4 * fd_d2.abs().max(1e-3),
+        "zero-discriminant Dual2 d2 mismatch: ad={} vs fd={}",
+        d2_rep.d2[0][0],
+        fd_d2
+    );
+
+    let (tv_val, tv_grad) = TapeScope::value_and_gradient(&[exact_theta_v], |v| {
+        use ql_ad::TapeVar;
+        let c_t = LinearZeroCurve::upward(TapeVar::from_f64(0.025), 0.0015);
+        let m = Qg2fSvModel::new(
+            TapeVar::from_f64(kappa_1),
+            TapeVar::from_f64(kappa_2),
+            v[0],
+            TapeVar::from_f64(eps_p),
+            TapeVar::zero(),
+            TapeVar::from_f64(r1v_p),
+            TapeVar::zero(),
+            vec![
+                Qg2fSvPillar::gaussian(0.25, TapeVar::from_f64(s1_p1), TapeVar::zero()),
+                Qg2fSvPillar::gaussian(10.0, TapeVar::from_f64(s1_p1), TapeVar::from_f64(0.015)),
+            ],
+        );
+        price_qg2f_sv_cms_spread_riccati(
+            &m,
+            &c_t,
+            &c_t,
+            TapeVar::from_f64(10_000.0),
+            0.5,
+            1.5,
+            1.0,
+            &sw_10y,
+            &sw_2y,
+            TapeVar::from_f64(g1),
+            TapeVar::from_f64(g2),
+            TapeVar::zero(),
+            TapeVar::from_f64(k_atm),
+            true,
+        )
+        .unwrap()
+        .caplet_pv
+    });
+    assert!((tv_val - pv0).abs() < 1e-12 * pv0.abs().max(1.0));
+    assert!(
+        (tv_grad[0] - d2_rep.d1[0]).abs() < 1e-10 * d2_rep.d1[0].abs().max(1e-6),
+        "zero-discriminant TapeVar d1 mismatch: tv={} vs d2={}",
+        tv_grad[0],
+        d2_rep.d1[0]
+    );
+}
+
+#[test]
+fn sub_1e12_schedule_ab_outer_one_and_empty_pillars_guards() {
+    let curve = LinearZeroCurve::flat(0.03_f64);
+    let model = Qg2fSvModel::new_constant(
+        0.03, 0.40, 0.008, 0.009, 0.0, 0.0, 0.0, 0.0, 0.8, 0.3, -0.5, -0.2, -0.1, 10.0,
+    );
+    let adi_cfg = Qg2fSvAdiConfig {
+        n_x1: 7,
+        n_x2: 7,
+        n_v: 5,
+        time_steps_per_year: 8,
+        min_time_steps: 8,
+        ..Default::default()
+    };
+    let mc_cfg = Qg2fSvMcConfig {
+        n_train_paths: 32,
+        n_eval_paths: 32,
+        steps_per_year: 8,
+        min_steps: 8,
+        ab_outer_paths: 0,
+        ab_inner_paths: 0,
+        ..Default::default()
+    };
+
+    // 1. Sub-1e-12 (and <= 1e-9) Bermudan swaption exercise separation must fail with InvalidSchedule.
+    assert!(matches!(
+        Qg2fSvBermudanSwaptionSpec::co_terminal(
+            10_000.0,
+            &[1.0, 1.0 + 5e-13],
+            &annual_schedule(1.0, 4),
+            0.03,
+            true,
+        ),
+        Err(Qg2fSvError::InvalidSchedule(_))
+    ));
+    for &eps in &[5e-13, 5e-10] {
+        let close_berm = Qg2fSvBermudanSwaptionSpec::mid_curve(
+            10_000.0,
+            vec![
+                Qg2fSvBermudanExercise {
+                    exercise_time: 1.0,
+                    swap_times: annual_schedule(1.0, 3),
+                    strike: 0.03,
+                },
+                Qg2fSvBermudanExercise {
+                    exercise_time: 1.0 + eps,
+                    swap_times: annual_schedule(2.0, 3),
+                    strike: 0.03,
+                },
+            ],
+            true,
+        );
+        assert!(matches!(
+            price_qg2f_sv_bermudan_swaption_adi(&model, &curve, &curve, &close_berm, &adi_cfg),
+            Err(Qg2fSvError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            price_qg2f_sv_bermudan_swaption_qe_mc(&model, &curve, &curve, &close_berm, &mc_cfg),
+            Err(Qg2fSvError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            price_qg2f_sv_bermudan_swaption_simd_aad(&model, &curve, &curve, &close_berm, &mc_cfg),
+            Err(Qg2fSvError::InvalidSchedule(_))
+        ));
+    }
+
+    // 2. Sub-1e-12 steepener coupon fixing separation must fail with InvalidSchedule across ADI/MC/AAD.
+    let close_steep = Qg2fSvBermudanSteepenerSpec {
+        notional: 10_000.0,
+        coupons: vec![
+            Qg2fSvSteepenerCoupon {
+                fixing_time: 1.0,
+                payment_time: 2.0,
+                accrual_factor: 1.0,
+                swap_times_1: annual_schedule(1.0, 10),
+                swap_times_2: annual_schedule(1.0, 2),
+                gearing_1: 3.0,
+                gearing_2: 3.0,
+                margin: 0.005,
+                floor: 0.0,
+                cap: 0.12,
+                fixed_rate: 0.03,
+            },
+            Qg2fSvSteepenerCoupon {
+                fixing_time: 1.0 + 5e-13,
+                payment_time: 2.0,
+                accrual_factor: 1.0,
+                swap_times_1: annual_schedule(2.0, 10),
+                swap_times_2: annual_schedule(2.0, 2),
+                gearing_1: 3.0,
+                gearing_2: 3.0,
+                margin: 0.005,
+                floor: 0.0,
+                cap: 0.12,
+                fixed_rate: 0.03,
+            },
+        ],
+        call_indices: vec![0, 1],
+        memory_weight: 0.0,
+        initial_coupon_rate: 0.03,
+        is_receiver_of_steepener: true,
+    };
+    assert!(matches!(
+        price_qg2f_sv_bermudan_steepener_adi(&model, &curve, &curve, &close_steep, &adi_cfg),
+        Err(Qg2fSvError::InvalidSchedule(_))
+    ));
+    assert!(matches!(
+        price_qg2f_sv_bermudan_steepener_qe_mc(&model, &curve, &curve, &close_steep, &mc_cfg),
+        Err(Qg2fSvError::InvalidSchedule(_))
+    ));
+    assert!(matches!(
+        price_qg2f_sv_bermudan_steepener_simd_aad(&model, &curve, &curve, &close_steep, &mc_cfg),
+        Err(Qg2fSvError::InvalidSchedule(_))
+    ));
+
+    // 3. `ab_outer_paths == 1 && ab_inner_paths > 0` rejected upfront with InvalidParameter.
+    let bad_ab_cfg = Qg2fSvMcConfig {
+        ab_outer_paths: 1,
+        ab_inner_paths: 8,
+        ..mc_cfg
+    };
+    let good_berm = Qg2fSvBermudanSwaptionSpec::co_terminal(
+        10_000.0,
+        &[1.0, 2.0],
+        &annual_schedule(1.0, 4),
+        0.03,
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        price_qg2f_sv_bermudan_swaption_qe_mc(&model, &curve, &curve, &good_berm, &bad_ab_cfg),
+        Err(Qg2fSvError::InvalidParameter(_))
+    ));
+    let good_cms = Qg2fSvCmsSpreadSpec::spread(
+        10_000.0,
+        1.0,
+        1.0,
+        1.0,
+        annual_schedule(1.0, 10),
+        annual_schedule(1.0, 2),
+        0.0,
+        true,
+    );
+    assert!(matches!(
+        price_qg2f_sv_cms_spread_qe_mc(&model, &curve, &curve, &good_cms, &bad_ab_cfg),
+        Err(Qg2fSvError::InvalidParameter(_))
+    ));
+
+    // 4. Empty unvalidated `pillars` must not panic in `lyapunov_y_bar` or `pillar_at`.
+    let empty_pillars_model = Qg2fSvModel::new(0.03, 0.40, 0.8, 0.3, -0.5, -0.2, -0.1, vec![]);
+    assert_eq!(empty_pillars_model.lyapunov_y_bar(2.0), [0.0, 0.0, 0.0]);
+    assert_eq!(empty_pillars_model.pillar_at(2.0).sigma_1, 0.0);
+    assert!(matches!(
+        empty_pillars_model.validate(),
+        Err(Qg2fSvError::InvalidParameter(_))
+    ));
+}

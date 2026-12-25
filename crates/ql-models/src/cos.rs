@@ -1,5 +1,5 @@
 use crate::{BatesParams, Complex, ComplexUnitLogCharFunc, DoubleHestonParams, HestonParams};
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CosHestonEngine {
     pub n_terms: usize,
@@ -266,24 +266,341 @@ fn bates_jump_cumulants<T: Real>(p: &BatesParams<T>, expiry: T) -> (T, T, T) {
     (c2_jump, c1_jump, c4_jump)
 }
 
-// Integral of (1 - exp(x)) cos(om * (x-a)) on [a,0]. Combine the
-// two antiderivatives before division for narrow return windows.
-fn cos_put_vk<T: Real>(a: T, exp_m1: T, width: T, n: usize, om: T) -> T {
+// Integral of (1 - exp(x)) cos(om * (x-a)) on [a,0] at n = 0 (without the 2/width factor).
+#[inline]
+fn cos_put_vk_zero_unscaled<T: Real>(a: T, exp_m1: T) -> T {
     if a.val() >= 0.0 {
         return T::zero();
     }
-    let integral = if n == 0 {
-        if a.val() > -0.5 {
-            a * a * ql_math::ou_moments::decay_moment2(-a)
-        } else {
-            exp_m1 - a
-        }
+    if a.val() > -0.5 {
+        a * a * ql_math::ou_moments::decay_moment2(-a)
     } else {
-        let angle = -om * a;
-        let s = (angle * 0.5).sin();
-        (exp_m1 + s * s * 2. + angle.sin() / om) / (T::one() + om * om)
+        exp_m1 - a
+    }
+}
+
+// Integral of (1 - exp(x)) cos(om * (x-a)) on [a,0] for n >= 1 (without the 2/width factor),
+// supplied with precomputed (cos(-om * a), sin(-om * a)) from a re-anchored phasor recurrence.
+#[inline]
+fn cos_put_vk_phasor_unscaled<T: Real>(exp_m1: T, om: T, cos_ang: T, sin_ang: T) -> T {
+    let one_minus_cos = if cos_ang.val() > 0.0 {
+        (sin_ang * sin_ang) / (T::one() + cos_ang)
+    } else {
+        T::one() - cos_ang
     };
-    T::from_f64(2.) / width * integral
+    (exp_m1 + one_minus_cos + sin_ang / om) / (T::one() + om * om)
+}
+
+#[inline]
+fn complex_expm1_f64(w: Complex<f64>) -> Complex<f64> {
+    if w.re < -0.5 {
+        return w.exp() - Complex::one();
+    }
+    let sin_half = (w.im * 0.5).sin();
+    let (sin_im, cos_im) = w.im.sin_cos();
+    let re = w.re.exp_m1() * cos_im - sin_half * sin_half * 2.0;
+    let im = w.re.exp() * sin_im;
+    Complex::new(re, im)
+}
+
+/// Fast pure-`f64` forward + holomorphic reverse-mode adjoint kernel for single-strike
+/// Heston COS pricing on first-order AD scalars (`Dual<N>` and 1st-order `TapeVar`).
+/// Returns `None` on edge branches (`Dual2`, tiny `sigma_v`, high `|rho|`, small `|z|`)
+/// so callers seamlessly fall back to the generic `<T>` phasor kernel.
+#[allow(clippy::too_many_arguments)]
+fn try_heston_cos_single_adjoint<T: Real>(
+    p: &HestonParams<T>,
+    n_terms: usize,
+    spot: T,
+    strike: T,
+    rate: T,
+    div: T,
+    expiry: T,
+    window: (T, T),
+    df_r: T,
+    df_q: T,
+    is_call: bool,
+) -> Option<T> {
+    if T::needs_second_order() || n_terms == 0 {
+        return None;
+    }
+    let any_active = [
+        p.v0, p.kappa, p.theta, p.sigma_v, p.rho, spot, strike, rate, div, expiry,
+    ]
+    .iter()
+    .any(Real::has_nonzero_derivative_lanes);
+    if !any_active {
+        return None;
+    }
+    if !p.is_valid()
+        || ![spot, strike, rate, div, expiry, window.0, window.1]
+            .iter()
+            .all(Real::all_lanes_finite)
+        || spot.val() <= 0.0
+        || strike.val() <= 0.0
+        || expiry.val() <= 0.0
+        || p.sigma_v.val().abs() <= 1e-4
+        || p.rho.val().abs() > 0.9
+        || cos_parity(spot, window)(strike.val())
+    {
+        return None;
+    }
+
+    let x0 = log_moneyness(spot, strike);
+    let a = window.0 + x0;
+    let b = window.1 + x0;
+    let width = b - a;
+    let av = a.val();
+    let wv = width.val();
+    if !(av < 0.0 && wv > 0.0 && wv.is_finite() && x0.all_lanes_finite()) {
+        return None;
+    }
+
+    let v0 = p.v0.val();
+    let kap = p.kappa.val();
+    let theta = p.theta.val();
+    let sig = p.sigma_v.val();
+    let rho = p.rho.val();
+    let rv = rate.val();
+    let dv = div.val();
+    let tau = expiry.val();
+    let x0v = x0.val();
+
+    let sig2 = sig * sig;
+    let inv_sig2 = 1.0 / sig2;
+    let kt = kap * theta;
+    let kt_over_sig2 = kt * inv_sig2;
+    let exp_m1 = av.exp_m1();
+    let exp_a = exp_m1 + 1.0;
+    let inv_width = 1.0 / wv;
+    let d_om = std::f64::consts::PI * inv_width;
+
+    // Combined phase angle: u * ((rate - div) * tau + (x0 - a)).
+    let phase_coeff = (rv - dv) * tau + (x0v - av);
+    let d_phase = d_om * phase_coeff;
+    let (step_ps, step_pc) = d_phase.sin_cos();
+    let d_ang = -d_om * av;
+    let (step_as, step_ac) = d_ang.sin_cos();
+
+    // n = 0 term: phi(0) = 1, phase(0) = 1, vk_0 = exp(a) - 1 - a (with smooth series near 0).
+    let vk0 = cos_put_vk_zero_unscaled(av, exp_m1);
+    let mut put_sum = 0.5 * vk0;
+    let mut g_v0 = 0.0_f64;
+    let mut g_kap = 0.0_f64;
+    let mut g_theta = 0.0_f64;
+    let mut g_sig = 0.0_f64;
+    let mut g_sig2 = 0.0_f64;
+    let mut g_rho = 0.0_f64;
+    let mut g_rate = 0.0_f64;
+    let mut g_div = 0.0_f64;
+    let mut g_tau = 0.0_f64;
+    let mut g_a = 0.5 * exp_m1;
+    let mut g_width = 0.0_f64;
+    let mut g_x0 = 0.0_f64;
+
+    let mut ph_c = 1.0_f64;
+    let mut ph_s = 0.0_f64;
+    let mut ang_c = 1.0_f64;
+    let mut ang_s = 0.0_f64;
+
+    for n in 1..n_terms {
+        let nf = n as f64;
+        let u = d_om * nf;
+        if n & 31 == 0 {
+            let (ps, pc) = (d_phase * nf).sin_cos();
+            ph_c = pc;
+            ph_s = ps;
+            let (as_, ac) = (d_ang * nf).sin_cos();
+            ang_c = ac;
+            ang_s = as_;
+        } else {
+            let npc = ph_c * step_pc - ph_s * step_ps;
+            let nps = ph_s * step_pc + ph_c * step_ps;
+            ph_c = npc;
+            ph_s = nps;
+            let nac = ang_c * step_ac - ang_s * step_as;
+            let nas = ang_s * step_ac + ang_c * step_as;
+            ang_c = nac;
+            ang_s = nas;
+        }
+
+        let xi = Complex::new(kap, -rho * sig * u);
+        let u2iu = Complex::new(u * u, u);
+        let d2 = xi * xi + u2iu * sig2;
+        let z = d2 * (tau * tau);
+        if (xi.re.hypot(xi.im) * tau < 0.1 && u2iu.re.hypot(u2iu.im) * (sig2 * tau * tau) < 0.01)
+            || z.re.hypot(z.im) < 1e-10
+        {
+            return None;
+        }
+
+        let d = d2.sqrt();
+        let dot = xi.re * d.re + xi.im * d.im;
+        let (r_over_sig2, inv_xpd) = if dot > 0.0 {
+            let inv = Complex::one() / (xi + d);
+            (-u2iu * inv, inv)
+        } else {
+            ((xi - d) * inv_sig2, Complex::zero())
+        };
+        let r = r_over_sig2 * sig2;
+        let neg_dt = -d * tau;
+        let expm1_neg_dt = complex_expm1_f64(neg_dt);
+        let e_neg = expm1_neg_dt + Complex::one();
+        let inv_2d = Complex::one() / (d * 2.0);
+        let y = expm1_neg_dt * inv_2d;
+        let ry = r * y;
+        let omry = Complex::one() - ry;
+        let inv_omry = Complex::one() / omry;
+        let small_ry = ry.re.hypot(ry.im) < 0.01;
+
+        let (a_cf, bracket_a, log_ratio, dlog_ratio_dry) = if small_ry {
+            let mut lr = Complex::one();
+            let mut dlr = Complex::zero();
+            let mut pow = Complex::one();
+            for m in 1..=14 {
+                let mf = m as f64;
+                let inv_mp1 = 1.0 / (mf + 1.0);
+                dlr = dlr + pow * (mf * inv_mp1);
+                pow = pow * ry;
+                lr = lr + pow * inv_mp1;
+            }
+            let t_plus = Complex::from_real(tau) + y * lr * 2.0;
+            (r_over_sig2 * t_plus * kt, t_plus, lr, dlr)
+        } else {
+            let br = r * tau - omry.ln() * 2.0;
+            (br * kt_over_sig2, br, Complex::zero(), Complex::zero())
+        };
+        let b_cf = (u2iu * y) * inv_omry;
+        let l_cf = a_cf + b_cf * v0;
+        let phi_cf = l_cf.exp();
+        let p_n = phi_cf * Complex::new(ph_c, ph_s);
+
+        let one_minus_cos = if ang_c > 0.0 {
+            (ang_s * ang_s) / (1.0 + ang_c)
+        } else {
+            1.0 - ang_c
+        };
+        let den = 1.0 + u * u;
+        let inv_den = 1.0 / den;
+        let inv_u = 1.0 / u;
+        let vk_n = (exp_m1 + one_minus_cos + ang_s * inv_u) * inv_den;
+        put_sum += p_n.re * vk_n;
+
+        // Exact derivatives of vk_n w.r.t. a and u.
+        let dvk_da = (exp_a - u * ang_s - ang_c) * inv_den;
+        let dnum_du = -av * ang_s - (av * ang_c + ang_s * inv_u) * inv_u;
+        let dvk_du = (dnum_du - 2.0 * u * vk_n) * inv_den;
+        g_a += p_n.re * dvk_da;
+        let mut g_u_total = p_n.re * dvk_du;
+
+        // Holomorphic reverse-mode adjoint of Re[exp(i * u * phase_coeff + a_cf + b_cf * v0)] * vk_n.
+        let bar_l = p_n * vk_n;
+        let im_l = -bar_l.im;
+        g_u_total += im_l * phase_coeff;
+        g_rate += im_l * (u * tau);
+        g_div -= im_l * (u * tau);
+        g_tau += im_l * (u * (rv - dv));
+        g_x0 += im_l * u;
+        g_a -= im_l * u;
+
+        g_v0 += (bar_l * b_cf).re;
+        let bar_b_cf = bar_l * v0;
+        let mut bar_u2iu = bar_b_cf * (y * inv_omry);
+        let mut bar_y = bar_b_cf * (u2iu * inv_omry);
+        let mut bar_omry = bar_b_cf * (-b_cf * inv_omry);
+
+        let bar_ros = if small_ry {
+            let bar_kt = bar_l * (r_over_sig2 * bracket_a);
+            g_kap += (bar_kt * theta).re;
+            g_theta += (bar_kt * kap).re;
+            let bar_ros_a = bar_l * (bracket_a * kt);
+            let bar_tplus = bar_l * (r_over_sig2 * kt);
+            g_tau += bar_tplus.re;
+            bar_y = bar_y + bar_tplus * (log_ratio * 2.0);
+            let bar_ry = -bar_omry + bar_tplus * (y * dlog_ratio_dry * 2.0);
+            let bar_r = bar_ry * y;
+            bar_y = bar_y + bar_ry * r;
+            g_sig2 += (bar_r * r_over_sig2).re;
+            bar_ros_a + bar_r * sig2
+        } else {
+            let bar_pref = bar_l * bracket_a;
+            g_kap += (bar_pref * (theta * inv_sig2)).re;
+            g_theta += (bar_pref * (kap * inv_sig2)).re;
+            g_sig2 -= (bar_pref * (kt_over_sig2 * inv_sig2)).re;
+            let bar_br = bar_l * kt_over_sig2;
+            let mut bar_r = bar_br * tau;
+            g_tau += (bar_br * r).re;
+            bar_omry = bar_omry + bar_br * (inv_omry * -2.0);
+            let bar_ry = -bar_omry;
+            bar_r = bar_r + bar_ry * y;
+            bar_y = bar_y + bar_ry * r;
+            g_sig2 += (bar_r * r_over_sig2).re;
+            bar_r * sig2
+        };
+
+        g_tau += (bar_y * (e_neg * -0.5)).re;
+        let mut bar_d = bar_y * (-(e_neg * tau + y * 2.0) * inv_2d);
+        let mut bar_xi = if dot > 0.0 {
+            bar_u2iu = bar_u2iu + bar_ros * (-inv_xpd);
+            let bar_xpd = bar_ros * (-r_over_sig2 * inv_xpd);
+            bar_d = bar_d + bar_xpd;
+            bar_xpd
+        } else {
+            let scaled = bar_ros * inv_sig2;
+            bar_d = bar_d - scaled;
+            g_sig2 -= (bar_ros * (r_over_sig2 * inv_sig2)).re;
+            scaled
+        };
+
+        let bar_d2 = bar_d * inv_2d;
+        bar_xi = bar_xi + bar_d2 * (xi * 2.0);
+        bar_u2iu = bar_u2iu + bar_d2 * sig2;
+        g_sig2 += (bar_d2 * u2iu).re;
+
+        g_u_total += bar_u2iu.re * (2.0 * u) - bar_u2iu.im;
+        g_kap += bar_xi.re;
+        g_rho += bar_xi.im * (sig * u);
+        g_sig += bar_xi.im * (rho * u);
+        g_u_total += bar_xi.im * (rho * sig);
+        g_width -= g_u_total * (u * inv_width);
+    }
+
+    g_sig += g_sig2 * (2.0 * sig);
+    let two_inv_width = 2.0 * inv_width;
+    let put_val = put_sum * two_inv_width;
+    let grad = [
+        g_v0 * two_inv_width,
+        g_kap * two_inv_width,
+        g_theta * two_inv_width,
+        g_sig * two_inv_width,
+        g_rho * two_inv_width,
+        g_rate * two_inv_width,
+        g_div * two_inv_width,
+        g_tau * two_inv_width,
+        g_a * two_inv_width,
+        g_width * two_inv_width - put_val * inv_width,
+        g_x0 * two_inv_width,
+    ];
+    if !put_val.is_finite() || !grad.iter().all(|g| g.is_finite()) {
+        return None;
+    }
+
+    let inputs = [
+        p.v0, p.kappa, p.theta, p.sigma_v, p.rho, rate, div, expiry, a, width, x0,
+    ];
+    let put_coeff = T::lift_jet2_fn(
+        &inputs,
+        put_val,
+        |i| ScaledJetCoeff::from_f64(grad[i]),
+        |_, _| ScaledJetCoeff::ZERO,
+    );
+    let put = strike * df_r * put_coeff;
+    let out = if is_call {
+        put + spot * df_q - strike * df_r
+    } else {
+        put
+    };
+    out.all_lanes_finite().then_some(out)
 }
 
 #[derive(Clone, Copy)]
@@ -338,16 +655,69 @@ pub(crate) fn cos_price_single_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T
     let (a, b) = (window.0 + x0, window.1 + x0);
     let width = b - a;
     let exp_m1 = a.exp_m1();
+    let inv_width = T::one() / width;
+    let d_om = T::from_f64(std::f64::consts::PI) * inv_width;
+    let d_phase = d_om * (x0 - a);
+    let step_pc = d_phase.cos();
+    let step_ps = d_phase.sin();
+    let a_neg = a.val() < 0.0;
+    let (d_ang, step_ac, step_as) = if a_neg {
+        let da = -d_om * a;
+        (da, da.cos(), da.sin())
+    } else {
+        (T::zero(), T::one(), T::zero())
+    };
     let mut put = T::zero();
-    for n in 0..n_terms {
-        let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
-        let ph_n = cf(Complex::from_real(om));
-        let vk = cos_put_vk(a, exp_m1, width, n, om);
-        let phase = Complex::new(T::zero(), om * (x0 - a)).exp();
-        let term = (ph_n * phase).re * vk;
-        put += if n == 0 { term * 0.5 } else { term };
+    if n_terms > 0 {
+        let ph_0 = cf(Complex::zero());
+        let vk_0 = cos_put_vk_zero_unscaled(a, exp_m1);
+        put += (ph_0 * (vk_0 * 0.5)).re;
     }
-    let put = strike * df_r * put;
+    let mut ph_c = T::one();
+    let mut ph_s = T::zero();
+    let mut ang_c = T::one();
+    let mut ang_s = T::zero();
+    for n in 1..n_terms {
+        let nf = n as f64;
+        let om = d_om * nf;
+        if n == 1 {
+            ph_c = step_pc;
+            ph_s = step_ps;
+            if a_neg {
+                ang_c = step_ac;
+                ang_s = step_as;
+            }
+        } else if n & 31 == 0 {
+            let p_th = d_phase * nf;
+            ph_c = p_th.cos();
+            ph_s = p_th.sin();
+            if a_neg {
+                let a_th = d_ang * nf;
+                ang_c = a_th.cos();
+                ang_s = a_th.sin();
+            }
+        } else {
+            let npc = ph_c * step_pc - ph_s * step_ps;
+            let nps = ph_s * step_pc + ph_c * step_ps;
+            ph_c = npc;
+            ph_s = nps;
+            if a_neg {
+                let nac = ang_c * step_ac - ang_s * step_as;
+                let nas = ang_s * step_ac + ang_c * step_as;
+                ang_c = nac;
+                ang_s = nas;
+            }
+        }
+        let ph_n = cf(Complex::from_real(om));
+        let vk = if a_neg {
+            cos_put_vk_phasor_unscaled(exp_m1, om, ang_c, ang_s)
+        } else {
+            T::zero()
+        };
+        let weighted_ph = ph_n * vk;
+        put += weighted_ph.re * ph_c - weighted_ph.im * ph_s;
+    }
+    let put = strike * df_r * put * (inv_width * 2.0);
     if is_call {
         put + spot * df_q - strike * df_r
     } else {
@@ -419,12 +789,49 @@ pub(crate) fn cos_price_strip_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>
         CosStripTermLimit::Clamp(max_terms) => (required as usize).max(n_terms).min(max_terms),
     };
     let exp_m1 = a.exp_m1();
+    let inv_width = T::one() / width;
+    let two_inv_width = inv_width * 2.0;
+    let d_om = T::from_f64(std::f64::consts::PI) * inv_width;
+    let a_neg = a.val() < 0.0;
+    let (d_ang, step_ac, step_as) = if a_neg {
+        let da = -d_om * a;
+        (da, da.cos(), da.sin())
+    } else {
+        (T::zero(), T::one(), T::zero())
+    };
     let mut terms = Vec::with_capacity(n_terms);
-    for n in 0..n_terms {
-        let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
+    if n_terms > 0 {
+        let ph_0 = cf(Complex::zero());
+        let vk_0 = cos_put_vk_zero_unscaled(a, exp_m1);
+        terms.push(ph_0 * (vk_0 * 0.5));
+    }
+    let mut ang_c = T::one();
+    let mut ang_s = T::zero();
+    for n in 1..n_terms {
+        let nf = n as f64;
+        let om = d_om * nf;
+        if a_neg {
+            if n == 1 {
+                ang_c = step_ac;
+                ang_s = step_as;
+            } else if n & 31 == 0 {
+                let a_th = d_ang * nf;
+                ang_c = a_th.cos();
+                ang_s = a_th.sin();
+            } else {
+                let nac = ang_c * step_ac - ang_s * step_as;
+                let nas = ang_s * step_ac + ang_c * step_as;
+                ang_c = nac;
+                ang_s = nas;
+            }
+        }
         let ph_n = cf(Complex::from_real(om));
-        let vk = cos_put_vk(a, exp_m1, width, n, om);
-        terms.push((om, ph_n, vk));
+        let vk = if a_neg {
+            cos_put_vk_phasor_unscaled(exp_m1, om, ang_c, ang_s)
+        } else {
+            T::zero()
+        };
+        terms.push(ph_n * vk);
     }
     let df_r = (-rate * expiry).exp();
     let df_q = (-div * expiry).exp();
@@ -436,13 +843,33 @@ pub(crate) fn cos_price_strip_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>
                 return intrinsic(spot_df_q, strike * df_r, is_call);
             }
             let x0 = log_moneyness(spot, strike);
-            let mut put = T::zero();
-            for (n, (om, ph_n, vk)) in terms.iter().enumerate() {
-                let phase = Complex::new(T::zero(), *om * (x0 - a)).exp();
-                let term = (*ph_n * phase).re * *vk;
-                put += if n == 0 { term * 0.5 } else { term };
+            let d_phase = d_om * (x0 - a);
+            let step_pc = d_phase.cos();
+            let step_ps = d_phase.sin();
+            let mut put = if terms.is_empty() {
+                T::zero()
+            } else {
+                terms[0].re
+            };
+            let mut ph_c = T::one();
+            let mut ph_s = T::zero();
+            for (n, weighted_ph) in terms.iter().enumerate().skip(1) {
+                if n == 1 {
+                    ph_c = step_pc;
+                    ph_s = step_ps;
+                } else if n & 31 == 0 {
+                    let p_th = d_phase * (n as f64);
+                    ph_c = p_th.cos();
+                    ph_s = p_th.sin();
+                } else {
+                    let npc = ph_c * step_pc - ph_s * step_ps;
+                    let nps = ph_s * step_pc + ph_c * step_ps;
+                    ph_c = npc;
+                    ph_s = nps;
+                }
+                put += weighted_ph.re * ph_c - weighted_ph.im * ph_s;
             }
-            let put = strike * df_r * put;
+            let put = strike * df_r * put * two_inv_width;
             if is_call {
                 put + spot_df_q - strike * df_r
             } else {
@@ -508,22 +935,48 @@ impl CosHestonEngine {
         if let Some(price) = gaussian_payoff(p, spot, rate, div, expiry, is_call) {
             return price(strike);
         }
-        self.price_single_impl_with_c4(
-            |u| p.char_func_unit_spot(u, rate, div, expiry),
+        if expiry.val() == 0.0 {
+            return intrinsic(spot, strike, is_call);
+        }
+        let window = self.heston_cos_window(
             p.v0,
             p.theta,
             p.sigma_v,
             p.kappa,
             p.rho,
-            spot,
             rate,
             div,
             expiry,
+            T::zero(),
+            T::zero(),
+            T::zero(),
+        );
+        let df_r = (-rate * expiry).exp();
+        let df_q = (-div * expiry).exp();
+        if let Some(fast) = try_heston_cos_single_adjoint(
+            p,
+            self.n_terms,
+            spot,
             strike,
+            rate,
+            div,
+            expiry,
+            window,
+            df_r,
+            df_q,
             is_call,
-            T::zero(),
-            T::zero(),
-            T::zero(),
+        ) {
+            return fast;
+        }
+        cos_price_single_kernel(
+            |u| p.char_func_unit_spot(u, rate, div, expiry),
+            self.n_terms,
+            spot,
+            strike,
+            window,
+            df_r,
+            df_q,
+            is_call,
         )
     }
     /// With absorbing zero variance and active zero jump intensity, derivatives

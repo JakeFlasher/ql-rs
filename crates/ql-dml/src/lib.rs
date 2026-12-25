@@ -21,3 +21,6 @@ pub use random_features::*;
 
 pub mod deep_and_signature_hedging;
 pub use deep_and_signature_hedging::*;
+
+pub mod nonlinear_fbsde;
+pub use nonlinear_fbsde::*;

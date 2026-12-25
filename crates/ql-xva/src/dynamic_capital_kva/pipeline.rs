@@ -46,7 +46,7 @@ pub(crate) struct DynPrimalPathData<T: Real> {
     pub(crate) v_all: Vec<T>,
     pub(crate) cf_all: Vec<T>,
     pub(crate) berm_policies: Vec<FittedBermudanPolicy>,
-    pub(crate) saccr_layout: DynSaccrLayout,
+    pub(crate) saccr_layout: DynSaccrLayout<T>,
     pub(crate) sa_cva_layout: DynSaCvaLayout,
     pub(crate) fmap: FactorMappingSchedule,
     pub(crate) dv_dx_all: Vec<T>,
@@ -70,7 +70,20 @@ pub(crate) fn evaluate_dynamic_primal_bundle<T: Real>(
 
     let (curves, inf_curves, cam) = build_curves_and_cam_ext(market, extensions)?;
     let precomp = TradeEvalPrecomp::build(&cam, &inf_curves, extensions, trades, times)?;
-    let grid = CgSimulationGrid::new(config, trades, times, &cam, &curves)?;
+    let grid = if let Some(jy) = &options.inf_jy {
+        let mut sim_times = build_sim_grid(trades, times);
+        let max_exp = times.last().copied().unwrap_or(0.0);
+        for tr in &jy.trades {
+            if tr.maturity > 0.0 && tr.maturity <= max_exp + time_tol(max_exp) {
+                sim_times.push(tr.maturity);
+            }
+        }
+        sim_times.sort_by(f64::total_cmp);
+        sim_times.dedup_by(|a, b| (*a - *b).abs() <= time_tol(a.abs().max(b.abs())));
+        CgSimulationGrid::from_sim_grid(config, sim_times, times, &cam, &curves)?
+    } else {
+        CgSimulationGrid::new(config, trades, times, &cam, &curves)?
+    };
     let (states, nums) = grid.simulate(&cam, &curves, &cam.initial_state())?;
     let np = config.n_paths;
     let nt = times.len();
@@ -136,6 +149,7 @@ pub(crate) fn evaluate_dynamic_primal_bundle<T: Real>(
 
     // Fit Bermudan swaption AMC policies once in f64 (Danskin envelope).
     let mut berm_policies = Vec::new();
+    let mut berm_mtm: Vec<Vec<T>> = Vec::new();
     if trades
         .iter()
         .any(|t| matches!(t, CgXvaTradeSpec::BermudanSwaption(_)))
@@ -189,6 +203,7 @@ pub(crate) fn evaluate_dynamic_primal_bundle<T: Real>(
                     cf_tr[off + i] += bcf[i];
                 }
             }
+            berm_mtm.push(bm);
             if need_cfd {
                 let mut prev_t = 0.0;
                 for (m, (&t_m, &sk)) in times.iter().zip(&grid.exp_to_sim).enumerate() {
@@ -241,7 +256,12 @@ pub(crate) fn evaluate_dynamic_primal_bundle<T: Real>(
         options.capital.cva_capital_method,
         DynamicCvaCapitalMethod::SaCva
     ) || options.capital.fca_cva_deduction_weight.val() > 0.0
-        || options.record_t0_snapshot;
+        || options
+            .capital
+            .fca_cva_deduction_weight
+            .has_nonzero_derivative_lanes()
+        || options.record_t0_snapshot
+        || record_cache;
 
     let saccr_layout = build_saccr_layout(market, extensions, options, trades);
     let sa_cva_layout = build_sa_cva_layout(market, extensions, options)?;
@@ -390,18 +410,19 @@ pub(crate) fn evaluate_dynamic_primal_bundle<T: Real>(
 
             // Add Bermudan state gradients (physical swap post-exercise; continuation pre-exercise).
             if need_surrogate && !berm_policies.is_empty() {
-                for pol in &berm_policies {
+                for (bi, pol) in berm_policies.iter().enumerate() {
                     let mut tr_grad = vec![T::zero(); dim];
                     eval_bermudan_state_grad(
                         &cam,
                         &curves,
+                        bi,
                         pol,
                         m,
                         sk,
                         p,
                         t_m,
                         st,
-                        n0_m,
+                        berm_mtm[bi][idx],
                         st_at,
                         &mut tr_grad,
                         &mut resets_all[idx],
@@ -494,8 +515,8 @@ pub(crate) fn evaluate_dynamic_primal_bundle<T: Real>(
     // Optional legacy static add-on schedule (used only in StaticAddonLegacy mode).
     let (legacy_addon_tr, legacy_addon_agg, legacy_addon_dfx) =
         if options.capital.saccr_mode == DynamicSaCcrMode::StaticAddonLegacy {
-            build_legacy_addon_schedule(
-                &options.capital,
+            build_addon_schedule_from_specs(
+                &options.capital.legacy_trade_addons,
                 trades,
                 market,
                 extensions,
@@ -610,177 +631,32 @@ pub(crate) fn build_cumulative_a_matrices<T: Real>(
     out
 }
 
-pub(crate) fn build_legacy_addon_schedule<T: Real>(
-    spec: &DynamicCapitalKvaSpec<T>,
-    trades: &[CgXvaTradeSpec],
-    mkt: &CgXvaMarketInputs<T>,
-    ext: &CgXvaMarketExtensions<T>,
-    times: &[f64],
-    margined: bool,
-    mpor: f64,
-) -> (Vec<T>, Vec<T>, Vec<f64>) {
-    let (nt, n_fx) = (times.len(), mkt.fx_spots.len());
-    let addon_at = |a: &CgXvaKvaTradeAddonSpec, t_m: f64| -> f64 {
-        if t_m >= a.maturity - time_tol(a.maturity) {
-            return 0.0;
-        }
-        let tau = (a.maturity - t_m).max(1e-8);
-        let sd = if a.use_supervisory_duration {
-            (1.0 - (-0.05 * tau).exp()) / 0.05
-        } else {
-            1.0
-        };
-        let mf_u = tau.clamp(10.0 / 252.0, 1.0).sqrt();
-        let mf = if margined {
-            mf_u.min(1.5 * mpor.max(10.0 / 252.0).sqrt())
-        } else {
-            mf_u
-        };
-        a.supervisory_factor * a.effective_notional * sd * mf
-    };
-    let pairs: Vec<(CgXvaKvaTradeAddonSpec, Option<usize>)> = if spec.legacy_trade_addons.is_empty()
-    {
-        trades
-            .iter()
-            .map(|t| {
-                let a = CgXvaKvaTradeAddonSpec::from_trade_with_extensions(t, mkt, ext);
-                let fx_i = legacy_trade_fx_idx(t, mkt, ext);
-                (a, fx_i)
-            })
-            .collect()
-    } else {
-        spec.legacy_trade_addons
-            .iter()
-            .map(|a| (a.clone(), None))
-            .collect()
-    };
-    let mut per_tr = vec![T::zero(); pairs.len() * nt];
-    let mut agg = vec![T::zero(); nt];
-    let mut dfx = vec![0.0; nt * n_fx];
-    for (i, (a, fx_i)) in pairs.iter().enumerate() {
-        for (m, &t) in times.iter().enumerate() {
-            let v = addon_at(a, t);
-            let vt = if let Some(f) = *fx_i
-                && let Some(&sp) = mkt.fx_spots.get(f)
-                && sp.val().abs() > 0.0
-            {
-                let sc = v / sp.val().abs();
-                dfx[m * n_fx + f] += sc * sp.val().signum();
-                T::from_f64(sc) * if sp.val() >= 0.0 { sp } else { -sp }
-            } else {
-                T::from_f64(v)
-            };
-            per_tr[i * nt + m] = vt;
-            agg[m] += vt;
-        }
-    }
-    (per_tr, agg, dfx)
-}
-
-fn legacy_trade_fx_idx<T: Real>(
-    trade: &CgXvaTradeSpec,
-    mkt: &CgXvaMarketInputs<T>,
-    ext: &CgXvaMarketExtensions<T>,
-) -> Option<usize> {
-    let fx = |c: usize| {
-        if c == 0 {
-            1.0
-        } else {
-            mkt.fx_spots.get(c - 1).map_or(1.0, |s| s.val().abs())
-        }
-    };
-    match trade {
-        CgXvaTradeSpec::VanillaSwap(s) => s.ccy_idx.checked_sub(1),
-        CgXvaTradeSpec::FxForward(f) => {
-            if f.foreign_ccy_idx > 0
-                && f.foreign_notional.abs() * fx(f.foreign_ccy_idx) > f.domestic_notional.abs()
-            {
-                Some(f.foreign_ccy_idx - 1)
-            } else {
-                None
-            }
-        }
-        CgXvaTradeSpec::ConstNotionalXccy(x) => {
-            if x.foreign_ccy_idx > 0
-                && x.foreign_notional.abs() * fx(x.foreign_ccy_idx) > x.domestic_notional.abs()
-            {
-                Some(x.foreign_ccy_idx - 1)
-            } else {
-                None
-            }
-        }
-        CgXvaTradeSpec::BermudanSwaption(b) => b.ccy_idx.checked_sub(1),
-        CgXvaTradeSpec::FxOption(o) => o.foreign_ccy_idx.checked_sub(1),
-        CgXvaTradeSpec::MtmResetXccy(x) => x.foreign_ccy_idx.checked_sub(1),
-        CgXvaTradeSpec::Zciis(z) => ext
-            .inflation_factors
-            .get(z.inf_idx)
-            .and_then(|f| f.ccy_idx.checked_sub(1)),
-        CgXvaTradeSpec::Cds(c) => c.ccy_idx.checked_sub(1),
-    }
-}
-
+/// Enforces exact per-node Euler conservation $\sum_i x_i = \text{target}$ by scaling
+/// proportionally when $|\sum_i x_i| > \text{EULER\_ZERO\_TOL}$, or distributing uniformly otherwise.
 #[inline]
-pub(crate) fn eval_mta_gate_dyn<T: Real>(delta: T, csa: &CgXvaCsaSpec<T>) -> T {
-    let (mta, abs_d) = if delta.val() >= 0.0 {
-        (csa.mta_call, delta)
+fn enforce_euler_sum<T: Real>(
+    buf: &mut [T],
+    n_tr: usize,
+    stride: usize,
+    idx: usize,
+    target: T,
+    sum: T,
+) {
+    let rem = target - sum;
+    if rem.val().abs() <= 1e-15 {
+        return;
+    }
+    if sum.val().abs() > EULER_ZERO_TOL {
+        let scale = target / sum;
+        for ti in 0..n_tr {
+            buf[ti * stride + idx] *= scale;
+        }
     } else {
-        (csa.mta_post, -delta)
-    };
-    if mta.val() == 0.0 {
-        return T::one();
+        let share = rem * T::from_f64(1.0 / n_tr as f64);
+        for ti in 0..n_tr {
+            buf[ti * stride + idx] += share;
+        }
     }
-    if csa.mta_smooth_eps == 0.0 {
-        return if abs_d.val() >= mta.val() {
-            T::one()
-        } else {
-            T::zero()
-        };
-    }
-    let km = T::from_f64(4.0) * mta;
-    let eps_t = T::from_f64(csa.mta_smooth_eps);
-    let eps_eff = km * eps_t / (km * km + eps_t * eps_t).sqrt();
-    let u = (abs_d - mta) / eps_eff;
-    if u.val() <= 0.0 {
-        T::zero()
-    } else if u.val() >= 1.0 {
-        T::one()
-    } else {
-        let u2 = u * u;
-        u2 * u * (T::from_f64(10.0) - T::from_f64(15.0) * u + T::from_f64(6.0) * u2)
-    }
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_unpaid_cf_dyn<T: Real>(
-    inc: bool,
-    lag: usize,
-    m: usize,
-    p: usize,
-    np: usize,
-    n0_m: T,
-    cf: &[T],
-    cfd: &[T],
-    n0: &[T],
-    off: usize,
-) -> T {
-    if !inc {
-        return T::zero();
-    }
-    if lag == 0 {
-        return cfd[off + m * np + p];
-    }
-    let mut acc = T::zero();
-    for j in (m + 1).saturating_sub(lag)..=m {
-        let cj = cf[off + j * np + p];
-        acc += if j == m {
-            cj
-        } else {
-            cj * (n0_m / n0[j * np + p])
-        };
-    }
-    acc
 }
 
 /// Core pipeline computing CSA collateral, CRE52/Legacy SA-CCR, Differential-Surrogate MAR50
@@ -795,7 +671,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
     cam: &CrossAssetModel<T>,
     grid: &CgSimulationGrid<T>,
     times: &[f64],
-    saccr_layout: &DynSaccrLayout,
+    saccr_layout: &DynSaccrLayout<T>,
     sa_cva_layout: &DynSaCvaLayout,
     fmap: &FactorMappingSchedule,
     j_step: &[Vec<f64>],
@@ -847,7 +723,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
     let mut csa_icall = vec![false; if record_cache { nt * np } else { 0 }];
 
     if let Some(csa) = &options.csa {
-        let c0 = eval_csa_target_dyn(t0_mtm, csa);
+        let c0 = eval_csa_target(t0_mtm, csa);
         for p in 0..np {
             let mut cp = c0;
             for m in 0..nt {
@@ -857,14 +733,14 @@ fn run_dynamic_capital_pipeline<T: Real>(
                 } else {
                     t0_mtm
                 };
-                let tgt = eval_csa_target_dyn(vl, csa);
+                let tgt = eval_csa_target(vl, csa);
                 let d = tgt - cp;
                 if record_cache {
-                    let (th, dm, ic) = mta_partials_dyn(d.val(), csa);
+                    let (th, dm, ic) = mta_partials(d.val(), csa);
                     (csa_vlag[idx], csa_th[idx], csa_dmta[idx], csa_icall[idx]) =
                         (vl.val(), th, dm, ic);
                 }
-                let g = eval_mta_gate_dyn(d, csa);
+                let g = eval_mta_gate(d, csa);
                 cp = if g.val() == 1.0 && !g.has_nonzero_derivative_lanes() {
                     tgt
                 } else {
@@ -887,8 +763,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
         prev_t = times[m];
         for p in 0..np {
             let idx = m * np + p;
-            let cfu =
-                eval_unpaid_cf_dyn(inc_cf, lag, m, p, np, n0[idx], cf_all, cf_date_all, n0, 0);
+            let cfu = eval_unpaid_cf(inc_cf, lag, m, p, np, n0[idx], cf_all, cf_date_all, n0, 0);
             exp_net[idx] = v_all[idx] - c_all[idx] + cfu;
         }
     }
@@ -931,7 +806,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
                         c_val * inv_n
                     };
                     let cfui = if dt_pos || lag == 0 {
-                        eval_unpaid_cf_dyn(inc_cf, lag, m, p, np, n0_m, cf_tr, cf_date_tr, n0, off)
+                        eval_unpaid_cf(inc_cf, lag, m, p, np, n0_m, cf_tr, cf_date_tr, n0, off)
                     } else {
                         T::zero()
                     };
@@ -1004,7 +879,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
                         d_ead_d_addon: (al * dpa).val(),
                         d_em_d_exp: (d_rc + dpe).val(),
                         d_em_d_addon: dpa.val(),
-                        d_rc_d_th_mta_nica: 0.0,
+                        d_rc_d_floor: 0.0,
                         d_addon_d_fx_state: vec![0.0; n_fx],
                         d_addon_d_opt_fwd: Vec::new(),
                     });
@@ -1040,7 +915,6 @@ fn run_dynamic_capital_pipeline<T: Real>(
                     config.mpor_years,
                     t_m,
                     v_all[idx],
-                    c_all[idx],
                     exp_net[idx],
                     &fx_buf,
                     opt_sl,
@@ -1053,32 +927,11 @@ fn run_dynamic_capital_pipeline<T: Real>(
                 ead_all[idx] = ev.report.ead;
                 em_lr_all[idx] = ev.em_lr;
                 if want_euler {
-                    let e_tot = exp_net[idx];
-                    let rc_tot = ev.report.rc;
-                    let e_pos = e_tot.val() > 0.0;
-                    // Exact Euler attribution for RC + PFE + EM_LR preserving sum_i = net.
-                    let rc_ratio = if e_pos && e_tot.val().abs() > EULER_ZERO_TOL {
-                        rc_tot / e_tot
-                    } else {
-                        T::zero()
-                    };
-                    let inv_n = T::from_f64(1.0 / total_tr as f64);
                     let mut sum_ead_i = T::zero();
                     let mut sum_em_i = T::zero();
                     for ti in 0..total_tr {
                         let ei = exp_tr[ti * nt * np + idx];
                         let ai = ev.trade_addon_euler[ti];
-                        let rci = if e_pos && e_tot.val().abs() > EULER_ZERO_TOL {
-                            rc_ratio * ei
-                        } else {
-                            rc_tot * inv_n
-                        };
-                        let pfe_i = (ev.d_ead_d_exp / T::from_f64(spec.saccr_alpha)
-                            - if e_pos { T::one() } else { T::zero() })
-                            * ei
-                            + (ev.d_ead_d_addon / T::from_f64(spec.saccr_alpha)) * ai;
-                        // Simpler exact degree-1 decomposition: d_ead_d_exp * ei + d_ead_d_addon * ai
-                        let _ = (rci, pfe_i);
                         let ead_i = ev.d_ead_d_exp * ei + ev.d_ead_d_addon * ai;
                         let em_i = ev.d_em_d_exp * ei + ev.d_em_d_addon * ai;
                         ead_tr[ti * nt * np + idx] = ead_i;
@@ -1086,34 +939,15 @@ fn run_dynamic_capital_pipeline<T: Real>(
                         sum_ead_i += ead_i;
                         sum_em_i += em_i;
                     }
-                    // Distribute any non-homogeneous residual (e.g. non-zero CSA threshold/MTA/NICA
-                    // or absolute SmoothC2 offset) proportionally to Euler weights so sum_i == net.
-                    let rem_ead = ev.report.ead - sum_ead_i;
-                    if rem_ead.val().abs() > 1e-15 {
-                        if sum_ead_i.val().abs() > EULER_ZERO_TOL {
-                            let scale = ev.report.ead / sum_ead_i;
-                            for ti in 0..total_tr {
-                                ead_tr[ti * nt * np + idx] *= scale;
-                            }
-                        } else {
-                            for ti in 0..total_tr {
-                                ead_tr[ti * nt * np + idx] += rem_ead * inv_n;
-                            }
-                        }
-                    }
-                    let rem_em = ev.em_lr - sum_em_i;
-                    if rem_em.val().abs() > 1e-15 {
-                        if sum_em_i.val().abs() > EULER_ZERO_TOL {
-                            let scale = ev.em_lr / sum_em_i;
-                            for ti in 0..total_tr {
-                                em_lr_tr[ti * nt * np + idx] *= scale;
-                            }
-                        } else {
-                            for ti in 0..total_tr {
-                                em_lr_tr[ti * nt * np + idx] += rem_em * inv_n;
-                            }
-                        }
-                    }
+                    enforce_euler_sum(
+                        &mut ead_tr,
+                        total_tr,
+                        nt * np,
+                        idx,
+                        ev.report.ead,
+                        sum_ead_i,
+                    );
+                    enforce_euler_sum(&mut em_lr_tr, total_tr, nt * np, idx, ev.em_lr, sum_em_i);
                 }
                 if record_cache {
                     saccr_cache.push(SaccrNodeCache {
@@ -1121,7 +955,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
                         d_ead_d_addon: ev.d_ead_d_addon.val(),
                         d_em_d_exp: ev.d_em_d_exp.val(),
                         d_em_d_addon: ev.d_em_d_addon.val(),
-                        d_rc_d_th_mta_nica: ev.d_rc_d_th_mta_nica.val(),
+                        d_rc_d_floor: ev.d_rc_d_floor.val(),
                         d_addon_d_fx_state: ev.d_addon_d_fx_state.iter().map(|x| x.val()).collect(),
                         d_addon_d_opt_fwd: ev
                             .d_addon_d_opt_fwd
@@ -1137,9 +971,9 @@ fn run_dynamic_capital_pipeline<T: Real>(
     // 3. Zero-Nested-MC Differential Conditional CVA Surrogate & MAR50 SA-CVA / BA-CVA.
     let need_cva_surr = matches!(spec.cva_capital_method, DynamicCvaCapitalMethod::SaCva)
         || spec.fca_cva_deduction_weight.val() > 0.0
-        || options.record_t0_snapshot;
-    let need_kva_proj =
-        spec.fungible_reserve_fraction.val() > 0.0 || spec.fca_kva_deduction_weight.val() > 0.0;
+        || spec.fca_cva_deduction_weight.has_nonzero_derivative_lanes()
+        || options.record_t0_snapshot
+        || record_cache;
 
     let mut cva_hat_all = path_buffer(nt, np, 1, T::zero())?;
     let mut cva_hat_tr = vec![T::zero(); if want_euler { total_tr * nt * np } else { 0 }];
@@ -1157,6 +991,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
     let mut cs_labels_tr = Vec::new();
     let mut jy_cva_grad = Vec::new();
     let mut jy_cva_grad_t0 = Vec::new();
+    let mut jy_cva_grad_tr = Vec::new();
 
     if need_cva_surr {
         let lbls = build_cva_differential_labels(
@@ -1173,6 +1008,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
         cs_labels_tr = lbls.cs_tr;
         jy_cva_grad = lbls.jy_grad;
         jy_cva_grad_t0 = lbls.jy_grad_t0;
+        jy_cva_grad_tr = lbls.jy_grad_tr;
     }
 
     let mut surr_fits: Vec<Option<DiffSurrogateFit<T>>> = (0..nt).map(|_| None).collect();
@@ -1192,6 +1028,10 @@ fn run_dynamic_capital_pipeline<T: Real>(
     let mut hedge_s_buf = vec![T::zero(); n_fac];
     let mut tr_cva_s_buf = vec![T::zero(); if want_euler { n_fac } else { 0 }];
     let mut tr_h_s_buf = vec![T::zero(); if want_euler { n_fac } else { 0 }];
+    let primal_only_cfg = DifferentialSurrogateConfig {
+        lambda_diff: 0.0,
+        ..spec.surrogate.clone()
+    };
 
     for m in 0..nt {
         let t_m = times[m];
@@ -1218,208 +1058,182 @@ fn run_dynamic_capital_pipeline<T: Real>(
             }
         }
 
-        // Fit Differential CVA Surrogate (and/or primal basis for KVA recursion) at step m.
-        if need_cva_surr || need_kva_proj {
-            let st_m = &exp_states[m * np * dim..(m + 1) * np * dim];
-            let (y_sl, z_sl) = if need_cva_surr {
-                (
-                    &y_cva[m * np..(m + 1) * np],
-                    &z_cva[m * np * dim..(m + 1) * np * dim],
-                )
-            } else {
-                (&[][..], &[][..])
-            };
-            let dummy_y = if need_cva_surr {
-                Vec::new()
-            } else {
-                vec![T::zero(); np]
-            };
-            let dummy_z = if need_cva_surr {
-                Vec::new()
-            } else {
-                vec![T::zero(); np * dim]
-            };
-            let fit = fit_diff_surrogate_internal(
-                st_m,
-                np,
-                dim,
-                if need_cva_surr { y_sl } else { &dummy_y },
-                if need_cva_surr { z_sl } else { &dummy_z },
-                &spec.surrogate,
-                true,
-            )?;
-
+        // Always fit primal basis (and Differential CVA Surrogate when needed) so KVA
+        // continuation reserves and boundary 0.0 adjoints are continuous and exact.
+        let st_m = &exp_states[m * np * dim..(m + 1) * np * dim];
+        let (y_sl, z_sl) = if need_cva_surr {
+            (
+                &y_cva[m * np..(m + 1) * np],
+                &z_cva[m * np * dim..(m + 1) * np * dim],
+            )
+        } else {
+            (&[][..], &[][..])
+        };
+        let dummy_y = if need_cva_surr {
+            Vec::new()
+        } else {
+            vec![T::zero(); np]
+        };
+        let dummy_z = if need_cva_surr {
+            Vec::new()
+        } else {
+            vec![T::zero(); np * dim]
+        };
+        let fit = fit_diff_surrogate_internal(
+            st_m,
+            np,
+            dim,
+            if need_cva_surr { y_sl } else { &dummy_y },
+            if need_cva_surr { z_sl } else { &dummy_z },
             if need_cva_surr {
-                for p in 0..np {
-                    cva_hat_all[m * np + p] = fit.y_hat[p];
-                }
-                // Project MAR50 credit spread tenor derivatives onto primal basis.
-                let mut cs_fitted = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-                for b in 0..5 {
-                    let lbl_b: Vec<T> = (0..np).map(|p| cs_labels[(m * np + p) * 5 + b]).collect();
-                    let (coeffs_b, fit_b) = project_on_primal_basis(&fit, &lbl_b, np);
-                    if record_cache {
-                        cs_proj_cache[m].0[b] = coeffs_b.iter().map(|x| x.val()).collect();
-                        cs_proj_cache[m].1[b] = fit_b.iter().map(|x| x.val()).collect();
-                    }
-                    cs_fitted[b] = fit_b;
-                }
-                let jy_fitted = if inf_jy_sim.is_some() {
-                    let lbl_j = &jy_cva_grad[m * np..(m + 1) * np];
-                    Some(project_on_primal_basis(&fit, lbl_j, np).1)
-                } else {
-                    None
-                };
+                &spec.surrogate
+            } else {
+                &primal_only_cfg
+            },
+            true,
+        )?;
 
-                // Per-trade projection onto the SAME factored differential & primal Cholesky systems
-                // for exact 1-pass Euler conservation sum_i s_i == s_net.
-                let mut tr_y_hat = Vec::new();
-                let mut tr_g_hat = Vec::new();
-                let mut tr_cs_fit = Vec::new();
+        if need_cva_surr {
+            for p in 0..np {
+                cva_hat_all[m * np + p] = fit.y_hat[p];
+            }
+            // Project MAR50 credit spread tenor derivatives onto primal basis.
+            let mut cs_fitted = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for b in 0..5 {
+                let lbl_b: Vec<T> = (0..np).map(|p| cs_labels[(m * np + p) * 5 + b]).collect();
+                let (coeffs_b, fit_b) = project_on_primal_basis(&fit, &lbl_b, np);
+                if record_cache {
+                    cs_proj_cache[m].0[b] = coeffs_b.iter().map(|x| x.val()).collect();
+                    cs_proj_cache[m].1[b] = fit_b.iter().map(|x| x.val()).collect();
+                }
+                cs_fitted[b] = fit_b;
+            }
+            let jy_fitted = if inf_jy_sim.is_some() {
+                let lbl_j = &jy_cva_grad[m * np..(m + 1) * np];
+                Some(project_on_primal_basis(&fit, lbl_j, np).1)
+            } else {
+                None
+            };
+
+            // Per-trade projection onto the SAME factored differential & primal Cholesky systems
+            // for exact 1-pass Euler conservation sum_i s_i == s_net.
+            let mut tr_g_hat = Vec::new();
+            let mut tr_cs_fit = Vec::new();
+            let mut tr_jy_fit: Option<Vec<T>> = None;
+            if want_euler {
+                let (ty, tg, tcs) = project_trade_cva_surrogates(
+                    &fit,
+                    np,
+                    dim,
+                    total_tr,
+                    &spec.surrogate,
+                    &y_cva_tr,
+                    &z_cva_tr,
+                    &cs_labels_tr,
+                    m,
+                    nt,
+                );
+                for ti in 0..total_tr {
+                    for p in 0..np {
+                        cva_hat_tr[(ti * nt + m) * np + p] = ty[ti * np + p];
+                    }
+                }
+                tr_g_hat = tg;
+                tr_cs_fit = tcs;
+                if inf_jy_sim.is_some() {
+                    let mut tjy = vec![T::zero(); total_tr * np];
+                    let n_base_tr = total_tr - inf_jy_sim.map_or(0, |s| s.t0_per_trade.len());
+                    for ti in n_base_tr..total_tr {
+                        let lbl_ji = &jy_cva_grad_tr[(ti * nt + m) * np..(ti * nt + m + 1) * np];
+                        let (_, fit_ji) = project_on_primal_basis(&fit, lbl_ji, np);
+                        tjy[ti * np..(ti + 1) * np].copy_from_slice(&fit_ji);
+                    }
+                    tr_jy_fit = Some(tjy);
+                }
+            }
+
+            let need_sacva_grad = record_cache || want_euler;
+            for p in 0..np {
+                let idx = m * np + p;
+                let g_p = &fit.g_hat[p * dim..(p + 1) * dim];
+                let cs_p = [
+                    cs_fitted[0][p],
+                    cs_fitted[1][p],
+                    cs_fitted[2][p],
+                    cs_fitted[3][p],
+                    cs_fitted[4][p],
+                ];
+                let gj_p = jy_fitted.as_ref().map(|v| v[p]);
+                map_to_mar50_sensitivities(
+                    cam,
+                    sa_cva_layout,
+                    fmap,
+                    spec,
+                    m + 1,
+                    t_m,
+                    g_p,
+                    &cs_p,
+                    gj_p,
+                    &mut cva_s_buf,
+                    &mut hedge_s_buf,
+                );
+                let (k_sa, d_cva_s, d_hedge_s) = eval_mar50_sa_cva_with_grad(
+                    &sa_cva_layout.prepared,
+                    &cva_s_buf,
+                    &hedge_s_buf,
+                    spec.smooth_mode,
+                    need_sacva_grad,
+                )?;
+                k_sa_cva_all[idx] = k_sa;
+                if record_cache {
+                    sa_cva_grad_cache[idx] = (
+                        d_cva_s.iter().map(|x| x.val()).collect(),
+                        d_hedge_s.iter().map(|x| x.val()).collect(),
+                    );
+                }
                 if want_euler {
-                    let (ty, tg, tcs) = project_trade_cva_surrogates(
-                        &fit,
-                        np,
-                        dim,
-                        total_tr,
-                        &spec.surrogate,
-                        &y_cva_tr,
-                        &z_cva_tr,
-                        &cs_labels_tr,
-                        m,
-                        nt,
-                    );
+                    let tot_dcva =
+                        accumulate_total_cva_factor_grad(sa_cva_layout, spec, &d_cva_s, &d_hedge_s);
+                    let mut sum_ki = T::zero();
                     for ti in 0..total_tr {
-                        for p in 0..np {
-                            cva_hat_tr[(ti * nt + m) * np + p] = ty[ti * np + p];
-                        }
-                    }
-                    tr_y_hat = ty;
-                    tr_g_hat = tg;
-                    tr_cs_fit = tcs;
-                }
-                let _ = tr_y_hat;
-
-                let need_sacva_grad = record_cache || want_euler;
-                for p in 0..np {
-                    let idx = m * np + p;
-                    let g_p = &fit.g_hat[p * dim..(p + 1) * dim];
-                    let cs_p = [
-                        cs_fitted[0][p],
-                        cs_fitted[1][p],
-                        cs_fitted[2][p],
-                        cs_fitted[3][p],
-                        cs_fitted[4][p],
-                    ];
-                    let gj_p = jy_fitted.as_ref().map(|v| v[p]);
-                    map_to_mar50_sensitivities(
-                        cam,
-                        sa_cva_layout,
-                        fmap,
-                        spec,
-                        m + 1,
-                        t_m,
-                        g_p,
-                        &cs_p,
-                        gj_p,
-                        &mut cva_s_buf,
-                        &mut hedge_s_buf,
-                    );
-                    let (k_sa, d_cva_s, d_hedge_s) = eval_mar50_sa_cva_with_grad(
-                        &sa_cva_layout.prepared,
-                        &cva_s_buf,
-                        &hedge_s_buf,
-                        spec.smooth_mode,
-                        need_sacva_grad,
-                    )?;
-                    k_sa_cva_all[idx] = k_sa;
-                    if record_cache {
-                        sa_cva_grad_cache[idx] = (
-                            d_cva_s.iter().map(|x| x.val()).collect(),
-                            d_hedge_s.iter().map(|x| x.val()).collect(),
+                        let gp_i = &tr_g_hat[(ti * np + p) * dim..(ti * np + p + 1) * dim];
+                        let cs_i = [
+                            tr_cs_fit[(ti * np + p) * 5],
+                            tr_cs_fit[(ti * np + p) * 5 + 1],
+                            tr_cs_fit[(ti * np + p) * 5 + 2],
+                            tr_cs_fit[(ti * np + p) * 5 + 3],
+                            tr_cs_fit[(ti * np + p) * 5 + 4],
+                        ];
+                        let gj_i = tr_jy_fit.as_ref().map(|v| v[ti * np + p]);
+                        map_to_mar50_sensitivities(
+                            cam,
+                            sa_cva_layout,
+                            fmap,
+                            spec,
+                            m + 1,
+                            t_m,
+                            gp_i,
+                            &cs_i,
+                            gj_i,
+                            &mut tr_cva_s_buf,
+                            &mut tr_h_s_buf,
                         );
+                        let mut ki = T::zero();
+                        for f in 0..n_fac {
+                            ki += tot_dcva[f] * tr_cva_s_buf[f];
+                        }
+                        k_sa_cva_tr[ti * nt * np + idx] = ki;
+                        sum_ki += ki;
                     }
-                    if want_euler {
-                        // Compute total marginal sensitivity dK/ds_cva including proportional hedge terms.
-                        let mut tot_dcva = d_cva_s.clone();
-                        for h in &spec.cva_hedges {
-                            match h {
-                                DynamicCvaHedgeSpec::SingleNameCdsDeltaRatio { ratio, .. } => {
-                                    for &fi in &sa_cva_layout.cr_factor_indices {
-                                        tot_dcva[fi] += *ratio * d_hedge_s[fi];
-                                    }
-                                }
-                                DynamicCvaHedgeSpec::InterestRateDeltaRatio { ccy_idx, ratio } => {
-                                    for &fi in &sa_cva_layout.ir_factor_indices[*ccy_idx] {
-                                        tot_dcva[fi] += *ratio * d_hedge_s[fi];
-                                    }
-                                }
-                                DynamicCvaHedgeSpec::FxDeltaRatio {
-                                    foreign_ccy_idx,
-                                    ratio,
-                                } => {
-                                    if let Some(fi) =
-                                        sa_cva_layout.fx_factor_indices[*foreign_ccy_idx - 1]
-                                    {
-                                        tot_dcva[fi] += *ratio * d_hedge_s[fi];
-                                    }
-                                }
-                                DynamicCvaHedgeSpec::SingleNameCdsFixed { .. } => {}
-                            }
-                        }
-                        let mut sum_ki = T::zero();
-                        for ti in 0..total_tr {
-                            let gp_i = &tr_g_hat[(ti * np + p) * dim..(ti * np + p + 1) * dim];
-                            let cs_i = [
-                                tr_cs_fit[(ti * np + p) * 5],
-                                tr_cs_fit[(ti * np + p) * 5 + 1],
-                                tr_cs_fit[(ti * np + p) * 5 + 2],
-                                tr_cs_fit[(ti * np + p) * 5 + 3],
-                                tr_cs_fit[(ti * np + p) * 5 + 4],
-                            ];
-                            map_to_mar50_sensitivities(
-                                cam,
-                                sa_cva_layout,
-                                fmap,
-                                spec,
-                                m + 1,
-                                t_m,
-                                gp_i,
-                                &cs_i,
-                                None,
-                                &mut tr_cva_s_buf,
-                                &mut tr_h_s_buf,
-                            );
-                            let mut ki = T::zero();
-                            for f in 0..n_fac {
-                                ki += tot_dcva[f] * tr_cva_s_buf[f];
-                            }
-                            k_sa_cva_tr[ti * nt * np + idx] = ki;
-                            sum_ki += ki;
-                        }
-                        let rem = k_sa - sum_ki;
-                        if rem.val().abs() > 1e-15 {
-                            if sum_ki.val().abs() > EULER_ZERO_TOL {
-                                let sc_f = k_sa / sum_ki;
-                                for ti in 0..total_tr {
-                                    k_sa_cva_tr[ti * nt * np + idx] *= sc_f;
-                                }
-                            } else {
-                                let inv_n = T::from_f64(1.0 / total_tr as f64);
-                                for ti in 0..total_tr {
-                                    k_sa_cva_tr[ti * nt * np + idx] += rem * inv_n;
-                                }
-                            }
-                        }
-                    }
+                    enforce_euler_sum(&mut k_sa_cva_tr, total_tr, nt * np, idx, k_sa, sum_ki);
                 }
             }
-
-            if record_cache {
-                surr_fits_f64[m] = Some(lift_fit_to_f64(&fit));
-            }
-            surr_fits[m] = Some(fit);
         }
+
+        if record_cache {
+            surr_fits_f64[m] = Some(lift_fit_to_f64(&fit));
+        }
+        surr_fits[m] = Some(fit);
     }
 
     // 4. Basel Endgame 72.5% Output-Floor + LEV30 Leverage Ratio at every (m, p).
@@ -1517,20 +1331,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
                     k_req_tr[ti * nt * np + idx] = ki;
                     sum_ki += ki;
                 }
-                let rem = cf.k_req - sum_ki;
-                if rem.val().abs() > 1e-15 {
-                    if sum_ki.val().abs() > EULER_ZERO_TOL {
-                        let sc_f = cf.k_req / sum_ki;
-                        for ti in 0..total_tr {
-                            k_req_tr[ti * nt * np + idx] *= sc_f;
-                        }
-                    } else {
-                        let inv_n = T::from_f64(1.0 / total_tr as f64);
-                        for ti in 0..total_tr {
-                            k_req_tr[ti * nt * np + idx] += rem * inv_n;
-                        }
-                    }
-                }
+                enforce_euler_sum(&mut k_req_tr, total_tr, nt * np, idx, cf.k_req, sum_ki);
             }
         }
         floor_bind_prob[m] = n_fl as f64 / np as f64;
@@ -1560,7 +1361,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
         let mut w_kva_m = vec![T::zero(); np];
         let mut raw_cont = vec![T::zero(); np];
         let mut coeffs_m = Vec::new();
-        if m + 1 < nt && need_kva_proj {
+        if m + 1 < nt {
             for p in 0..np {
                 let idx = m * np + p;
                 let denom = sc[idx] * sb[idx];
@@ -1578,14 +1379,13 @@ fn run_dynamic_capital_pipeline<T: Real>(
         }
         let mut raw_cont_tr = vec![
             T::zero();
-            if want_euler && need_kva_proj && m + 1 < nt {
+            if want_euler && m + 1 < nt {
                 total_tr * np
             } else {
                 0
             }
         ];
         if want_euler
-            && need_kva_proj
             && m + 1 < nt
             && let Some(fit) = surr_fits[m].as_ref()
         {
@@ -1613,14 +1413,8 @@ fn run_dynamic_capital_pipeline<T: Real>(
             let idx = m * np + p;
             let (kc, dkc_dr, _) = spos_mode(raw_cont[p], spec.smooth_mode);
             kva_cont_all[idx] = kc;
-            let (cr, dcr_dk, dcr_doff) =
-                if gamma_fung.val() > 0.0 || gamma_fung.has_nonzero_derivative_lanes() {
-                    let off = gamma_fung * kc;
-                    let (v, dv, _) = spos_mode(k_req_all[idx] - off, spec.smooth_mode);
-                    (v, dv, -dv)
-                } else {
-                    (k_req_all[idx], T::one(), T::zero())
-                };
+            let (cr, dcr_dk, _) = spos_mode(k_req_all[idx] - gamma_fung * kc, spec.smooth_mode);
+            let dcr_doff = -dcr_dk;
             c_risk_all[idx] = cr;
             kva_res_all[idx] = kc + net_hurdle * cr * dt_t;
             if record_cache {
@@ -1635,50 +1429,27 @@ fn run_dynamic_capital_pipeline<T: Real>(
                 let mut sum_cr = T::zero();
                 let mut sum_kr = T::zero();
                 for ti in 0..total_tr {
-                    let kc_i = if need_kva_proj && m + 1 < nt {
+                    let kc_i = if m + 1 < nt {
                         dkc_dr * raw_cont_tr[ti * np + p]
                     } else {
                         T::zero()
                     };
-                    let cr_i = if gamma_fung.val() > 0.0 {
-                        dcr_dk * (k_req_tr[ti * nt * np + idx] - gamma_fung * kc_i)
-                    } else {
-                        k_req_tr[ti * nt * np + idx]
-                    };
+                    let cr_i = dcr_dk * (k_req_tr[ti * nt * np + idx] - gamma_fung * kc_i);
                     let kr_i = kc_i + net_hurdle * cr_i * dt_t;
                     c_risk_tr[ti * nt * np + idx] = cr_i;
                     kva_res_tr[ti * nt * np + idx] = kr_i;
                     sum_cr += cr_i;
                     sum_kr += kr_i;
                 }
-                let rem_cr = cr - sum_cr;
-                if rem_cr.val().abs() > 1e-15 {
-                    if sum_cr.val().abs() > EULER_ZERO_TOL {
-                        let sc_f = cr / sum_cr;
-                        for ti in 0..total_tr {
-                            c_risk_tr[ti * nt * np + idx] *= sc_f;
-                        }
-                    } else {
-                        let inv_n = T::from_f64(1.0 / total_tr as f64);
-                        for ti in 0..total_tr {
-                            c_risk_tr[ti * nt * np + idx] += rem_cr * inv_n;
-                        }
-                    }
-                }
-                let rem_kr = kva_res_all[idx] - sum_kr;
-                if rem_kr.val().abs() > 1e-15 {
-                    if sum_kr.val().abs() > EULER_ZERO_TOL {
-                        let sc_f = kva_res_all[idx] / sum_kr;
-                        for ti in 0..total_tr {
-                            kva_res_tr[ti * nt * np + idx] *= sc_f;
-                        }
-                    } else {
-                        let inv_n = T::from_f64(1.0 / total_tr as f64);
-                        for ti in 0..total_tr {
-                            kva_res_tr[ti * nt * np + idx] += rem_kr * inv_n;
-                        }
-                    }
-                }
+                enforce_euler_sum(&mut c_risk_tr, total_tr, nt * np, idx, cr, sum_cr);
+                enforce_euler_sum(
+                    &mut kva_res_tr,
+                    total_tr,
+                    nt * np,
+                    idx,
+                    kva_res_all[idx],
+                    sum_kr,
+                );
                 if dts[m] > 0.0 {
                     for ti in 0..total_tr {
                         running_tail_tr[ti * np + p] +=
@@ -1740,6 +1511,9 @@ fn run_dynamic_capital_pipeline<T: Real>(
     let mut eu_ene = vec![vec![T::zero(); nt]; if want_euler { total_tr } else { 0 }];
     let mut eu_comp = vec![[T::zero(); 7]; if want_euler { total_tr } else { 0 }];
     let mut eu_dv_buf = vec![vec![T::zero(); np]; if want_euler { total_tr } else { 0 }];
+    let mut pos_tr_p = vec![T::zero(); if want_euler { total_tr } else { 0 }];
+    let mut neg_tr_p = vec![T::zero(); if want_euler { total_tr } else { 0 }];
+    let mut ef_tr_p = vec![T::zero(); if want_euler { total_tr } else { 0 }];
     let mut dv_buf = vec![T::zero(); np];
     let mut sw_buf = vec![T::zero(); np];
 
@@ -1834,11 +1608,9 @@ fn run_dynamic_capital_pipeline<T: Real>(
             }
 
             if want_euler {
-                let inv_n = T::from_f64(1.0 / total_tr as f64);
                 let mut sum_pos_i = T::zero();
                 let mut sum_neg_i = T::zero();
                 let mut sum_ef_i = T::zero();
-                let mut ef_tr_p = vec![T::zero(); total_tr];
                 for ti in 0..total_tr {
                     let off = ti * nt * np;
                     let vi = v_tr[off + idx];
@@ -1852,51 +1624,25 @@ fn run_dynamic_capital_pipeline<T: Real>(
                     let ei = exp_tr[off + idx];
                     let pos_i = de_pos * ei;
                     let neg_i = de_neg * (-ei);
-                    sum_pos_i += pos_i;
-                    sum_neg_i += neg_i;
                     let ef_i = def_pos
                         * (ei
                             - spec.fca_cva_deduction_weight * dcva_rp * cva_hat_tr[off + idx]
                             - spec.fca_kva_deduction_weight * dkva_rp * kva_res_tr[off + idx]);
+                    pos_tr_p[ti] = pos_i;
+                    neg_tr_p[ti] = neg_i;
                     ef_tr_p[ti] = ef_i;
+                    sum_pos_i += pos_i;
+                    sum_neg_i += neg_i;
                     sum_ef_i += ef_i;
                 }
-                let rem_pos = exp_pos - sum_pos_i;
-                let rem_neg = exp_neg - sum_neg_i;
-                let rem_ef = ef_pos - sum_ef_i;
+                enforce_euler_sum(&mut pos_tr_p, total_tr, 1, 0, exp_pos, sum_pos_i);
+                enforce_euler_sum(&mut neg_tr_p, total_tr, 1, 0, exp_neg, sum_neg_i);
+                enforce_euler_sum(&mut ef_tr_p, total_tr, 1, 0, ef_pos, sum_ef_i);
                 for ti in 0..total_tr {
                     let off = ti * nt * np;
-                    let ei = exp_tr[off + idx];
-                    let pos_i = de_pos * ei
-                        + if rem_pos.val().abs() > 1e-15 {
-                            if sum_pos_i.val().abs() > EULER_ZERO_TOL {
-                                (de_pos * ei) * (rem_pos / sum_pos_i)
-                            } else {
-                                rem_pos * inv_n
-                            }
-                        } else {
-                            T::zero()
-                        };
-                    let neg_i = de_neg * (-ei)
-                        + if rem_neg.val().abs() > 1e-15 {
-                            if sum_neg_i.val().abs() > EULER_ZERO_TOL {
-                                (de_neg * (-ei)) * (rem_neg / sum_neg_i)
-                            } else {
-                                rem_neg * inv_n
-                            }
-                        } else {
-                            T::zero()
-                        };
-                    let ef_i = ef_tr_p[ti]
-                        + if rem_ef.val().abs() > 1e-15 {
-                            if sum_ef_i.val().abs() > EULER_ZERO_TOL {
-                                ef_tr_p[ti] * (rem_ef / sum_ef_i)
-                            } else {
-                                rem_ef * inv_n
-                            }
-                        } else {
-                            T::zero()
-                        };
+                    let pos_i = pos_tr_p[ti];
+                    let neg_i = neg_tr_p[ti];
+                    let ef_i = ef_tr_p[ti];
                     eu_epe[ti][m] += pos_i / n0_m;
                     eu_ene[ti][m] += neg_i / n0_m;
                     if dt > 0.0 {
@@ -2024,7 +1770,7 @@ fn run_dynamic_capital_pipeline<T: Real>(
     let t0_snapshot = if options.record_t0_snapshot {
         let fx0: Vec<T> = market.fx_spots.clone();
         let c0 = if let Some(csa) = &options.csa {
-            eval_csa_target_dyn(t0_mtm, csa)
+            eval_csa_target(t0_mtm, csa)
         } else if let Some(h) = market.csa_threshold {
             t0_mtm - clamp_threshold(t0_mtm, h)
         } else {
@@ -2043,7 +1789,6 @@ fn run_dynamic_capital_pipeline<T: Real>(
             config.mpor_years,
             0.0,
             t0_mtm,
-            c0,
             exp0,
             &fx0,
             opt_fwds_t0,

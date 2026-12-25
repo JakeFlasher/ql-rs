@@ -5,15 +5,14 @@
 //! Forward-Start / Cliquet Exotic Pricing.
 
 use super::{
-    AlignedBarrierGrid, BarrierBermudanReport, BarrierBermudanSpec, Cx, ExerciseStyle,
-    ForwardStartCliquetKind, ForwardStartCliquetReport, ForwardStartCliquetSpec, Jet4,
-    LevySimdCharExponent, MomentCertifiedCosBounds, MomentCertifiedCosConfig,
-    MomentCertifiedCosReport, NormalInverseGaussian, ParsedBarrierInfo, SimdCx,
-    TimeChangedSatoError, clipped_return_cf_from_betas, cos_price_strip_from_cf,
-    cos_price_strip_simd_f64, cplx_mat_exp, cubic_bspline_exp_moment,
-    cubic_clipped_vanilla_inner_product, dual_cubic_symbol, integrate_cliquet_sum_cf,
-    levy_unit_raw_cumulants, proj_cumulant_half_width, project_cubic_from_cf, simd_sin_cos,
-    validate_barrier_bermudan_spec, validate_fwd_cliquet_spec,
+    AlignedBarrierGrid, BarrierBermudanReport, BarrierBermudanSpec, Cx, ForwardStartCliquetKind,
+    ForwardStartCliquetReport, ForwardStartCliquetSpec, Jet4, LevySimdCharExponent,
+    MomentCertifiedCosBounds, MomentCertifiedCosConfig, MomentCertifiedCosReport,
+    NormalInverseGaussian, SimdCx, TimeChangedSatoError, asinh_smooth,
+    clipped_return_cf_from_betas, cos_price_strip_from_cf, cos_price_strip_simd_f64, cplx_mat_exp,
+    cubic_bspline_exp_moment, dual_cubic_symbol, integrate_cliquet_sum_cf,
+    integrate_forward_start_proj_payoff, levy_unit_raw_cumulants, proj_cumulant_half_width,
+    real_phi1, simd_sin_cos, validate_barrier_bermudan_spec, validate_fwd_cliquet_spec,
 };
 use crate::fft::radix2_fft_in_place;
 use crate::{
@@ -74,17 +73,7 @@ impl<T: Real> CirClockParams<T> {
 
     /// Expected integrated business time $\mathbb{E}\[Y_T\] = \theta T + (v_0 - \theta) T \phi_1(\kappa T)$.
     pub fn expected_integrated_clock(&self, expiry: T) -> T {
-        let kt = self.kappa * expiry;
-        let phi1 = if kt.val().abs() < 0.05 {
-            let neg = -kt;
-            let mut sum = T::from_f64(1.0 / 17.0);
-            for m in (1..=16).rev() {
-                sum = (T::one() + neg * sum) / m as f64;
-            }
-            sum
-        } else {
-            -(-kt).exp_m1() / kt
-        };
+        let phi1 = real_phi1(self.kappa * expiry);
         self.theta * expiry + (self.v0 - self.theta) * expiry * phi1
     }
 }
@@ -155,6 +144,46 @@ impl<T: Real, L: LevyModel<T>> TimeChangedLevy<T, L> {
         })
     }
 
+    /// Closed-form Andersen–Piterbarg (2007) / Keller-Ressel (2011) $u = 0$ CIR moment-explosion
+    /// horizon $T^*(\eta)$ when $\Lambda_0(\eta) < 0$; returns `None` when $T^*(\eta) = +\infty$.
+    fn cir_moment_explosion_horizon(&self, eta: f64, omega_base: f64) -> Option<f64> {
+        let xi = self.clock.xi.val();
+        if xi <= 0.0 || eta == 0.0 {
+            return None;
+        }
+        let (psi_re, _) = self.base.char_exponent_shifted(T::zero(), T::from_f64(eta));
+        let psi_re_v = psi_re.val();
+        if !psi_re_v.is_finite() {
+            return Some(0.0);
+        }
+        let half_sig2 = 0.5 * self.sigma_diff.val() * self.sigma_diff.val();
+        let lam0 = half_sig2 * eta * (1.0 - eta) - (psi_re_v + eta * omega_base);
+        let scale =
+            1.0 + psi_re_v.abs() + (eta * omega_base).abs() + half_sig2 * (eta * eta + eta.abs());
+        if lam0 >= -1e-14 * scale {
+            return None;
+        }
+        let k0_star = self.clock.kappa.val() - eta * self.rho.val() * self.sigma_diff.val() * xi;
+        let xi2 = xi * xi;
+        let delta0 = k0_star * k0_star + 2.0 * xi2 * lam0;
+        if delta0 < 0.0 {
+            let gamma = (-delta0).sqrt();
+            Some((2.0 / gamma) * gamma.atan2(-k0_star))
+        } else if k0_star < 0.0 {
+            let d0 = delta0.sqrt();
+            if d0 <= 1e-6 * (-k0_star) {
+                let x = d0 / (-k0_star);
+                let x2 = x * x;
+                Some((-2.0 / k0_star) * (1.0 + x2 * (1.0 / 3.0 + x2 * (1.0 / 5.0 + x2 / 7.0))))
+            } else {
+                let s = -k0_star + d0;
+                Some(((s * s) / (-2.0 * xi2 * lam0)).ln() / d0)
+            }
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn riccati_ab_shifted_unchecked(
         &self,
         u: T,
@@ -162,7 +191,7 @@ impl<T: Real, L: LevyModel<T>> TimeChangedLevy<T, L> {
         expiry: T,
         omega_base: T,
     ) -> Result<(Cx<T>, Cx<T>), TimeChangedSatoError> {
-        if expiry.val() == 0.0 {
+        if expiry.val() == 0.0 && !expiry.has_nonzero_derivative_lanes() {
             return Ok((Cx::zero(), Cx::zero()));
         }
         let (psi_re, psi_im) = if eta.val() == 0.0 && !eta.has_nonzero_derivative_lanes() {
@@ -175,28 +204,105 @@ impl<T: Real, L: LevyModel<T>> TimeChangedLevy<T, L> {
         let half_sig2 = self.sigma_diff * self.sigma_diff * 0.5;
         let z2_plus_iz = Cx::new(u * u - eta * eta + eta, u * (T::one() - eta * 2.0));
         let lambda = z2_plus_iz.scale(half_sig2).sub(psi_tilde);
+        if lambda.re.val() == 0.0
+            && lambda.im.val() == 0.0
+            && !lambda.re.has_nonzero_derivative_lanes()
+            && !lambda.im.has_nonzero_derivative_lanes()
+        {
+            return Ok((Cx::zero(), Cx::zero()));
+        }
 
         let kstar = Cx::from_real(self.clock.kappa)
             .sub(iz.scale(self.rho * self.sigma_diff * self.clock.xi));
         let xi2 = self.clock.xi * self.clock.xi;
-        let d = kstar.mul(kstar).add(lambda.scale(xi2 * 2.0)).sqrt();
+        let disc = kstar.mul(kstar).add(lambda.scale(xi2 * 2.0));
+        let t_val = expiry.val();
+        if xi2.val() > 1e-12 && disc.abs_val() * t_val * t_val <= 1e-2 {
+            // Even power series in z = disc * T^2 / 4 avoids the conical sqrt(0) AD singularity
+            // while remaining exact across disc -> 0 and active Dual2 derivatives at T = 0.
+            const COSH_M1_COEFFS: [f64; 8] = [
+                1.0 / 2.0,
+                1.0 / 24.0,
+                1.0 / 720.0,
+                1.0 / 40_320.0,
+                1.0 / 3_628_800.0,
+                1.0 / 479_001_600.0,
+                1.0 / 87_178_291_200.0,
+                1.0 / 20_922_789_888_000.0,
+            ];
+            const SINHC_M1_COEFFS: [f64; 8] = [
+                1.0 / 6.0,
+                1.0 / 120.0,
+                1.0 / 5_040.0,
+                1.0 / 362_880.0,
+                1.0 / 39_916_800.0,
+                1.0 / 6_227_020_800.0,
+                1.0 / 1_307_674_368_000.0,
+                1.0 / 355_687_428_096_000.0,
+            ];
+            let z = disc.scale(expiry * expiry * 0.25);
+            let mut c_m1 = Cx::zero();
+            for &ck in COSH_M1_COEFFS.iter().rev() {
+                c_m1 = z.mul(Cx::from_real(T::from_f64(ck)).add(c_m1));
+            }
+            let mut s_m1 = Cx::zero();
+            for &sk in SINHC_M1_COEFFS.iter().rev() {
+                s_m1 = z.mul(Cx::from_real(T::from_f64(sk)).add(s_m1));
+            }
+            let s0 = Cx::one().add(s_m1);
+            let kstar_t = kstar.scale(expiry);
+            let q_m1 = c_m1.add(kstar_t.mul(s0).scale(T::from_f64(0.5)));
+            let q_even = Cx::one().add(q_m1);
+            if q_even.abs_val() <= 1e-30 {
+                return Err(TimeChangedSatoError::NumericalFailure(
+                    "singular Riccati denominator in TCLP CIR even series",
+                ));
+            }
+            let b_cir = lambda.scale(-expiry).mul(s0).div(q_even);
+            let a_inner = if q_m1.abs_val() < 0.05 {
+                let mut tail = Cx::zero();
+                for m in (2..=20).rev() {
+                    let sign = if m % 2 == 0 { 1.0 } else { -1.0 };
+                    tail = Cx::from_real(T::from_f64(sign / m as f64)).add(q_m1.mul(tail));
+                }
+                let num = kstar_t
+                    .mul(s_m1)
+                    .neg()
+                    .sub(c_m1.scale(T::from_f64(2.0)))
+                    .add(q_m1.mul(q_m1).mul(tail).scale(T::from_f64(2.0)));
+                num.scale(T::one() / xi2)
+            } else {
+                kstar_t
+                    .sub(q_even.ln().scale(T::from_f64(2.0)))
+                    .scale(T::one() / xi2)
+            };
+            let a_cir = a_inner.scale(self.clock.kappa * self.clock.theta);
+            if !a_cir.all_lanes_finite() || !b_cir.all_lanes_finite() {
+                return Err(TimeChangedSatoError::NumericalFailure(
+                    "non-finite TCLP CIR Riccati coefficients",
+                ));
+            }
+            return Ok((a_cir, b_cir));
+        }
+
+        let d = disc.sqrt();
         let dt_cx = d.scale(expiry);
         let phi1_dt = dt_cx.phi1();
-        let one_m_e = dt_cx.mul(phi1_dt);
-        let e_neg = Cx::one().sub(one_m_e);
+        let e_neg = dt_cx.neg().exp();
 
-        let (a_cir, b_cir) = if kstar.re.val() >= 0.0 {
-            let denom = kstar.add(d);
+        let denom = kstar.add(d);
+        let d_minus = d.sub(kstar);
+        let (a_cir, b_cir) = if denom.abs_val() >= d_minus.abs_val() {
+            // Branch 1: |g| = |d - kstar| / |kstar + d| <= 1 guarantees Re(1 - g e^{-dt}) >= 0
+            // for all t >= 0 (zero phase winding) and 1 - w = (1 - g e^{-dT}) / (1 - g) is pole-free at d = 0.
             if denom.abs_val() == 0.0 {
                 return Ok((Cx::zero(), Cx::zero()));
             }
             let r_minus = lambda.scale(T::from_f64(-2.0)).div(denom);
-            let g = r_minus.scale(xi2).div(denom);
-            let one_m_ge = Cx::one().sub(g.mul(e_neg));
-            let b_cir = r_minus.mul(one_m_e).div(one_m_ge);
-
             let q = r_minus.scale(-expiry * 0.5).mul(phi1_dt);
             let w = q.scale(xi2);
+            let one_m_w = Cx::one().sub(w);
+            let b_cir = lambda.scale(-expiry).mul(phi1_dt).div(one_m_w);
             let a_inner = if w.abs_val() < 0.05 {
                 let lead = r_minus.mul(d).mul(dt_cx.phi2()).scale(expiry * expiry);
                 let mut tail = Cx::from_real(T::from_f64(1.0 / 21.0));
@@ -205,31 +311,63 @@ impl<T: Real, L: LevyModel<T>> TimeChangedLevy<T, L> {
                 }
                 lead.add(q.mul(w).mul(tail).scale(T::from_f64(2.0)))
             } else {
-                let log_ratio = one_m_ge.ln().sub(Cx::one().sub(g).ln());
                 r_minus
                     .scale(expiry)
-                    .sub(log_ratio.scale(T::from_f64(2.0) / xi2))
+                    .sub(one_m_w.ln().scale(T::from_f64(2.0) / xi2))
             };
             (a_inner.scale(self.clock.kappa * self.clock.theta), b_cir)
         } else {
-            // Constructive branch when Re(kstar) < 0 (e.g. shifted contour eta = 1 with kappa < rho*sigma*xi):
-            // D_minus = d - kstar has strictly positive real part and avoids 0/0 cancellation at lambda = 0.
-            let d_minus = d.sub(kstar);
+            // Branch 2: |g_+| = |kstar + d| / |d - kstar| < 1; unwrap ln_cont((1 - g_+ e^{dT})/(1 - g_+))
+            // continuously across the unit-circle crossing time tau_* = -ln|g_+| / Re(d).
+            let neg_g_plus = denom.div(d_minus);
+            let g_plus = neg_g_plus.neg();
+            let g_plus_abs = g_plus.abs_val().min(1.0);
+            let log_r_t = if g_plus_abs > 0.0 {
+                g_plus_abs.ln() + d.re.val() * expiry.val()
+            } else {
+                f64::NEG_INFINITY
+            };
             let lam_t_phi1 = lambda.scale(expiry).mul(phi1_dt);
             let corr = lam_t_phi1.scale(xi2).div(d_minus);
             let b_cir = lam_t_phi1.neg().div(e_neg.add(corr));
-            let q_neg = lam_t_phi1.div(d_minus).div(e_neg);
-            let w_neg = q_neg.scale(xi2);
             let lin = lambda.scale(expiry * 2.0).div(d_minus);
-            let a_inner = if w_neg.abs_val() < 0.05 {
-                let mut series = Cx::from_real(T::from_f64(1.0 / 21.0));
-                for m in (1..=20).rev() {
-                    let sign = if m % 2 == 1 { 1.0 } else { -1.0 };
-                    series = Cx::from_real(T::from_f64(sign / m as f64)).add(w_neg.mul(series));
+            let a_inner = if log_r_t <= 0.0 && e_neg.abs_val() > 1e-100 {
+                let q_neg = lam_t_phi1.div(d_minus).div(e_neg);
+                let w_neg = q_neg.scale(xi2);
+                if w_neg.abs_val() < 0.05 {
+                    let mut series = Cx::from_real(T::from_f64(1.0 / 21.0));
+                    for m in (1..=20).rev() {
+                        let sign = if m % 2 == 1 { 1.0 } else { -1.0 };
+                        series = Cx::from_real(T::from_f64(sign / m as f64)).add(w_neg.mul(series));
+                    }
+                    lin.sub(q_neg.mul(series).scale(T::from_f64(2.0)))
+                } else {
+                    let z = neg_g_plus.ln().add(dt_cx);
+                    let log_term = Cx::one().add(z.exp()).ln().sub(Cx::one().sub(g_plus).ln());
+                    lin.sub(log_term.scale(T::from_f64(2.0) / xi2))
                 }
-                lin.sub(q_neg.mul(series).scale(T::from_f64(2.0)))
+            } else if log_r_t <= 0.0 {
+                if g_plus_abs == 0.0 {
+                    return Err(TimeChangedSatoError::NumericalFailure(
+                        "non-finite TCLP CIR Riccati coefficients",
+                    ));
+                }
+                let z = neg_g_plus.ln().add(dt_cx);
+                let log_term = Cx::one().add(z.exp()).ln().sub(Cx::one().sub(g_plus).ln());
+                lin.sub(log_term.scale(T::from_f64(2.0) / xi2))
             } else {
-                let log_term = Cx::one().add(w_neg).ln();
+                let ln_neg_gp = neg_g_plus.ln();
+                let tau_star = (-g_plus_abs.ln() / d.re.val()).clamp(0.0, expiry.val());
+                let k_wind =
+                    -((ln_neg_gp.im.val() + d.im.val() * tau_star) / std::f64::consts::TAU).round();
+                let z = ln_neg_gp.add(dt_cx);
+                let log_term = z
+                    .add(Cx::new(
+                        T::zero(),
+                        T::from_f64(std::f64::consts::TAU * k_wind),
+                    ))
+                    .add(Cx::one().add(z.neg().exp()).ln())
+                    .sub(Cx::one().sub(g_plus).ln());
                 lin.sub(log_term.scale(T::from_f64(2.0) / xi2))
             };
             (a_inner.scale(self.clock.kappa * self.clock.theta), b_cir)
@@ -262,16 +400,26 @@ impl<T: Real, L: LevyModel<T>> TimeChangedLevy<T, L> {
                     "TCLP log-CF inputs must be finite and expiry >= 0",
                 ));
             }
-            if eta.val() != 0.0 && self.base.exponential_moment_is_finite(eta.val())? == Some(false)
+            if eta.val() != 0.0 && self.base.exponential_moment_is_finite(eta.val())? != Some(true)
             {
                 return Err(TimeChangedSatoError::MomentStripViolated(
                     "shifted contour eta lies outside base Levy moment strip",
                 ));
             }
-            if expiry.val() == 0.0 {
+            let omega_base = self.base.martingale_compensator();
+            if eta.val() != 0.0
+                && self.clock.xi.val() > 0.0
+                && expiry.val() > 0.0
+                && let Some(t_star) = self.cir_moment_explosion_horizon(eta.val(), omega_base.val())
+                && expiry.val() >= t_star
+            {
+                return Err(TimeChangedSatoError::MomentStripViolated(
+                    "expiry meets or exceeds CIR moment explosion horizon T*(eta)",
+                ));
+            }
+            if expiry.val() == 0.0 && !expiry.has_nonzero_derivative_lanes() {
                 return Ok((T::zero(), T::zero()));
             }
-            let omega_base = self.base.martingale_compensator();
             let (a_cir, b_cir) = self.riccati_ab_shifted_unchecked(u, eta, expiry, omega_base)?;
             let carry_t = (rate - div_yield) * expiry;
             let re = eta * carry_t + a_cir.re + b_cir.re * self.clock.v0;
@@ -324,7 +472,7 @@ impl<T: Real, L: LevyModel<T>> TimeChangedLevy<T, L> {
                     "rate, div_yield must be finite and expiry >= 0",
                 ));
             }
-            if expiry.val() == 0.0 {
+            if expiry.val() == 0.0 && !expiry.has_nonzero_derivative_lanes() {
                 return Ok((T::zero(), T::zero(), T::zero(), T::zero()));
             }
             let omega_l = self.base.martingale_compensator();
@@ -353,7 +501,7 @@ impl<T: Real, L: LevyModel<T>> TimeChangedLevy<T, L> {
             let dt_j = d.scale(expiry);
             let (phi1_dt, phi2_dt) = (dt_j.phi1(), dt_j.phi2());
             let one_m_e = dt_j.mul(phi1_dt);
-            let e_neg = Jet4::constant(T::one()).sub(one_m_e);
+            let e_neg = dt_j.neg().exp();
             let g = r_minus.scale(xi2).div(denom);
             let b_jet = r_minus
                 .mul(one_m_e)
@@ -420,7 +568,7 @@ impl<T: Real, L: LevyModel<T>> TimeChangedLevy<T, L> {
             let omega_base = self.base.martingale_compensator();
             let (a_del, b_del) =
                 self.riccati_ab_shifted_unchecked(u, T::zero(), delta, omega_base)?;
-            let log_laplace = if t_start.val() == 0.0 {
+            let log_laplace = if t_start.val() == 0.0 && !t_start.has_nonzero_derivative_lanes() {
                 b_del.scale(self.clock.v0)
             } else {
                 let kappa_eff = if spot_proportional {
@@ -429,7 +577,7 @@ impl<T: Real, L: LevyModel<T>> TimeChangedLevy<T, L> {
                     self.clock.kappa
                 };
                 let kt = kappa_eff * t_start;
-                let phi1_kt = Cx::from_real(kt).phi1().re;
+                let phi1_kt = real_phi1(kt);
                 let exp_neg_kt = (-kt).exp();
                 let xi2 = self.clock.xi * self.clock.xi;
                 let z = b_del.scale(xi2 * t_start * phi1_kt * 0.5);
@@ -578,11 +726,13 @@ pub fn try_cos_tclp_price_strip<T: Real, L: LevyModel<T>>(
             return cos_price_strip_from_cf(
                 spot,
                 strikes,
+                option_type,
+                None,
                 rate,
                 div_yield,
                 expiry,
-                option_type,
                 (T::zero(), T::zero(), T::zero()),
+                None,
                 cfg,
                 |_| Ok((T::one(), T::zero())),
             );
@@ -590,14 +740,32 @@ pub fn try_cos_tclp_price_strip<T: Real, L: LevyModel<T>>(
         let (c1, c2, _, c4) = model.cumulants(rate, div_yield, expiry)?;
         let omega_base = model.base.martingale_compensator();
         let carry_t = (rate - div_yield) * expiry;
+        let gvol = if c2.val() <= 1e-18 {
+            model.base.gaussian_diffusion_vol().and_then(|sig_b| {
+                let clock_scale = (model.clock.expected_integrated_clock(expiry) / expiry).sqrt();
+                if sig_b.val() == 0.0 && !sig_b.has_nonzero_derivative_lanes() {
+                    Some(model.sigma_diff * clock_scale)
+                } else if model.sigma_diff.val() == 0.0
+                    && !model.sigma_diff.has_nonzero_derivative_lanes()
+                {
+                    Some(sig_b * clock_scale)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         cos_price_strip_from_cf(
             spot,
             strikes,
+            option_type,
+            None,
             rate,
             div_yield,
             expiry,
-            option_type,
             (c1, c2, c4),
+            gvol,
             cfg,
             |u| {
                 let (a_cir, b_cir) =
@@ -645,16 +813,6 @@ pub fn try_cos_tclp_price_strip_simd<L: LevyModel<f64>>(
 // 2. Lo–Skindilias Conservative CTMC Generator & TCLP CTMC-BPROJ Exotics
 // ============================================================================
 
-#[inline]
-fn asinh_smooth<T: Real>(x: T) -> T {
-    let root = (x * x + T::one()).sqrt();
-    if x.val() >= 0.0 {
-        (x + root).ln()
-    } else {
-        -((-x + root).ln())
-    }
-}
-
 pub(crate) fn build_tclp_cir_ctmc_operators<T: Real>(
     clock: &CirClockParams<T>,
     sigma_diff: T,
@@ -668,7 +826,7 @@ pub(crate) fn build_tclp_cir_ctmc_operators<T: Real>(
     let reg_gap = (dv * dv + v_mid * v_mid).sqrt();
     let v_hi_ref = v_mid + reg_gap * 0.25;
     let spread = clock.xi * (v_hi_ref * expiry).sqrt() + reg_gap * 0.5;
-    let floor_v = v_mid * 0.02;
+    let floor_v = (clock.v0 * clock.theta / v_mid) * 0.02;
     let cand_min = v_mid - spread * 3.0;
     let min_diff = cand_min - floor_v;
     let v_min = (cand_min + floor_v + (min_diff * min_diff + floor_v * floor_v).sqrt()) * 0.5;
@@ -934,110 +1092,15 @@ pub fn price_tclp_ctmc_bproj_barrier_bermudan<T: Real, L: LevyModel<T>>(
             v_out
         };
 
-        let zero_vec = vec![T::zero(); k_basis];
-        let is_berm = spec.exercise_style == ExerciseStyle::Bermudan;
-        let price = match barrier_info {
-            None => {
-                let mut states = propagate_states(&vec![grid.theta_left_m.clone(); m0]);
-                for _ in (1..m_steps).rev() {
-                    let mut next = Vec::with_capacity(m0);
-                    for v_s in &mut states {
-                        if is_berm {
-                            grid.apply_bermudan_exercise(
-                                v_s,
-                                spec.spot,
-                                spec.strike,
-                                spec.option_type,
-                            );
-                        }
-                        next.push(grid.full_quadrature(v_s));
-                    }
-                    states = propagate_states(&next);
-                }
-                states[s0][grid.n0]
-            }
-            Some(ParsedBarrierInfo {
-                is_down,
-                is_knock_in: false,
-                ..
-            }) => {
-                let th_m = if is_down {
-                    &grid.theta_right_m
-                } else {
-                    &grid.theta_left_m
-                };
-                let mut states = propagate_states(&vec![th_m.clone(); m0]);
-                for _ in (1..m_steps).rev() {
-                    let mut next = Vec::with_capacity(m0);
-                    for v_s in &mut states {
-                        if is_berm {
-                            grid.apply_bermudan_exercise(
-                                v_s,
-                                spec.spot,
-                                spec.strike,
-                                spec.option_type,
-                            );
-                        }
-                        next.push(if is_down {
-                            grid.split_quadrature(&zero_vec, v_s)
-                        } else {
-                            grid.split_quadrature(v_s, &zero_vec)
-                        });
-                    }
-                    states = propagate_states(&next);
-                }
-                states[s0][grid.n0]
-            }
-            Some(ParsedBarrierInfo {
-                is_down,
-                is_knock_in: true,
-                ..
-            }) => {
-                let theta_van_m: Vec<T> = grid
-                    .theta_left_m
-                    .iter()
-                    .zip(grid.theta_right_m.iter())
-                    .map(|(&l, &r)| l + r)
-                    .collect();
-                let th_b = if is_down {
-                    &grid.theta_left_m
-                } else {
-                    &grid.theta_right_m
-                };
-                let mut v_van = propagate_states(&vec![theta_van_m; m0]);
-                let mut v_ki = propagate_states(&vec![th_b.clone(); m0]);
-                for step in (1..m_steps).rev() {
-                    if is_berm {
-                        for v_s in &mut v_van {
-                            grid.apply_bermudan_exercise(
-                                v_s,
-                                spec.spot,
-                                spec.strike,
-                                spec.option_type,
-                            );
-                        }
-                    }
-                    let next_ki: Vec<Vec<T>> = (0..m0)
-                        .map(|s| {
-                            if is_down {
-                                grid.split_quadrature(&v_van[s], &v_ki[s])
-                            } else {
-                                grid.split_quadrature(&v_ki[s], &v_van[s])
-                            }
-                        })
-                        .collect();
-                    v_ki = propagate_states(&next_ki);
-                    if step > 1 {
-                        let next_v: Vec<Vec<T>> = v_van
-                            .iter()
-                            .map(|v_s| grid.split_quadrature(v_s, v_s))
-                            .collect();
-                        v_van = propagate_states(&next_v);
-                    }
-                }
-                v_ki[s0][grid.n0]
-            }
-        };
+        let price = grid.run_bproj_rollback(
+            spec,
+            barrier_info.as_ref(),
+            m0,
+            s0,
+            |_step, batch_a, batch_b| {
+                Ok((propagate_states(batch_a), batch_b.map(propagate_states)))
+            },
+        )?;
         if !price.all_lanes_finite() {
             return Err(TimeChangedSatoError::NumericalFailure(
                 "non-finite TCLP CTMC-BPROJ option price",
@@ -1102,37 +1165,38 @@ pub fn price_tclp_forward_start_cliquet<T: Real, L: LevyModel<T>>(
                 let x_min = c1 - dx * (k_basis as f64 * 0.5);
                 let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
 
-                let state_weights: Vec<Cx<T>> = if t_start.val() == 0.0 {
-                    (0..m0)
-                        .map(|s| if s == s0 { Cx::one() } else { Cx::zero() })
-                        .collect()
-                } else {
-                    let eta_0 = if spot_proportional {
-                        T::one()
+                let state_weights: Vec<Cx<T>> =
+                    if t_start.val() == 0.0 && !t_start.has_nonzero_derivative_lanes() {
+                        (0..m0)
+                            .map(|s| if s == s0 { Cx::one() } else { Cx::zero() })
+                            .collect()
                     } else {
-                        T::zero()
+                        let eta_0 = if spot_proportional {
+                            T::one()
+                        } else {
+                            T::zero()
+                        };
+                        let p_init = build_tclp_ctmc_cf_matrix(
+                            model,
+                            T::zero(),
+                            eta_0,
+                            spec.rate,
+                            spec.div_yield,
+                            t_start,
+                            omega_base,
+                            &v_grid,
+                            &q_mat,
+                            &corr_dv,
+                        )?;
+                        let inv_carry = if spot_proportional {
+                            (-(spec.rate - spec.div_yield) * t_start).exp()
+                        } else {
+                            T::one()
+                        };
+                        (0..m0)
+                            .map(|c| p_init[s0 * m0 + c].scale(inv_carry))
+                            .collect()
                     };
-                    let p_init = build_tclp_ctmc_cf_matrix(
-                        model,
-                        T::zero(),
-                        eta_0,
-                        spec.rate,
-                        spec.div_yield,
-                        t_start,
-                        omega_base,
-                        &v_grid,
-                        &q_mat,
-                        &corr_dv,
-                    )?;
-                    let inv_carry = if spot_proportional {
-                        (-(spec.rate - spec.div_yield) * t_start).exp()
-                    } else {
-                        T::one()
-                    };
-                    (0..m0)
-                        .map(|c| p_init[s0 * m0 + c].scale(inv_carry))
-                        .collect()
-                };
 
                 let mut cf_samples = Vec::with_capacity(n_fft);
                 for ell in 0..n_fft {
@@ -1158,44 +1222,19 @@ pub fn price_tclp_forward_start_cliquet<T: Real, L: LevyModel<T>>(
                     }
                     cf_samples.push((sum.re, sum.im));
                 }
-                let expected_exp = ((spec.rate - spec.div_yield) * delta).exp();
-                let (betas, mass_err, _) =
-                    project_cubic_from_cf(&cf_samples, x_min, dx, expected_exp)?;
-                let (neg_big, pos_big) = (T::from_f64(-8.0), T::from_f64(8.0));
-                let j_lim = if option_type.is_call() {
-                    ((k_basis * 7) / 8).max(4).min(k_basis)
-                } else {
-                    k_basis
-                };
-                let mut sum = T::zero();
-                for (j, &b_j) in betas.iter().enumerate().take(j_lim) {
-                    sum += b_j
-                        * cubic_clipped_vanilla_inner_product(
-                            T::one(),
-                            relative_strike,
-                            x_min + dx * j as f64,
-                            dx,
-                            option_type,
-                            neg_big,
-                            pos_big,
-                        );
-                }
-                let scale = if spot_proportional {
-                    spec.spot * (-spec.div_yield * t_start).exp() * (-spec.rate * delta).exp()
-                } else {
-                    spec.spot * (-spec.rate * spec.expiry).exp()
-                };
-                let price = scale * dx * sum;
-                if !price.all_lanes_finite() {
-                    return Err(TimeChangedSatoError::NumericalFailure(
-                        "non-finite TCLP CTMC forward-start price",
-                    ));
-                }
-                Ok(ForwardStartCliquetReport {
-                    price,
-                    basis_size: k_basis,
-                    prob_mass_error: mass_err,
-                })
+                integrate_forward_start_proj_payoff(
+                    &cf_samples,
+                    x_min,
+                    dx,
+                    spec.spot,
+                    spec.rate,
+                    spec.div_yield,
+                    t_start,
+                    spec.expiry,
+                    relative_strike,
+                    option_type,
+                    spot_proportional,
+                )
             }
             ForwardStartCliquetKind::Cliquet {
                 reset_dates,

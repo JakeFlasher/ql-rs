@@ -3,9 +3,9 @@
 //! Nonlinear Dispersion / Realized-Correlation Options, and Worst-Of Autocallable / Barrier
 //! 8-Lane `ArenaTape<F64x8>` SIMD-AAD Engine.
 
-use ql_ad::{Dual, Real, SimdTapeScope, TapeScope, TapeVar};
+use ql_ad::{Dual, Dual2, Real, SimdTapeScope, TapeScope, TapeVar};
 use ql_exotics::{
-    ChoiConfig, DispersionIndexInput, DispersionPayoffKind, DispersionSwapSpec,
+    C2PchipSlice, ChoiConfig, DispersionIndexInput, DispersionPayoffKind, DispersionSwapSpec,
     GuyonParticleConfig, GuyonParticleLscCalibrator, LangnauCalibrationConfig,
     LangnauQuantileLcCalibrator, LscAutocallStyle, LscBasketEuropeanSpec, LscCalibratedModel,
     LscDispersionMetric, LscDispersionOptionSpec, LscExoticError, LscExoticPayoff, LscJacobiParams,
@@ -1881,4 +1881,818 @@ fn test_convex_factor_spd_and_unit_diagonal_exact() {
         // Strictly SPD preserved for every lambda in [0, 1).
         assert!(ql_exotics::cholesky_spd(&cov).is_ok());
     }
+}
+
+// =============================================================================
+// Adversarial Audit Regression Tests (Findings #1-#7)
+// =============================================================================
+
+#[test]
+fn test_iid_philox_std_error_matches_exact_sample_se_and_antithetic_odd_even() {
+    let market = LscMarketSpec {
+        spots: vec![100.0, 98.0],
+        index_weights: vec![0.5, 0.5],
+        rate: LscRateSchedule::Flat(0.03),
+        div_yields: vec![0.01, 0.015],
+        constituent_surfaces: vec![LscSmileSurface::Flat(0.24), LscSmileSurface::Flat(0.28)],
+        base_correlation: equicorr_matrix(2, 0.35),
+        lambda_max: 0.90,
+        jacobi: LscJacobiParams::deterministic(),
+    };
+    let model = LscCalibratedModel::constant_correlation(market).unwrap();
+    let payoff = LscExoticPayoff::BasketEuropean(LscBasketEuropeanSpec {
+        notional: 100.0,
+        option_type: OptionType::Call,
+        strike: 90.0,
+        maturity: 1.0,
+        simulation_times: None,
+        single_asset_index: None,
+    });
+
+    // Extract individual i.i.d. Philox path PVs for paths 0..20 via prefix sums.
+    let n_even = 20usize;
+    let seed = 424242u64;
+    let mut path_pvs = Vec::with_capacity(n_even);
+    let mut prev_sum = 0.0;
+    for k in 1..=n_even {
+        let mc_k = LscMcConfig {
+            n_paths: k,
+            substeps_per_obs: 1,
+            generator: LscPathGenerator::Philox { seed },
+        };
+        let (mean_k, _, _) = try_price_lsc_exotic_primal_simd(&model, &payoff, &mc_k).unwrap();
+        let sum_k = mean_k * k as f64;
+        path_pvs.push(sum_k - prev_sum);
+        prev_sum = sum_k;
+    }
+
+    // 1. i.i.d. n_paths = 2 must report exact 2-sample SE |v0 - v1| / 2 > 0 (not 0.0).
+    let mc_iid_2 = LscMcConfig {
+        n_paths: 2,
+        substeps_per_obs: 1,
+        generator: LscPathGenerator::Philox { seed },
+    };
+    let expected_se_2 = (path_pvs[0] - path_pvs[1]).abs() * 0.5;
+    assert!(expected_se_2 > 1e-6, "test paths should be distinct");
+    let (_, se_iid_2, _) = try_price_lsc_exotic_primal_simd(&model, &payoff, &mc_iid_2).unwrap();
+    let simd_iid_2 = try_price_lsc_exotic_simd_aad(&model, &payoff, &mc_iid_2).unwrap();
+    assert!((se_iid_2 - expected_se_2).abs() < 1e-12);
+    assert!((simd_iid_2.std_error - expected_se_2).abs() < 1e-12);
+
+    // 2. i.i.d. n_paths = 20 must match exact i.i.d. sample SE (n-1 = 19 DOF), not paired SE.
+    let mean_20 = path_pvs.iter().sum::<f64>() / n_even as f64;
+    let var_20 = path_pvs.iter().map(|&v| (v - mean_20).powi(2)).sum::<f64>() / (n_even - 1) as f64;
+    let expected_se_20 = (var_20 / n_even as f64).sqrt();
+    let mc_iid_20 = LscMcConfig {
+        n_paths: n_even,
+        substeps_per_obs: 1,
+        generator: LscPathGenerator::Philox { seed },
+    };
+    let (p_primal, se_primal, _) =
+        try_price_lsc_exotic_primal_simd(&model, &payoff, &mc_iid_20).unwrap();
+    let r_simd = try_price_lsc_exotic_simd_aad(&model, &payoff, &mc_iid_20).unwrap();
+    let r_scalar = try_price_lsc_exotic_scalar_aad(&model, &payoff, &mc_iid_20).unwrap();
+    assert!((p_primal - mean_20).abs() < 1e-12);
+    assert!(
+        (se_primal - expected_se_20).abs() < 1e-12,
+        "i.i.d. SE mismatch: got {se_primal} expected {expected_se_20}"
+    );
+    assert!((r_simd.std_error - expected_se_20).abs() < 1e-12);
+    assert!((r_scalar.std_error - expected_se_20).abs() < 1e-12);
+
+    // 3. Antithetic PhiloxAntithetic: n=2 -> SE=0.0, n=20 -> exact 10-pair SE, n=19 -> finite SE > 0.
+    let mc_anti_2 = LscMcConfig {
+        n_paths: 2,
+        substeps_per_obs: 1,
+        generator: LscPathGenerator::PhiloxAntithetic { seed },
+    };
+    let (_, se_anti_2, _) = try_price_lsc_exotic_primal_simd(&model, &payoff, &mc_anti_2).unwrap();
+    assert_eq!(se_anti_2, 0.0);
+
+    let mut anti_pvs = Vec::with_capacity(n_even);
+    let mut prev_anti = 0.0;
+    for k in 1..=n_even {
+        let mc_k = LscMcConfig {
+            n_paths: k,
+            substeps_per_obs: 1,
+            generator: LscPathGenerator::PhiloxAntithetic { seed },
+        };
+        let (mk, _, _) = try_price_lsc_exotic_primal_simd(&model, &payoff, &mc_k).unwrap();
+        let sk = mk * k as f64;
+        anti_pvs.push(sk - prev_anti);
+        prev_anti = sk;
+    }
+    let pair_means: Vec<f64> = anti_pvs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[a, b]| 0.5 * (a + b))
+        .collect();
+    let pm_avg = pair_means.iter().sum::<f64>() / pair_means.len() as f64;
+    let pm_var = pair_means
+        .iter()
+        .map(|&v| (v - pm_avg).powi(2))
+        .sum::<f64>()
+        / (pair_means.len() - 1) as f64;
+    let expected_anti_se_20 = (pm_var / pair_means.len() as f64).sqrt();
+    let mc_anti_20 = LscMcConfig {
+        n_paths: n_even,
+        substeps_per_obs: 1,
+        generator: LscPathGenerator::PhiloxAntithetic { seed },
+    };
+    let (_, se_anti_20, _) =
+        try_price_lsc_exotic_primal_simd(&model, &payoff, &mc_anti_20).unwrap();
+    assert!((se_anti_20 - expected_anti_se_20).abs() < 1e-12);
+
+    let mc_anti_19 = LscMcConfig {
+        n_paths: 19,
+        substeps_per_obs: 1,
+        generator: LscPathGenerator::PhiloxAntithetic { seed },
+    };
+    let (_, se_anti_19, _) =
+        try_price_lsc_exotic_primal_simd(&model, &payoff, &mc_anti_19).unwrap();
+    assert!(se_anti_19.is_finite() && se_anti_19 > 0.0);
+}
+
+#[test]
+fn test_c2_pchip_and_ad_pchip_preserve_strict_monotonicity_under_steep_spacing() {
+    // Audit counterexample: strictly increasing with extreme spacing ratio 100:1.
+    let x = vec![0.0, 0.01, 1.01, 1.02];
+    let y_inc = vec![0.0, 1.0, 2.0, 3.0];
+    let slice_inc = C2PchipSlice::try_new(x.clone(), y_inc.clone()).unwrap();
+
+    // Interval sum constraint alpha_0 + alpha_1 <= 2.4 must hold on every interval.
+    for i in 0..x.len() - 1 {
+        let sec = (y_inc[i + 1] - y_inc[i]) / (x[i + 1] - x[i]);
+        let sum_alpha = (slice_inc.slopes[i] + slice_inc.slopes[i + 1]) / sec;
+        assert!(
+            sum_alpha <= 2.4 + 1e-12,
+            "interval {i} violated alpha_0 + alpha_1 <= 2.4: {sum_alpha}"
+        );
+    }
+
+    // Midpoint derivative at 0.51 was previously -0.25; must now be strictly positive everywhere.
+    let (_, d1_mid, _) = slice_inc.eval_value_derivs(0.51);
+    assert!(
+        d1_mid > 0.0,
+        "midpoint derivative must be strictly positive, got {d1_mid}"
+    );
+    let mut prev_v = f64::NEG_INFINITY;
+    for k in 0..=1000 {
+        let z = x[0] + (x[x.len() - 1] - x[0]) * (k as f64 / 1000.0);
+        let (v, d1, _) = slice_inc.eval_value_derivs(z);
+        assert!(
+            d1 >= -1e-15,
+            "increasing slice negative derivative {d1} at z={z}"
+        );
+        if k > 0 {
+            assert!(
+                v > prev_v,
+                "increasing slice non-monotone at z={z}: {v} <= {prev_v}"
+            );
+        }
+        prev_v = v;
+    }
+
+    // Mirrored strictly decreasing counterexample.
+    let y_dec = vec![3.0, 2.0, 1.0, 0.0];
+    let slice_dec = C2PchipSlice::try_new(x.clone(), y_dec).unwrap();
+    let mut prev_dec = f64::INFINITY;
+    for k in 0..=1000 {
+        let z = x[0] + (x[x.len() - 1] - x[0]) * (k as f64 / 1000.0);
+        let (v, d1, _) = slice_dec.eval_value_derivs(z);
+        assert!(
+            d1 <= 1e-15,
+            "decreasing slice positive derivative {d1} at z={z}"
+        );
+        if k > 0 {
+            assert!(
+                v < prev_dec,
+                "decreasing slice non-monotone at z={z}: {v} >= {prev_dec}"
+            );
+        }
+        prev_dec = v;
+    }
+
+    // Exercise AdPchipSlice in the active sum_alpha > 2.4 regime and verify TapeVar8 == Scalar == FD.
+    let market = LscMarketSpec {
+        spots: vec![100.0, 100.0],
+        index_weights: vec![0.5, 0.5],
+        rate: LscRateSchedule::Flat(0.02),
+        div_yields: vec![0.01, 0.01],
+        constituent_surfaces: vec![LscSmileSurface::Flat(0.25), LscSmileSurface::Flat(0.25)],
+        base_correlation: equicorr_matrix(2, 0.20),
+        lambda_max: 0.90,
+        jacobi: LscJacobiParams::deterministic(),
+    };
+    let lc = LscLocalCorrelationGrid::try_new(
+        vec![0.0],
+        vec![vec![90.0, 90.05, 110.05, 110.10]],
+        vec![vec![0.10, 0.25, 0.40, 0.55]],
+        0.90,
+    )
+    .unwrap();
+    let model = LscCalibratedModel::try_new(market, lc).unwrap();
+    let payoff = LscExoticPayoff::Dispersion(LscDispersionOptionSpec {
+        metric: LscDispersionMetric::Variance,
+        position: LscPayoffPosition::Swap,
+        constituent_weights: vec![0.5, 0.5],
+        strike: 0.0,
+        notional: 100.0,
+        observation_times: vec![0.25, 0.5, 0.75, 1.0],
+        annualization_factor: None,
+    });
+    let mc = LscMcConfig {
+        n_paths: 16,
+        substeps_per_obs: 1,
+        generator: LscPathGenerator::PhiloxAntithetic { seed: 77 },
+    };
+    let simd = try_price_lsc_exotic_simd_aad(&model, &payoff, &mc).unwrap();
+    let scalar = try_price_lsc_exotic_scalar_aad(&model, &payoff, &mc).unwrap();
+    assert!((simd.price - scalar.price).abs() < 1e-12);
+    let h = 1e-5;
+    for g in 0..4 {
+        let mut m_up = model.clone();
+        let mut m_dn = model.clone();
+        m_up.local_correlation.lambdas[0][g] += h;
+        m_dn.local_correlation.lambdas[0][g] -= h;
+        let (p_up, _, _) = try_price_lsc_exotic_primal_simd(&m_up, &payoff, &mc).unwrap();
+        let (p_dn, _, _) = try_price_lsc_exotic_primal_simd(&m_dn, &payoff, &mc).unwrap();
+        let fd = (p_up - p_dn) / (2.0 * h);
+        let a_simd = simd.greeks.lambda_grid_sensitivities[0][g];
+        let a_scal = scalar.greeks.lambda_grid_sensitivities[0][g];
+        assert!((a_simd - a_scal).abs() < 1e-11 * (1.0 + a_simd.abs()));
+        assert!(
+            (a_simd - fd).abs() < 1e-5 * (1.0 + fd.abs()),
+            "steep AdPchipSlice lambda[{g}] AAD {a_simd} vs FD {fd}"
+        );
+    }
+}
+
+#[test]
+fn test_quoted_grid_unified_var_slice_continuity_across_t0_and_simd_parity() {
+    // Arbitrage-free skewed QuotedGrid where PCHIP(sigma_0)^2 != PCHIP(sigma_0^2) between knots.
+    let t0 = 0.5;
+    let multi_grid = LscSmileSurface::QuotedGrid {
+        expiries: vec![t0, 1.0],
+        log_moneyness: vec![-0.30, -0.15, 0.0, 0.15, 0.30],
+        implied_vols: vec![
+            vec![0.28, 0.245, 0.22, 0.205, 0.198],
+            vec![0.285, 0.250, 0.225, 0.210, 0.203],
+        ],
+    };
+    let single_grid = LscSmileSurface::QuotedGrid {
+        expiries: vec![t0],
+        log_moneyness: vec![-0.30, -0.15, 0.0, 0.15, 0.30],
+        implied_vols: vec![vec![0.28, 0.245, 0.22, 0.205, 0.198]],
+    };
+
+    let eps = 1e-7;
+    for y in [-0.225, -0.075, 0.075, 0.225] {
+        // Implied vol is constant on [0, T_0] and continuous across T_0^-.
+        let iv_0 = multi_grid.implied_vol_at_log_moneyness(0.0, y).unwrap();
+        let iv_minus = multi_grid
+            .implied_vol_at_log_moneyness(t0 - eps, y)
+            .unwrap();
+        let iv_t0 = multi_grid.implied_vol_at_log_moneyness(t0, y).unwrap();
+        let iv_plus = multi_grid
+            .implied_vol_at_log_moneyness(t0 + eps, y)
+            .unwrap();
+        assert!((iv_0 - iv_t0).abs() < 1e-14);
+        assert!((iv_minus - iv_t0).abs() < 1e-14);
+        assert!(
+            (iv_plus - iv_t0).abs() < 1e-6,
+            "implied vol jump at T_0^+ for y={y}: {iv_t0} vs {iv_plus}"
+        );
+
+        // Dupire local vol is smooth down to t = 0 and continuous across T_0 on single-expiry grid.
+        let lv_0 = single_grid
+            .dupire_local_vol_at_log_moneyness(0.0, y)
+            .unwrap();
+        let lv_tiny = single_grid
+            .dupire_local_vol_at_log_moneyness(1e-9, y)
+            .unwrap();
+        let lv_minus = single_grid
+            .dupire_local_vol_at_log_moneyness(t0 - eps, y)
+            .unwrap();
+        let lv_t0 = single_grid
+            .dupire_local_vol_at_log_moneyness(t0, y)
+            .unwrap();
+        let lv_plus = single_grid
+            .dupire_local_vol_at_log_moneyness(t0 + eps, y)
+            .unwrap();
+        assert!(lv_0.is_finite() && lv_0 > 0.0);
+        assert!((lv_0 - lv_tiny).abs() < 1e-7);
+        assert!(
+            (lv_minus - lv_t0).abs() < 1e-6 && (lv_plus - lv_t0).abs() < 1e-6,
+            "single-expiry Dupire local vol jump at T_0 for y={y}: {lv_minus}, {lv_t0}, {lv_plus}"
+        );
+
+        // At t = T_0, Dupire local vol matches Gatheral's formula on total_variance_jet(T_0, y).
+        let (w, w_t, w_y, w_yy) = single_grid.total_variance_jet(t0, y).unwrap();
+        let term1 = 1.0 - (y * w_y) / (2.0 * w);
+        let g = term1 * term1 - (w_y * w_y) * (0.25 / w + 0.0625) + 0.5 * w_yy;
+        let expected_lv = (w_t / g).sqrt();
+        assert!(
+            (lv_t0 - expected_lv).abs() < 1e-13,
+            "Dupire t<=T_0 variance-jet mismatch at y={y}: {lv_t0} vs {expected_lv}"
+        );
+    }
+
+    // Verify AdSmileSurface::QuotedGrid (t <= T_0 and t > T_0) matches scalar AAD and central FD.
+    let market = LscMarketSpec {
+        spots: vec![100.0, 102.0],
+        index_weights: vec![0.5, 0.5],
+        rate: LscRateSchedule::Flat(0.03),
+        div_yields: vec![0.01, 0.01],
+        constituent_surfaces: vec![multi_grid.clone(), multi_grid],
+        base_correlation: equicorr_matrix(2, 0.30),
+        lambda_max: 0.90,
+        jacobi: LscJacobiParams::deterministic(),
+    };
+    let model = LscCalibratedModel::constant_correlation(market).unwrap();
+    let payoff = LscExoticPayoff::Dispersion(LscDispersionOptionSpec {
+        metric: LscDispersionMetric::Variance,
+        position: LscPayoffPosition::Call,
+        constituent_weights: vec![0.5, 0.5],
+        strike: 0.01,
+        notional: 100.0,
+        observation_times: vec![0.1, 0.25, 0.5, 0.75, 1.0],
+        annualization_factor: None,
+    });
+    let mc = LscMcConfig {
+        n_paths: 15,
+        substeps_per_obs: 2,
+        generator: LscPathGenerator::PhiloxAntithetic { seed: 91 },
+    };
+    let simd = try_price_lsc_exotic_simd_aad(&model, &payoff, &mc).unwrap();
+    let scalar = try_price_lsc_exotic_scalar_aad(&model, &payoff, &mc).unwrap();
+    assert!((simd.price - scalar.price).abs() < 1e-12);
+    let h = 1e-5;
+    for q in [1usize, 2, 3, 7] {
+        assert!(
+            (simd.greeks.constituent_vol_vegas[0][q] - scalar.greeks.constituent_vol_vegas[0][q])
+                .abs()
+                < 1e-11
+        );
+        let mut qs_up = model.market.constituent_surfaces[0].quote_values();
+        let mut qs_dn = qs_up.clone();
+        qs_up[q] += h;
+        qs_dn[q] -= h;
+        let mut m_up = model.clone();
+        let mut m_dn = model.clone();
+        m_up.market.constituent_surfaces[0] = model.market.constituent_surfaces[0]
+            .with_updated_quotes(&qs_up)
+            .unwrap();
+        m_dn.market.constituent_surfaces[0] = model.market.constituent_surfaces[0]
+            .with_updated_quotes(&qs_dn)
+            .unwrap();
+        let (p_up, _, _) = try_price_lsc_exotic_primal_simd(&m_up, &payoff, &mc).unwrap();
+        let (p_dn, _, _) = try_price_lsc_exotic_primal_simd(&m_dn, &payoff, &mc).unwrap();
+        let fd = (p_up - p_dn) / (2.0 * h);
+        assert!(
+            (simd.greeks.constituent_vol_vegas[0][q] - fd).abs() < 1e-5 * (1.0 + fd.abs()),
+            "QuotedGrid t<=T_0 vega[{q}] AAD {} vs FD {fd}",
+            simd.greeks.constituent_vol_vegas[0][q]
+        );
+    }
+}
+
+#[test]
+fn test_jacobi_coupling_sens_at_zero_xi_and_dual2_mixed_partials() {
+    let base_market = LscMarketSpec {
+        spots: vec![100.0, 98.0, 102.0],
+        index_weights: vec![1.0 / 3.0; 3],
+        rate: LscRateSchedule::Flat(0.03),
+        div_yields: vec![0.01, 0.01, 0.01],
+        constituent_surfaces: vec![
+            LscSmileSurface::Flat(0.24),
+            LscSmileSurface::Flat(0.26),
+            LscSmileSurface::Flat(0.22),
+        ],
+        base_correlation: equicorr_matrix(3, 0.25),
+        lambda_max: 0.90,
+        jacobi: LscJacobiParams::deterministic(),
+    };
+    let lc = LscLocalCorrelationGrid::flat(0.35, 0.90).unwrap();
+    let payoff = LscExoticPayoff::Dispersion(LscDispersionOptionSpec {
+        metric: LscDispersionMetric::Variance,
+        position: LscPayoffPosition::Swap,
+        constituent_weights: vec![1.0 / 3.0; 3],
+        strike: 0.0,
+        notional: 1_000.0,
+        observation_times: vec![0.25, 0.5, 0.75, 1.0],
+        annualization_factor: None,
+    });
+    let mc = LscMcConfig {
+        n_paths: 16,
+        substeps_per_obs: 1,
+        generator: LscPathGenerator::PhiloxAntithetic { seed: 303 },
+    };
+
+    // Case A & B: xi_rho = 0, coupling_scale = 0, with non-zero alpha_0 and/or alpha_bar.
+    for (label, jacobi) in [
+        (
+            "alpha0_and_alpha_bar",
+            LscJacobiParams::stochastic(0.35, 1.5, -0.20, 0.0, -0.4, 0.0),
+        ),
+        (
+            "only_alpha_bar",
+            LscJacobiParams::stochastic(0.0, 1.5, 0.40, 0.0, 0.0, 0.0),
+        ),
+    ] {
+        let mut mkt = base_market.clone();
+        mkt.jacobi = jacobi;
+        let model = LscCalibratedModel::try_new(mkt, lc.clone()).unwrap();
+        let simd = try_price_lsc_exotic_simd_aad(&model, &payoff, &mc).unwrap();
+        let scalar = try_price_lsc_exotic_scalar_aad(&model, &payoff, &mc).unwrap();
+
+        // Second-order forward FD in coupling_scale >= 0: (-3f(0) + 4f(h) - f(2h)) / (2h).
+        let h = 1e-5;
+        let mut m1 = model.clone();
+        let mut m2 = model.clone();
+        m1.market.jacobi.coupling_scale = h;
+        m2.market.jacobi.coupling_scale = 2.0 * h;
+        let (p0, _, _) = try_price_lsc_exotic_primal_simd(&model, &payoff, &mc).unwrap();
+        let (p1, _, _) = try_price_lsc_exotic_primal_simd(&m1, &payoff, &mc).unwrap();
+        let (p2, _, _) = try_price_lsc_exotic_primal_simd(&m2, &payoff, &mc).unwrap();
+        let fd = (-3.0 * p0 + 4.0 * p1 - p2) / (2.0 * h);
+
+        assert!(
+            fd.abs() > 1e-2,
+            "{label}: expected significant non-zero dV/dc_alpha, got {fd}"
+        );
+        assert!(
+            (simd.greeks.jacobi_coupling_sens - scalar.greeks.jacobi_coupling_sens).abs() < 1e-11
+        );
+        assert!(
+            (simd.greeks.jacobi_coupling_sens - fd).abs() < 1e-5 * (1.0 + fd.abs()),
+            "{label}: coupling_sens AAD {} vs FD {fd}",
+            simd.greeks.jacobi_coupling_sens
+        );
+
+        // Also check generic Dual<1> seeded on coupling_scale.
+        let dual_model = LscCalibratedModel {
+            market: LscMarketSpec {
+                spots: model
+                    .market
+                    .spots
+                    .iter()
+                    .copied()
+                    .map(Dual::<1>::from_f64)
+                    .collect(),
+                index_weights: model
+                    .market
+                    .index_weights
+                    .iter()
+                    .copied()
+                    .map(Dual::from_f64)
+                    .collect(),
+                rate: LscRateSchedule::Flat(Dual::from_f64(0.03)),
+                div_yields: model
+                    .market
+                    .div_yields
+                    .iter()
+                    .copied()
+                    .map(Dual::from_f64)
+                    .collect(),
+                constituent_surfaces: vec![
+                    LscSmileSurface::Flat(Dual::from_f64(0.24)),
+                    LscSmileSurface::Flat(Dual::from_f64(0.26)),
+                    LscSmileSurface::Flat(Dual::from_f64(0.22)),
+                ],
+                base_correlation: model
+                    .market
+                    .base_correlation
+                    .iter()
+                    .map(|r| r.iter().copied().map(Dual::from_f64).collect())
+                    .collect(),
+                lambda_max: 0.90,
+                jacobi: LscJacobiParams::stochastic(
+                    Dual::from_f64(jacobi.alpha_0),
+                    Dual::from_f64(jacobi.kappa_rho),
+                    Dual::from_f64(jacobi.alpha_bar),
+                    Dual::from_f64(jacobi.xi_rho),
+                    Dual::from_f64(jacobi.eta_rho_index),
+                    Dual::new(0.0, 0),
+                ),
+            },
+            local_correlation: LscLocalCorrelationGrid::flat(Dual::from_f64(0.35), 0.90).unwrap(),
+            calibration_ift: None,
+            quote_layout: None,
+        };
+        let dual_v = try_price_lsc_exotic_generic(&dual_model, &payoff, &mc).unwrap();
+        assert!((dual_v.d[0] - simd.greeks.jacobi_coupling_sens).abs() < 1e-11);
+    }
+
+    // Case C: Dual2<4> mixed second partials at all-zero primal Jacobi state
+    // (alpha_0 = alpha_bar = xi_rho = coupling_scale = 0, kappa_rho = 1.5).
+    type D2 = Dual2<4>;
+    let dual2_model = LscCalibratedModel {
+        market: LscMarketSpec {
+            spots: base_market
+                .spots
+                .iter()
+                .copied()
+                .map(D2::from_f64)
+                .collect(),
+            index_weights: base_market
+                .index_weights
+                .iter()
+                .copied()
+                .map(D2::from_f64)
+                .collect(),
+            rate: LscRateSchedule::Flat(D2::from_f64(0.03)),
+            div_yields: base_market
+                .div_yields
+                .iter()
+                .copied()
+                .map(D2::from_f64)
+                .collect(),
+            constituent_surfaces: vec![
+                LscSmileSurface::Flat(D2::from_f64(0.24)),
+                LscSmileSurface::Flat(D2::from_f64(0.26)),
+                LscSmileSurface::Flat(D2::from_f64(0.22)),
+            ],
+            base_correlation: base_market
+                .base_correlation
+                .iter()
+                .map(|r| r.iter().copied().map(D2::from_f64).collect())
+                .collect(),
+            lambda_max: 0.90,
+            jacobi: LscJacobiParams::stochastic(
+                D2::variable(0.0, 1), // lane 1: alpha_0
+                D2::from_f64(1.5),
+                D2::variable(0.0, 2), // lane 2: alpha_bar
+                D2::variable(0.0, 3), // lane 3: xi_rho
+                D2::from_f64(0.0),
+                D2::variable(0.0, 0), // lane 0: coupling_scale
+            ),
+        },
+        local_correlation: LscLocalCorrelationGrid::flat(D2::from_f64(0.35), 0.90).unwrap(),
+        calibration_ift: None,
+        quote_layout: None,
+    };
+    let d2_res = try_price_lsc_exotic_generic(&dual2_model, &payoff, &mc).unwrap();
+
+    // Cross-check d^2 V / (d c_alpha d theta) via first-order AAD dV/dc_alpha bumped along theta!
+    let h = 1e-4;
+    let check_mixed =
+        |label: &str, lane: usize, mutator: &dyn Fn(&mut LscJacobiParams<f64>, f64)| {
+            let mut m_up = base_market.clone();
+            m_up.jacobi.kappa_rho = 1.5;
+            mutator(&mut m_up.jacobi, h);
+            let mdl_up = LscCalibratedModel::try_new(m_up, lc.clone()).unwrap();
+            let g_up = try_price_lsc_exotic_simd_aad(&mdl_up, &payoff, &mc)
+                .unwrap()
+                .greeks
+                .jacobi_coupling_sens;
+            let fd_mixed = g_up / h; // since dV/dc_alpha == 0 at theta = 0
+            assert!(
+                fd_mixed.abs() > 1e-3,
+                "{label}: expected non-zero mixed partial, got {fd_mixed}"
+            );
+            assert!(
+                (d2_res.d2[0][lane] - fd_mixed).abs() < 1e-4 * (1.0 + fd_mixed.abs()),
+                "{label}: Dual2 mixed partial {} vs FD {fd_mixed}",
+                d2_res.d2[0][lane]
+            );
+        };
+    check_mixed("d2/(dc_alpha dalpha_0)", 1, &|j, dh| j.alpha_0 += dh);
+    check_mixed("d2/(dc_alpha dalpha_bar)", 2, &|j, dh| j.alpha_bar += dh);
+    check_mixed("d2/(dc_alpha dxi_rho)", 3, &|j, dh| j.xi_rho += dh);
+}
+
+#[test]
+fn test_tape_rollback_on_err_helpers_and_from_log_moneyness_zero_orphans() {
+    let _guard = TapeScope::guard();
+    let tx = TapeScope::with_active(|t| t.input(2.5));
+    let ty = tx * tx;
+    let len_before = TapeScope::with_active(|t| t.len());
+
+    // 1. cholesky_spd failing at pivot i = 2 rolls back partial row-0/1 TapeVar ops.
+    let c01 = TapeScope::with_active(|t| t.input(0.9));
+    let c02 = TapeScope::with_active(|t| t.input(0.9));
+    let c12 = TapeScope::with_active(|t| t.input(-0.9));
+    let len_inputs = TapeScope::with_active(|t| t.len());
+    let non_spd_3x3 = vec![
+        vec![TapeVar::from_f64(1.0), c01, c02],
+        vec![c01, TapeVar::from_f64(1.0), c12],
+        vec![c02, c12, TapeVar::from_f64(1.0)],
+    ];
+    assert!(matches!(
+        ql_exotics::cholesky_spd(&non_spd_3x3),
+        Err(LscExoticError::InvalidCorrelation(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        len_inputs,
+        "failing cholesky_spd must roll back partial Cholesky nodes"
+    );
+
+    // 2. LscMarketSpec::validate with the same non-SPD matrix rolls back cleanly.
+    let bad_market_tv = LscMarketSpec {
+        spots: vec![tx, tx, tx],
+        index_weights: vec![
+            TapeVar::from_f64(1.0 / 3.0),
+            TapeVar::from_f64(1.0 / 3.0),
+            TapeVar::from_f64(1.0 / 3.0),
+        ],
+        rate: LscRateSchedule::Flat(TapeVar::from_f64(0.03)),
+        div_yields: vec![
+            TapeVar::from_f64(0.01),
+            TapeVar::from_f64(0.01),
+            TapeVar::from_f64(0.01),
+        ],
+        constituent_surfaces: vec![
+            LscSmileSurface::Flat(TapeVar::from_f64(0.25)),
+            LscSmileSurface::Flat(TapeVar::from_f64(0.25)),
+            LscSmileSurface::Flat(TapeVar::from_f64(0.25)),
+        ],
+        base_correlation: non_spd_3x3,
+        lambda_max: 0.90,
+        jacobi: LscJacobiParams::deterministic(),
+    };
+    assert!(matches!(
+        bad_market_tv.validate(),
+        Err(LscExoticError::InvalidCorrelation(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        len_inputs,
+        "failing LscMarketSpec::validate must roll back partial Cholesky nodes"
+    );
+
+    // 3. Fallible LscSmileSurface<TapeVar> evaluators roll back ops from slice 0 & ln(K/F) on Err.
+    let v_act = TapeScope::with_active(|t| t.input(0.25));
+    let k_act = TapeScope::with_active(|t| t.input(105.0));
+    let f_act = TapeScope::with_active(|t| t.input(100.0));
+    let y_act = TapeScope::with_active(|t| t.input(0.05));
+    let len_surf = TapeScope::with_active(|t| t.len());
+    let broken_grid = LscSmileSurface::QuotedGrid {
+        expiries: vec![0.5, 1.0],
+        log_moneyness: vec![-0.1, 0.0, 0.1],
+        implied_vols: vec![vec![v_act, v_act, v_act], vec![v_act, v_act]], // slice 1 wrong len!
+    };
+    assert!(broken_grid.implied_vol(0.75, k_act, f_act).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_surf);
+    assert!(
+        broken_grid
+            .implied_vol_at_log_moneyness(0.75, y_act)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_surf);
+    assert!(broken_grid.total_variance_jet(0.75, y_act).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_surf);
+    assert!(broken_grid.dupire_local_vol(0.75, k_act, f_act).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_surf);
+    assert!(
+        broken_grid
+            .dupire_local_vol_at_log_moneyness(0.75, y_act)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_surf);
+    assert!(broken_grid.marginal_cdf_and_density_y(0.75, y_act).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_surf);
+
+    // 4. LscLocalCorrelationGrid::eval_leverage guards empty times (no underflow panic) & rolls back.
+    let empty_lc = LscLocalCorrelationGrid::<TapeVar<f64>> {
+        times: Vec::new(),
+        strikes: Vec::new(),
+        lambdas: Vec::new(),
+        lambda_max: 0.90,
+        lambda_shift: TapeVar::from_f64(0.0),
+    };
+    assert!(matches!(
+        empty_lc.eval_leverage(0.5, f_act),
+        Err(LscExoticError::InvalidInput(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_surf);
+
+    let broken_lc = LscLocalCorrelationGrid::<TapeVar<f64>> {
+        times: vec![0.0],
+        strikes: vec![vec![100.0, 90.0]], // non-increasing strikes
+        lambdas: vec![vec![v_act, v_act]],
+        lambda_max: 0.90,
+        lambda_shift: TapeVar::from_f64(0.0),
+    };
+    assert!(broken_lc.eval_leverage(0.5, f_act).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_surf);
+
+    // 5. LangnauCalibrationConfig::from_log_moneyness_grid records ZERO orphan ops on Ok and Err.
+    let ok_market_tv = LscMarketSpec {
+        spots: vec![f_act, k_act],
+        index_weights: vec![TapeVar::from_f64(0.5), TapeVar::from_f64(0.5)],
+        rate: LscRateSchedule::Flat(v_act),
+        div_yields: vec![TapeVar::from_f64(0.01), TapeVar::from_f64(0.01)],
+        constituent_surfaces: vec![LscSmileSurface::Flat(v_act), LscSmileSurface::Flat(v_act)],
+        base_correlation: vec![
+            vec![TapeVar::from_f64(1.0), TapeVar::from_f64(0.3)],
+            vec![TapeVar::from_f64(0.3), TapeVar::from_f64(1.0)],
+        ],
+        lambda_max: 0.90,
+        jacobi: LscJacobiParams::deterministic(),
+    };
+    let cfg_ok = LangnauCalibrationConfig::from_log_moneyness_grid(
+        &ok_market_tv,
+        vec![0.25, 0.5, 1.0],
+        &[-0.1, 0.0, 0.1],
+    )
+    .unwrap();
+    assert_eq!(cfg_ok.strike_grid.len(), 3);
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        len_surf,
+        "from_log_moneyness_grid must record zero orphan ops on Ok"
+    );
+    assert!(matches!(
+        LangnauCalibrationConfig::from_log_moneyness_grid(
+            &ok_market_tv,
+            vec![0.5, 0.25], // non-increasing expiries rejected up front
+            &[-0.1, 0.0, 0.1],
+        ),
+        Err(LscExoticError::InvalidInput(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        len_surf,
+        "from_log_moneyness_grid must record zero orphan ops on Err"
+    );
+
+    assert!(len_surf >= len_before);
+    let adj = TapeScope::gradient_from(ty);
+    assert!((adj.gradient(tx) - 5.0).abs() < 1e-12);
+}
+
+#[test]
+fn test_parametric_smile_interior_extremum_and_lambda_max_mismatch_rejected() {
+    // 1. Interior parabola minimum dips below zero at u* = -skew / convexity = 4/7 in (-1, 1),
+    //    even though u in {-1, 0, +1} are all strictly positive.
+    let bad_min_smile = LscSmileSurface::ParametricSmile {
+        atm_vol: 0.05,
+        skew: -0.20,
+        convexity: 0.35,
+        wing_scale: 0.50,
+    };
+    assert!(matches!(
+        bad_min_smile.validate(),
+        Err(LscExoticError::NoArbitrageViolation(_))
+    ));
+
+    // Interior parabola maximum exceeds MAX_VOL_CAP = 5.0 at u* = 4/7 in (-1, 1).
+    let bad_max_smile = LscSmileSurface::ParametricSmile {
+        atm_vol: 4.95,
+        skew: 0.20,
+        convexity: -0.35,
+        wing_scale: 0.50,
+    };
+    assert!(matches!(
+        bad_max_smile.validate(),
+        Err(LscExoticError::NoArbitrageViolation(_))
+    ));
+
+    // 2. Mismatched market.lambda_max != local_correlation.lambda_max rejected everywhere.
+    let market = realistic_skewed_4asset_market(LscJacobiParams::deterministic());
+    let lc_mismatched = LscLocalCorrelationGrid::flat(0.30, 0.80).unwrap(); // market.lambda_max = 0.92
+    assert!(matches!(
+        LscCalibratedModel::try_new(market.clone(), lc_mismatched.clone()),
+        Err(LscExoticError::InvalidInput(_))
+    ));
+
+    // Manually constructed mismatched model must also be rejected by all 4 pricing entry points.
+    let unvalidated_model = LscCalibratedModel {
+        market,
+        local_correlation: lc_mismatched,
+        calibration_ift: None,
+        quote_layout: None,
+    };
+    let payoff = LscExoticPayoff::BasketEuropean(LscBasketEuropeanSpec {
+        notional: 1.0,
+        option_type: OptionType::Call,
+        strike: 100.0,
+        maturity: 1.0,
+        simulation_times: None,
+        single_asset_index: None,
+    });
+    let mc = LscMcConfig {
+        n_paths: 16,
+        substeps_per_obs: 1,
+        generator: LscPathGenerator::PhiloxAntithetic { seed: 11 },
+    };
+    assert!(matches!(
+        try_price_lsc_exotic_simd_aad(&unvalidated_model, &payoff, &mc),
+        Err(LscExoticError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        try_price_lsc_exotic_scalar_aad(&unvalidated_model, &payoff, &mc),
+        Err(LscExoticError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        try_price_lsc_exotic_primal_simd(&unvalidated_model, &payoff, &mc),
+        Err(LscExoticError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        try_price_lsc_exotic_generic(&unvalidated_model, &payoff, &mc),
+        Err(LscExoticError::InvalidInput(_))
+    ));
 }

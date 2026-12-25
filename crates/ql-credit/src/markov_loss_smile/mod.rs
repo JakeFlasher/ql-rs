@@ -404,6 +404,7 @@ pub enum MarkovDiscountCurve<T = f64> {
 trait DiscountOps<S: MarkovScalar> {
     fn validate_inner(&self) -> MResult<()>;
     fn map_scalar<U, F: Fn(S) -> U>(&self, f: F) -> MarkovDiscountCurve<U>;
+    fn has_active_lanes(&self) -> bool;
     fn neg_log_df_inner(&self, t: f64) -> S;
     fn discount_factor_inner(&self, t: f64) -> S;
     fn step_discount_inner(&self, t1: f64, t2: f64) -> S;
@@ -450,6 +451,15 @@ impl<S: MarkovScalar> DiscountOps<S> for MarkovDiscountCurve<S> {
                 pillar_times: pillar_times.clone(),
                 zero_rates: zero_rates.iter().copied().map(f).collect(),
             },
+        }
+    }
+
+    fn has_active_lanes(&self) -> bool {
+        match self {
+            Self::Flat { rate } => rate.has_nonzero_derivative_lanes(),
+            Self::PiecewiseZero { zero_rates, .. } => {
+                zero_rates.iter().any(|r| r.has_nonzero_derivative_lanes())
+            }
         }
     }
 
@@ -584,6 +594,7 @@ impl<T: Real> SpreadFactorParams<T> {
 trait SpreadFactorOps<S: MarkovScalar> {
     fn validate_inner(&self) -> MResult<()>;
     fn map_scalar<U, F: Fn(S) -> U>(&self, f: F) -> SpreadFactorParams<U>;
+    fn has_active_lanes(&self) -> bool;
 }
 
 impl<S: MarkovScalar> SpreadFactorOps<S> for SpreadFactorParams<S> {
@@ -612,6 +623,13 @@ impl<S: MarkovScalar> SpreadFactorOps<S> for SpreadFactorParams<S> {
             initial_factor: f(self.initial_factor),
             link: self.link,
         }
+    }
+
+    fn has_active_lanes(&self) -> bool {
+        self.mean_reversion.has_nonzero_derivative_lanes()
+            || self.volatility.has_nonzero_derivative_lanes()
+            || self.default_jump.has_nonzero_derivative_lanes()
+            || self.initial_factor.has_nonzero_derivative_lanes()
     }
 }
 
@@ -649,6 +667,7 @@ impl<T: Real> DownturnLgdSpec<T> {
 trait LgdOps<S: MarkovScalar> {
     fn validate_inner(&self) -> MResult<()>;
     fn map_scalar<U, F: Fn(S) -> U>(&self, f: F) -> DownturnLgdSpec<U>;
+    fn has_active_lanes(&self) -> bool;
     fn marginal_recovery_inner(&self, n: usize, pool_size: usize) -> S;
     fn loss_schedule_inner(&self, pool_size: usize) -> (Vec<S>, Vec<S>);
 }
@@ -678,6 +697,13 @@ impl<S: MarkovScalar> LgdOps<S> for DownturnLgdSpec<S> {
             alpha_r: f(self.alpha_r),
             beta_n: f(self.beta_n),
         }
+    }
+
+    fn has_active_lanes(&self) -> bool {
+        self.r_min.has_nonzero_derivative_lanes()
+            || self.r_max.has_nonzero_derivative_lanes()
+            || self.alpha_r.has_nonzero_derivative_lanes()
+            || self.beta_n.has_nonzero_derivative_lanes()
     }
 
     #[inline]
@@ -1029,10 +1055,11 @@ fn build_spatial_discretization<S: MarkovScalar>(
         };
         let jump_pad = sf.default_jump * ((pool_size as f64).min(12.0) + 0.37);
         let half_raw = sig_ref * cfg.truncation_std_devs + jump_pad;
-        let half = if half_raw.val() < 1e-6 && !half_raw.has_nonzero_derivative_lanes() {
-            S::from_f64(1.0)
-        } else if half_raw.val() < 1e-6 {
-            half_raw + 0.5
+        const HALF_FLOOR_EPS: f64 = 1e-3;
+        let half = if half_raw.val() < HALF_FLOOR_EPS {
+            let u = half_raw / HALF_FLOOR_EPS;
+            let d = S::one() - u;
+            (u + d * d * d / 3.0) * HALF_FLOOR_EPS
         } else {
             half_raw
         };
@@ -1110,7 +1137,7 @@ fn build_spatial_discretization<S: MarkovScalar>(
         let y = x_grid[j] + sf.default_jump;
         if y.val() >= x_grid[m - 1].val() {
             jump_rows.push((m - 1, S::one(), m - 1, S::zero()));
-        } else if y.val() <= x_grid[0].val() {
+        } else if y.val() < x_grid[0].val() {
             jump_rows.push((0, S::one(), 0, S::zero()));
         } else {
             let mut k = j;
@@ -1138,9 +1165,9 @@ fn build_spatial_discretization<S: MarkovScalar>(
                 "initial_factor X_0 lies outside explicit x_bounds".into(),
             ));
         }
-        if x0.val() <= x_grid[0].val() {
+        if x0.val() < x_grid[0].val() {
             (0, S::one(), 0, S::zero())
-        } else if x0.val() >= x_grid[m - 1].val() {
+        } else if x0.val() > x_grid[m - 1].val() {
             (m - 1, S::one(), m - 1, S::zero())
         } else {
             let mut k = 0;
@@ -1206,7 +1233,9 @@ fn build_time_grid(
             merged.push(t);
         }
     }
-    if let Some(last) = merged.last_mut() {
+    if merged.len() == 1 {
+        merged.push(t_end);
+    } else if let Some(last) = merged.last_mut() {
         *last = t_end;
     }
     let q_max_at = |t_r: f64| -> f64 {
@@ -1307,23 +1336,22 @@ impl<S: MarkovScalar> RowTridiagFactors<S> {
         let m = spatial.x_grid.len();
         let rows = n_max + 1;
         let mut sub = vec![S::zero(); m];
-        let mut sup = vec![S::zero(); m];
         if m > 1 {
             for j in 1..m {
                 sub[j] = if backward_transpose {
-                    -spatial.d_rate[j] * h
+                    spatial.d_rate[j] * (-h)
                 } else {
-                    -spatial.u_rate[j - 1] * h
-                };
-            }
-            for j in 0..(m - 1) {
-                sup[j] = if backward_transpose {
-                    -spatial.u_rate[j] * h
-                } else {
-                    -spatial.d_rate[j + 1] * h
+                    spatial.u_rate[j - 1] * (-h)
                 };
             }
         }
+        let sup_at = |j: usize| -> S {
+            if backward_transpose {
+                spatial.u_rate[j] * (-h)
+            } else {
+                spatial.d_rate[j + 1] * (-h)
+            }
+        };
         let mut inv_piv = vec![S::zero(); rows * m];
         let mut c_prime = vec![S::zero(); rows * m];
         for n in 0..rows {
@@ -1342,7 +1370,7 @@ impl<S: MarkovScalar> RowTridiagFactors<S> {
             let inv0 = S::one() / d0;
             inv_piv[base] = inv0;
             if m > 1 {
-                c_prime[base] = sup[0] * inv0;
+                c_prime[base] = sup_at(0) * inv0;
             }
             for j in 1..m {
                 let dj = S::one()
@@ -1356,7 +1384,7 @@ impl<S: MarkovScalar> RowTridiagFactors<S> {
                 let inv_d = S::one() / denom;
                 inv_piv[base + j] = inv_d;
                 if j + 1 < m {
-                    c_prime[base + j] = sup[j] * inv_d;
+                    c_prime[base + j] = sup_at(j) * inv_d;
                 }
             }
         }
@@ -1484,7 +1512,8 @@ fn forward_dirk2_elementary<S: MarkovScalar>(
     n_max: usize,
     dt: f64,
     p: &mut [S],
-    scratch: &mut SweepScratch<S>,
+    stage1: &mut [S],
+    rhs2: &mut [S],
 ) {
     let m = spatial.x_grid.len();
     let h = LAWSON_SWAYNE_THETA * dt;
@@ -1498,10 +1527,10 @@ fn forward_dirk2_elementary<S: MarkovScalar>(
         n_max,
         h,
         p,
-        &mut scratch.stage1,
+        stage1,
     );
     for i in lo..hi {
-        scratch.rhs2[i] = scratch.stage1[i] * LS_ALPHA + p[i] * LS_BETA;
+        rhs2[i] = stage1[i] * LS_ALPHA + p[i] * LS_BETA;
     }
     forward_fp_stage(
         factors,
@@ -1511,7 +1540,7 @@ fn forward_dirk2_elementary<S: MarkovScalar>(
         n_min,
         n_max,
         h,
-        &scratch.rhs2,
+        rhs2,
         p,
     );
 }
@@ -1527,7 +1556,8 @@ fn backward_dirk2_elementary<S: MarkovScalar>(
     dt: f64,
     phi_by_n: Option<&[S]>,
     v: &mut [S],
-    scratch: &mut SweepScratch<S>,
+    stage1: &mut [S],
+    rhs2: &mut [S],
 ) {
     let m = spatial.x_grid.len();
     let h = LAWSON_SWAYNE_THETA * dt;
@@ -1542,10 +1572,10 @@ fn backward_dirk2_elementary<S: MarkovScalar>(
         h,
         phi_by_n,
         v,
-        &mut scratch.stage1,
+        stage1,
     );
     for i in lo..hi {
-        scratch.rhs2[i] = scratch.stage1[i] * LS_ALPHA + v[i] * LS_BETA;
+        rhs2[i] = stage1[i] * LS_ALPHA + v[i] * LS_BETA;
     }
     backward_kolm_stage(
         factors,
@@ -1556,7 +1586,7 @@ fn backward_dirk2_elementary<S: MarkovScalar>(
         n_max,
         h,
         phi_by_n,
-        &scratch.rhs2,
+        rhs2,
         v,
     );
 }
@@ -1677,7 +1707,8 @@ impl<S: MarkovScalar> StepOperator<S> {
                 n_max,
                 dt,
                 p,
-                scratch,
+                &mut scratch.stage1,
+                &mut scratch.rhs2,
             );
             return;
         }
@@ -1689,7 +1720,6 @@ impl<S: MarkovScalar> StepOperator<S> {
             let sub_dt = dt / *sub_n as f64;
             scratch.sub_buf[lo..hi].copy_from_slice(&p[lo..hi]);
             for _ in 0..*sub_n {
-                let mut tmp = std::mem::take(&mut scratch.sub_buf);
                 forward_dirk2_elementary(
                     fac,
                     spatial,
@@ -1698,10 +1728,10 @@ impl<S: MarkovScalar> StepOperator<S> {
                     n_min,
                     n_max,
                     sub_dt,
-                    &mut tmp,
-                    scratch,
+                    &mut scratch.sub_buf,
+                    &mut scratch.stage1,
+                    &mut scratch.rhs2,
                 );
-                scratch.sub_buf = tmp;
             }
             for i in lo..hi {
                 scratch.acc_buf[i] += (scratch.sub_buf[i] - p[i]) * *weight;
@@ -1736,7 +1766,8 @@ impl<S: MarkovScalar> StepOperator<S> {
                 dt,
                 phi_scaled,
                 v,
-                scratch,
+                &mut scratch.stage1,
+                &mut scratch.rhs2,
             );
         } else {
             for x in &mut scratch.acc_buf[lo..hi] {
@@ -1746,7 +1777,6 @@ impl<S: MarkovScalar> StepOperator<S> {
                 let sub_dt = dt / *sub_n as f64;
                 scratch.sub_buf[lo..hi].copy_from_slice(&v[lo..hi]);
                 for _ in 0..*sub_n {
-                    let mut tmp = std::mem::take(&mut scratch.sub_buf);
                     backward_dirk2_elementary(
                         fac,
                         spatial,
@@ -1756,10 +1786,10 @@ impl<S: MarkovScalar> StepOperator<S> {
                         model.pool_size,
                         sub_dt,
                         phi_scaled,
-                        &mut tmp,
-                        scratch,
+                        &mut scratch.sub_buf,
+                        &mut scratch.stage1,
+                        &mut scratch.rhs2,
                     );
-                    scratch.sub_buf = tmp;
                 }
                 for i in lo..hi {
                     scratch.acc_buf[i] += (scratch.sub_buf[i] - v[i]) * *weight;
@@ -1923,7 +1953,7 @@ fn solve_distributions_inner<S: MarkovScalar>(
     let mut results: Vec<Option<MarkovDistributionSnapshot<S>>> = vec![None; times.len()];
     let mut q_ptr = 0usize;
 
-    while q_ptr < order.len() && order[q_ptr].1 <= 1e-14 {
+    while q_ptr < order.len() && order[q_ptr].1 <= 1e-12 {
         let (orig_idx, qt) = order[q_ptr];
         results[orig_idx] = Some(snapshot_from_joint(
             qt,
@@ -1935,6 +1965,9 @@ fn solve_distributions_inner<S: MarkovScalar>(
         q_ptr += 1;
     }
     for w in grid.windows(2) {
+        if q_ptr == order.len() {
+            break;
+        }
         let sl_idx = model.slice_index_for_step(w[1]);
         forward_macro_step(
             &spatial,
@@ -2048,14 +2081,8 @@ pub fn evaluate_markov_backward_terminal<T: Real>(
             let op = StepOperator::build_backward(model, &spatial, discount, w[0], w[1], cfg)?;
             op.apply_backward(model, &spatial, 0, None, &mut v, &mut scratch);
         }
-        let val0 = p0
-            .iter()
-            .zip(v.iter())
-            .fold(T::zero(), |a, (&x, &y)| a + x * y);
-        let fwd_tower = discount.discount_factor_inner(expiry)
-            * p.iter()
-                .zip(terminal_payoff.iter())
-                .fold(T::zero(), |a, (&x, &y)| a + x * y);
+        let val0 = dot_slice(&p0, &v);
+        let fwd_tower = discount.discount_factor_inner(expiry) * dot_slice(&p, terminal_payoff);
         if !val0.all_lanes_finite() || !fwd_tower.all_lanes_finite() {
             return Err(MarkovLossSmileError::NonFiniteResult(
                 "non-finite backward valuation".into(),
@@ -2127,6 +2154,13 @@ fn find_period_for_step(periods: &[(f64, f64, f64)], t_r: f64) -> Option<(f64, f
 #[inline]
 fn tranche_layer_loss<S: MarkovScalar>(loss: S, a: S, d: S) -> S {
     (loss - a).max_val(S::zero()) - (loss - d).max_val(S::zero())
+}
+
+#[inline]
+fn dot_slice<S: MarkovScalar>(a: &[S], b: &[S]) -> S {
+    a.iter()
+        .zip(b.iter())
+        .fold(S::zero(), |acc, (&x, &y)| acc + x * y)
 }
 
 #[inline]

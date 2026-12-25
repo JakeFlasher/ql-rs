@@ -819,14 +819,28 @@ impl<T: Real> SvJyComplex<T> {
 
     /// Entire function $\phi_1(z) = (1 - e^{-z}) / z$ using Horner Maclaurin for $|z| \le 0.2$.
     pub fn phi1(self) -> Self {
+        const INV_FACT: [f64; 16] = [
+            1.0,
+            1.0 / 2.0,
+            1.0 / 6.0,
+            1.0 / 24.0,
+            1.0 / 120.0,
+            1.0 / 720.0,
+            1.0 / 5_040.0,
+            1.0 / 40_320.0,
+            1.0 / 362_880.0,
+            1.0 / 3_628_800.0,
+            1.0 / 39_916_800.0,
+            1.0 / 479_001_600.0,
+            1.0 / 6_227_020_800.0,
+            1.0 / 87_178_291_200.0,
+            1.0 / 1_307_674_368_000.0,
+            1.0 / 20_922_789_888_000.0,
+        ];
         if self.abs_val() <= 0.2 {
             let nz = self.neg();
-            let mut inv_fact = [1.0_f64; 16];
-            for k in 1..16 {
-                inv_fact[k] = inv_fact[k - 1] / ((k + 1) as f64);
-            }
             let mut sum = Self::zero();
-            for &c in inv_fact.iter().rev() {
+            for &c in INV_FACT.iter().rev() {
                 sum = sum.mul(nz);
                 sum.re += T::from_f64(c);
             }
@@ -837,11 +851,11 @@ impl<T: Real> SvJyComplex<T> {
         }
     }
 
-    /// Analytic ratio $\ln(1 + z) / z$ using Taylor series for $|z| \le 0.2$.
+    /// Analytic ratio $\ln(1 + z) / z$ using Taylor series for $|z| \le 0.15$.
     pub fn log1p_ratio(self) -> Self {
-        if self.abs_val() <= 0.2 {
+        if self.abs_val() <= 0.15 {
             let mut sum = Self::zero();
-            for k in (1..=18).rev() {
+            for k in (1..=26).rev() {
                 let c = if k % 2 == 1 {
                     1.0 / (k as f64)
                 } else {
@@ -959,7 +973,7 @@ pub struct SvJyRiccatiResult<T: Real = f64> {
 /// - ZC CPI ($t_1 = 0, t_2 = T, t_{\mathrm{pay}} \ge T, t_{\mathrm{end}} = T$),
 /// - YoY forward ratio ($0 < t_1 < t_2 \le t_{\mathrm{pay}}, t_{\mathrm{end}} = t_2$),
 /// - European ZCIIS swaption ($t_1 = 0, t_2 = T_m, t_{\mathrm{pay}} = T_m, t_{\mathrm{end}} = T_e \le T_m$),
-/// - Real bond forward expectation for YYIIS ($w = 1, t_1 = T_j, t_2 = T_{j+1}, t_{\mathrm{pay}} = T_j, t_{\mathrm{end}} = T_j$).
+/// - Real bond forward expectation for YYIIS ($w = 1, t_1 = T_j, t_2 = T_{j+1}, t_{\mathrm{pay}} = T_{j+1}, t_{\mathrm{end}} = T_j$).
 #[allow(clippy::too_many_arguments)]
 fn riccati_coeffs_at<T: Real>(
     model: &SvJyModel<T>,
@@ -1081,6 +1095,64 @@ fn riccati_const_step<T: Real>(
         return Ok((sum_psi, sum_int));
     }
 
+    // Even power series in z = (D*h/2)^2 avoids the conical sqrt_rhp(0) singularity when
+    // D -> 0 while |B|*h > 0.16 (e.g. w = 1 with B^2 = 4 A C), preserving smooth Dual/Dual2 AD.
+    if d_norm * h <= 0.08 {
+        const COSH_COEFFS: [f64; 8] = [
+            1.0,
+            1.0 / 2.0,
+            1.0 / 24.0,
+            1.0 / 720.0,
+            1.0 / 40_320.0,
+            1.0 / 3_628_800.0,
+            1.0 / 479_001_600.0,
+            1.0 / 87_178_291_200.0,
+        ];
+        const SINHC_COEFFS: [f64; 8] = [
+            1.0,
+            1.0 / 6.0,
+            1.0 / 120.0,
+            1.0 / 5_040.0,
+            1.0 / 362_880.0,
+            1.0 / 39_916_800.0,
+            1.0 / 6_227_020_800.0,
+            1.0 / 1_307_674_368_000.0,
+        ];
+        ensure(
+            c_val > 1e-24,
+            SvJyInflationError::NumericalFailure("degenerate Riccati step with vanishing xi_v"),
+        )?;
+        let z = d_sq.scale_f64(0.25 * h * h);
+        let mut c0 = SvJyComplex::zero();
+        for &ck in COSH_COEFFS.iter().rev() {
+            c0 = c0.mul(z);
+            c0.re += T::from_f64(ck);
+        }
+        let mut sh0 = SvJyComplex::zero();
+        for &sk in SINHC_COEFFS.iter().rev() {
+            sh0 = sh0.mul(z);
+            sh0.re += T::from_f64(sk);
+        }
+        let s = sh0.scale_f64(h);
+        let half_b_s = b.scale_f64(0.5).mul(s);
+        let p_even = c0.add(half_b_s).mul(psi0).add(a.mul(s));
+        let q_even = c0.sub(half_b_s).sub(s.mul(psi0).scale(c_real));
+        ensure(
+            q_even.abs_val() > 1e-30 && p_even.all_lanes_finite() && q_even.all_lanes_finite(),
+            SvJyInflationError::NumericalFailure("Riccati denominator underflow/pole"),
+        )?;
+        let psi_next = p_even.div(q_even);
+        let integral = b
+            .scale_f64(-0.5 * h)
+            .sub(q_even.ln())
+            .scale(T::one() / c_real);
+        ensure(
+            psi_next.all_lanes_finite() && integral.all_lanes_finite(),
+            SvJyInflationError::NumericalFailure("non-finite Riccati step"),
+        )?;
+        return Ok((psi_next, integral));
+    }
+
     let d = d_sq.sqrt_rhp();
     let dh = d.scale_f64(h);
     let e = dh.neg().exp();
@@ -1149,7 +1221,8 @@ pub(crate) fn integrate_sv_jy_riccati_window<T: Real>(
             && t_end >= t_start
             && t1 >= 0.0
             && t2 >= t1
-            && t_pay + 1e-12 >= t_end
+            && t2 + 1e-12 >= t_end
+            && t_pay + 1e-12 >= t2
             && w.all_lanes_finite(),
         SvJyInflationError::InvalidDates,
     )?;
@@ -1163,7 +1236,7 @@ pub(crate) fn integrate_sv_jy_riccati_window<T: Real>(
     }
     let p = model.params();
     let c_real = p.xi_v * p.xi_v * 0.5;
-    let t_pay_eff = t_pay.max(t_end);
+    let t_pay_eff = t_pay.max(t2);
 
     let pure_cpi_vol = p
         .sigma_n

@@ -1420,3 +1420,289 @@ fn expm_overflow_returns_convergence_failed_and_rolls_back_tape() {
         t.clear();
     }
 }
+
+#[test]
+fn bivariate_student_t_exact_analytic_jet_dual_dual2_tapevar_and_edge_parity() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope};
+    use ql_math::{bivariate_normal_cdf, bivariate_student_t_cdf};
+
+    // 1. Exact analytical 1st and 2nd partials across interior, asymmetric, negative-rho,
+    //    small-nu, near-|rho|->1, and large-nu regimes vs 4th-order central FD.
+    let cases = [
+        (0.6_f64, 0.8_f64, 0.35_f64, 5.0_f64, 1e-4_f64),
+        (-0.4, 0.5, -0.25, 7.0, 1e-4),
+        (1.2, -0.9, 0.65, 2.5, 1e-4),
+        (-1.5, -0.7, -0.75, 1.5, 1e-4),
+        (0.2, 0.3, 0.995, 5.0, 2e-5),
+        (0.4, -0.4, -0.99, 4.0, 2e-5),
+        (0.5, 0.7, 0.4, 1e6, 1e-4),
+    ];
+
+    for &(h0, k0, r0, nu, step) in &cases {
+        let f = |h: f64, k: f64, r: f64| bivariate_student_t_cdf(h, k, r, nu).unwrap();
+        let v0 = f(h0, k0, r0);
+
+        // Dual<3> and Dual2<3> evaluations.
+        let d1 = bivariate_student_t_cdf(
+            Dual::<3>::variable(h0, 0),
+            Dual::<3>::variable(k0, 1),
+            Dual::<3>::variable(r0, 2),
+            nu,
+        )
+        .unwrap();
+        let d2 = bivariate_student_t_cdf(
+            Dual2::<3>::variable(h0, 0),
+            Dual2::<3>::variable(k0, 1),
+            Dual2::<3>::variable(r0, 2),
+            nu,
+        )
+        .unwrap();
+        assert_eq!(d1.val, v0);
+        assert_eq!(d2.val, v0);
+        for i in 0..3 {
+            assert!(
+                (d1.d[i] - d2.d1[i]).abs() < 1e-14,
+                "Dual vs Dual2 d1[{i}] mismatch at ({h0},{k0},{r0},nu={nu}): {} vs {}",
+                d1.d[i],
+                d2.d1[i]
+            );
+        }
+
+        // 4th-order central FD for 1st partials, 2nd-order central FD for Hessian.
+        let fd_grad = [
+            (-f(h0 + 2.0 * step, k0, r0) + 8.0 * f(h0 + step, k0, r0) - 8.0 * f(h0 - step, k0, r0)
+                + f(h0 - 2.0 * step, k0, r0))
+                / (12.0 * step),
+            (-f(h0, k0 + 2.0 * step, r0) + 8.0 * f(h0, k0 + step, r0) - 8.0 * f(h0, k0 - step, r0)
+                + f(h0, k0 - 2.0 * step, r0))
+                / (12.0 * step),
+            (-f(h0, k0, r0 + 2.0 * step) + 8.0 * f(h0, k0, r0 + step) - 8.0 * f(h0, k0, r0 - step)
+                + f(h0, k0, r0 - 2.0 * step))
+                / (12.0 * step),
+        ];
+        for i in 0..3 {
+            let tol = 1e-8 * (1.0 + fd_grad[i].abs());
+            assert!(
+                (d1.d[i] - fd_grad[i]).abs() < tol,
+                "grad[{i}] at ({h0},{k0},{r0},nu={nu}): ad={} fd={}",
+                d1.d[i],
+                fd_grad[i]
+            );
+        }
+
+        let hs = step * 2.0;
+        let fd_hh = (f(h0 + hs, k0, r0) - 2.0 * v0 + f(h0 - hs, k0, r0)) / (hs * hs);
+        let fd_kk = (f(h0, k0 + hs, r0) - 2.0 * v0 + f(h0, k0 - hs, r0)) / (hs * hs);
+        let fd_rr = (f(h0, k0, r0 + hs) - 2.0 * v0 + f(h0, k0, r0 - hs)) / (hs * hs);
+        let fd_hk = (f(h0 + hs, k0 + hs, r0) - f(h0 + hs, k0 - hs, r0) - f(h0 - hs, k0 + hs, r0)
+            + f(h0 - hs, k0 - hs, r0))
+            / (4.0 * hs * hs);
+        let fd_hr = (f(h0 + hs, k0, r0 + hs) - f(h0 + hs, k0, r0 - hs) - f(h0 - hs, k0, r0 + hs)
+            + f(h0 - hs, k0, r0 - hs))
+            / (4.0 * hs * hs);
+        let fd_kr = (f(h0, k0 + hs, r0 + hs) - f(h0, k0 + hs, r0 - hs) - f(h0, k0 - hs, r0 + hs)
+            + f(h0, k0 - hs, r0 - hs))
+            / (4.0 * hs * hs);
+        let fd_hess = [
+            [fd_hh, fd_hk, fd_hr],
+            [fd_hk, fd_kk, fd_kr],
+            [fd_hr, fd_kr, fd_rr],
+        ];
+        for i in 0..3 {
+            for j in 0..3 {
+                let tol = 5e-4 * (1.0 + fd_hess[i][j].abs());
+                assert!(
+                    (d2.d2[i][j] - fd_hess[i][j]).abs() < tol,
+                    "hess[{i}][{j}] at ({h0},{k0},{r0},nu={nu}): ad={} fd={}",
+                    d2.d2[i][j],
+                    fd_hess[i][j]
+                );
+            }
+        }
+
+        // Exact symmetry under (h, k) swap across Dual2.
+        let d2_swap = bivariate_student_t_cdf(
+            Dual2::<3>::variable(k0, 1),
+            Dual2::<3>::variable(h0, 0),
+            Dual2::<3>::variable(r0, 2),
+            nu,
+        )
+        .unwrap();
+        assert!((d2.val - d2_swap.val).abs() < 1e-13);
+        for i in 0..3 {
+            assert!((d2.d1[i] - d2_swap.d1[i]).abs() < 1e-13);
+            for j in 0..3 {
+                assert!((d2.d2[i][j] - d2_swap.d2[i][j]).abs() < 1e-12);
+            }
+        }
+
+        // TapeVar reverse-AD parity.
+        let guard = TapeScope::guard_with_capacity(256);
+        let h_tv = TapeScope::with_active(|t| t.input(h0));
+        let k_tv = TapeScope::with_active(|t| t.input(k0));
+        let r_tv = TapeScope::with_active(|t| t.input(r0));
+        let out_tv = bivariate_student_t_cdf(h_tv, k_tv, r_tv, nu).unwrap();
+        let g = TapeScope::gradient_from(out_tv);
+        assert!((g.gradient(h_tv) - d1.d[0]).abs() < 1e-14);
+        assert!((g.gradient(k_tv) - d1.d[1]).abs() < 1e-14);
+        assert!((g.gradient(r_tv) - d1.d[2]).abs() < 1e-14);
+        drop(guard.stop());
+    }
+
+    // 2. Asymptotic Gaussian limit (nu = 1e9 and nu = 1e200): val, d1, d2 match bivariate_normal_cdf.
+    for nu in [1e9_f64, 1e200_f64] {
+        let hd = Dual2::<3>::variable(0.55, 0);
+        let kd = Dual2::<3>::variable(-0.35, 1);
+        let rd = Dual2::<3>::variable(0.45, 2);
+        let t_out = bivariate_student_t_cdf(hd, kd, rd, nu).unwrap();
+        let n_out = bivariate_normal_cdf(hd, kd, rd);
+        assert!(t_out.all_lanes_finite());
+        let tol = (100.0 / nu).max(1e-11);
+        assert!((t_out.val - n_out.val).abs() < tol);
+        for i in 0..3 {
+            assert!((t_out.d1[i] - n_out.d1[i]).abs() < tol);
+            for j in 0..3 {
+                assert!((t_out.d2[i][j] - n_out.d2[i][j]).abs() < tol);
+            }
+        }
+    }
+
+    // 3. Tape rollback on out-of-domain |rho| >= 1.0 and nu <= 0.0.
+    let guard = TapeScope::guard_with_capacity(128);
+    let h_tv = TapeScope::with_active(|t| t.input(0.3));
+    let k_tv = TapeScope::with_active(|t| t.input(0.4));
+    let r_bad = TapeScope::with_active(|t| t.input(1.0));
+    let len_before = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        bivariate_student_t_cdf(h_tv, k_tv, r_bad, 5.0),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+    let r_ok = TapeScope::with_active(|t| t.input(0.2));
+    let len_before2 = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        bivariate_student_t_cdf(h_tv, k_tv, r_ok, 0.0),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before2);
+    drop(guard.stop());
+
+    // 4. Extreme-nu / extreme-x Student-t tail AD safety (nu > 1e300, 1e150 < |x| <= sqrt(nu)):
+    //    both univariate and bivariate Dual2 / TapeVar must return exact 0 derivatives without
+    //    spurious +inf overflow or false O(1) density.
+    let extreme_cases = [
+        (2.0_f64.powi(500), 2.0_f64.powi(1000)),
+        (-2.0_f64.powi(500), 2.0_f64.powi(1000)),
+        (1.5e150_f64, 4.0e300_f64),
+        (-1.5e150_f64, 4.0e300_f64),
+    ];
+    for (x0, nu_big) in extreme_cases {
+        let expected_val = if x0 > 0.0 { 1.0 } else { 0.0 };
+        let u_d2 = student_t_cdf(Dual2::<1>::variable(x0, 0), nu_big).unwrap();
+        assert!(u_d2.all_lanes_finite());
+        assert_eq!(u_d2.val, expected_val);
+        assert_eq!(u_d2.d1[0], 0.0);
+        assert_eq!(u_d2.d2[0][0], 0.0);
+
+        let guard = TapeScope::guard_with_capacity(64);
+        let x_tv = TapeScope::with_active(|t| t.input(x0));
+        let u_tv = student_t_cdf(x_tv, nu_big).unwrap();
+        let g = TapeScope::gradient_from(u_tv);
+        assert_eq!(u_tv.val(), expected_val);
+        assert_eq!(g.gradient(x_tv), 0.0);
+        drop(guard.stop());
+
+        let b_d2 = bivariate_student_t_cdf(
+            Dual2::<3>::variable(x0, 0),
+            Dual2::<3>::variable(0.35, 1),
+            Dual2::<3>::variable(0.45, 2),
+            nu_big,
+        )
+        .unwrap();
+        assert!(b_d2.all_lanes_finite());
+        assert_eq!(b_d2.d1[0], 0.0);
+        assert_eq!(b_d2.d2[0][0], 0.0);
+        assert_eq!(b_d2.d2[0][1], 0.0);
+        assert_eq!(b_d2.d2[0][2], 0.0);
+    }
+
+    // 5. Subnormal and tiny nu > 0 regression: no NaN/pole/underflow in univariate or bivariate Dual2.
+    for nu_tiny in [f64::from_bits(1), 1e-323_f64, 1e-310_f64, f64::MIN_POSITIVE] {
+        for x0 in [0.0_f64, 1e-165, 1e-100, 1.0, -1.0, 1e300] {
+            let u = student_t_cdf(Dual2::<1>::variable(x0, 0), nu_tiny).unwrap();
+            assert!(
+                u.all_lanes_finite(),
+                "non-finite student_t_cdf at nu={nu_tiny:e}, x={x0:e}: {u:?}"
+            );
+            assert!((0.0..=1.0).contains(&u.val));
+        }
+        let b1 = bivariate_student_t_cdf(
+            Dual2::<3>::variable(0.0, 0),
+            Dual2::<3>::variable(1.0, 1),
+            Dual2::<3>::variable(0.3, 2),
+            nu_tiny,
+        )
+        .unwrap();
+        assert!(b1.all_lanes_finite(), "b1 non-finite at nu={nu_tiny:e}");
+        let lim_03 = 0.25 + 0.3_f64.asin() / std::f64::consts::TAU;
+        assert!(
+            (b1.val - lim_03).abs() < 1e-12,
+            "b1 small-nu limit mismatch at nu={nu_tiny:e}: {} vs {lim_03}",
+            b1.val
+        );
+        let b2 = bivariate_student_t_cdf(
+            Dual2::<3>::variable(1.0, 0),
+            Dual2::<3>::variable(0.0, 1),
+            Dual2::<3>::variable(0.3, 2),
+            nu_tiny,
+        )
+        .unwrap();
+        assert!(b2.all_lanes_finite(), "b2 non-finite at nu={nu_tiny:e}");
+        assert!((b2.val - lim_03).abs() < 1e-12);
+        let b_big_h = bivariate_student_t_cdf(
+            Dual2::<3>::variable(1e200, 0),
+            Dual2::<3>::variable(0.0, 1),
+            Dual2::<3>::variable(0.3, 2),
+            nu_tiny,
+        )
+        .unwrap();
+        assert!(b_big_h.all_lanes_finite());
+        let expected_grho = 1.0 / (std::f64::consts::TAU * (1.0 - 0.09_f64).sqrt());
+        assert!((b_big_h.d1[2] - expected_grho).abs() < 1e-12);
+    }
+    let r_near1 = 1.0 - 1e-16_f64;
+    let b_near1 = bivariate_student_t_cdf(0.2_f64, 0.4_f64, r_near1, f64::MIN_POSITIVE).unwrap();
+    let lim_near1 = 0.25 + r_near1.asin() / std::f64::consts::TAU;
+    assert!(
+        (b_near1 - lim_near1).abs() < 1e-12,
+        "b_near1 mismatch: {b_near1} vs {lim_near1}"
+    );
+    let b_neg = bivariate_student_t_cdf(-1.0_f64, -0.5_f64, -0.4_f64, 1e-35_f64).unwrap();
+    assert!((b_neg - (0.25 + (-0.4_f64).asin() / std::f64::consts::TAU)).abs() < 1e-12);
+    for &(h0, k0, r0) in &[(0.4, 0.7, 0.35), (0.4, 0.7, -0.35), (-0.8, 0.3, 0.5)] {
+        let p_lo = bivariate_student_t_cdf(h0, k0, r0, 0.5 - 1e-7).unwrap();
+        let p_hi = bivariate_student_t_cdf(h0, k0, r0, 0.5 + 1e-7).unwrap();
+        assert!(
+            (p_lo - p_hi).abs() < 1e-6,
+            "nu=0.5 splice discontinuity at ({h0},{k0},{r0}): {p_lo} vs {p_hi}"
+        );
+    }
+    // 6. Extreme |h|, |k| > 0.5 * f64::MAX must not overflow b ± a or dh/dk.
+    let p_huge_neg = bivariate_student_t_cdf(-1e308_f64, -1e308_f64, -0.3_f64, 1e-300_f64).unwrap();
+    let lim_m03 = 0.25 + (-0.3_f64).asin() / std::f64::consts::TAU;
+    assert!((p_huge_neg - lim_m03).abs() < 1e-12);
+    let p_huge_cross = bivariate_student_t_cdf(-1e308_f64, -1e308_f64, 0.3_f64, 1e-4_f64).unwrap();
+    assert!(p_huge_cross.is_finite() && p_huge_cross > 0.0 && p_huge_cross < 0.5);
+    let jet_huge = bivariate_student_t_cdf(
+        Dual2::<3>::variable(1e308, 0),
+        Dual2::<3>::variable(-1e308, 1),
+        Dual2::<3>::variable(0.9, 2),
+        1e-200,
+    )
+    .unwrap();
+    assert!(jet_huge.all_lanes_finite());
+    let s09 = (1.0 - 0.81_f64).sqrt();
+    let exp_grho = 1.0 / (std::f64::consts::TAU * s09);
+    assert!((jet_huge.d1[2] - exp_grho).abs() < 1e-12);
+    assert!((jet_huge.d2[2][2] - (0.9 * exp_grho / (1.0 - 0.81))).abs() < 1e-10);
+}

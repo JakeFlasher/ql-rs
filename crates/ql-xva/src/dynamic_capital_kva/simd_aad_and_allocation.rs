@@ -29,7 +29,7 @@ pub(crate) struct SaccrNodeCache {
     pub(crate) d_ead_d_addon: f64,
     pub(crate) d_em_d_exp: f64,
     pub(crate) d_em_d_addon: f64,
-    pub(crate) d_rc_d_th_mta_nica: f64,
+    pub(crate) d_rc_d_floor: f64,
     pub(crate) d_addon_d_fx_state: Vec<f64>,
     pub(crate) d_addon_d_opt_fwd: Vec<(usize, f64)>,
 }
@@ -103,8 +103,10 @@ struct DynMetricCotangents {
     bar_opt_fwd_flat: Vec<f64>,
     /// Flattened `[nt * dim][n_paths]` cotangent wrt `dv_dx_all` for `FullRegressionVjp`.
     bar_dv_dx_flat: Vec<f64>,
-    /// Flattened `[n_reset_slots][n_paths]` cotangent wrt past-reset derivatives.
+    /// Flattened `[n_reset_slots][n_paths]` cotangent wrt deterministic non-Bermudan resets.
     bar_reset_flat: Vec<f64>,
+    /// Flattened `[n_berm_reset_slots][n_paths]` cotangent wrt post-exercise physical Bermudan resets.
+    bar_berm_reset_flat: Vec<f64>,
     csa: CgXvaCsaGradients,
     capital: DynamicCapitalParamGradients,
 }
@@ -117,6 +119,7 @@ impl DynMetricCotangents {
         n_fx: usize,
         n_opt: usize,
         n_reset_slots: usize,
+        n_berm_reset_slots: usize,
     ) -> Self {
         let len = nt * np;
         Self {
@@ -138,16 +141,27 @@ impl DynMetricCotangents {
             bar_opt_fwd_flat: vec![0.0; nt * n_opt * np],
             bar_dv_dx_flat: vec![0.0; nt * dim * np],
             bar_reset_flat: vec![0.0; n_reset_slots * np],
+            bar_berm_reset_flat: vec![0.0; n_berm_reset_slots * np],
             csa: CgXvaCsaGradients::default(),
             capital: DynamicCapitalParamGradients::default(),
         }
     }
 }
 
-/// Fixed deterministic reset-derivative descriptor slot for Pass-2 SIMD tape seeding.
+/// Fixed deterministic non-Bermudan reset-derivative descriptor slot for Pass-2 SIMD tape seeding.
 #[derive(Clone, Copy, Debug)]
 struct ResetSlotDesc {
     m: usize,
+    reset_time: f64,
+    state_idx: usize,
+}
+
+/// Deterministic post-exercise physical Bermudan reset-derivative descriptor slot per `(m, berm_idx, ex_idx)`.
+#[derive(Clone, Copy, Debug)]
+struct BermResetSlotDesc {
+    m: usize,
+    berm_idx: usize,
+    ex_idx: usize,
     reset_time: f64,
     state_idx: usize,
 }
@@ -161,11 +175,48 @@ fn build_reset_slot_table(
     for m in 0..nt {
         let sample = &resets_all[m * np];
         for r in sample {
-            slots.push(ResetSlotDesc {
-                m,
-                reset_time: r.reset_time,
-                state_idx: r.state_idx,
-            });
+            if r.berm_ex.is_none() {
+                slots.push(ResetSlotDesc {
+                    m,
+                    reset_time: r.reset_time,
+                    state_idx: r.state_idx,
+                });
+            }
+        }
+    }
+    slots
+}
+
+fn build_berm_reset_slot_table(
+    berm_policies: &[FittedBermudanPolicy],
+    cam: &CrossAssetModel<f64>,
+    times: &[f64],
+    exp_to_sim: &[usize],
+) -> Vec<BermResetSlotDesc> {
+    let mut slots = Vec::new();
+    if berm_policies.is_empty() {
+        return slots;
+    }
+    for (m, (&t_m, &sim_k)) in times.iter().zip(exp_to_sim).enumerate() {
+        for (berm_idx, pol) in berm_policies.iter().enumerate() {
+            if !matches!(pol.settlement, BermudanSettlement::Physical) {
+                continue;
+            }
+            for ex_idx in 0..pol.ex_times.len() {
+                if pol.ex_sim_indices[ex_idx] > sim_k {
+                    continue;
+                }
+                let swap_j = &pol.ex_swaps[ex_idx];
+                if let Some(rt) = vanilla_swap_active_reset_time(swap_j, t_m) {
+                    slots.push(BermResetSlotDesc {
+                        m,
+                        berm_idx,
+                        ex_idx,
+                        reset_time: rt,
+                        state_idx: cam.ir_state_idx(swap_j.ccy_idx),
+                    });
+                }
+            }
         }
     }
     slots
@@ -189,6 +240,7 @@ fn compute_metric_cotangents_pass1(
     primal: &DynPrimalPathData<f64>,
     cache: &Pass1ReverseCache,
     reset_slots: &[ResetSlotDesc],
+    berm_reset_slots: &[BermResetSlotDesc],
     times: &[f64],
 ) -> DynResult<DynMetricCotangents> {
     let (nt, np, dim) = (times.len(), config.n_paths, primal.cam.state_dim());
@@ -203,7 +255,15 @@ fn compute_metric_cotangents_pass1(
     let net_hurdle = spec.hurdle_rate - spec.capital_funding_spread;
     let gamma_fung = spec.fungible_reserve_fraction;
 
-    let mut cot = DynMetricCotangents::zeros(nt, np, dim, n_fx, n_opt, reset_slots.len());
+    let mut cot = DynMetricCotangents::zeros(
+        nt,
+        np,
+        dim,
+        n_fx,
+        n_opt,
+        reset_slots.len(),
+        berm_reset_slots.len(),
+    );
     let mut bar_exp_net = vec![0.0; nt * np];
     let mut bar_c_all = vec![0.0; nt * np];
     let mut bar_v_direct = vec![0.0; nt * np];
@@ -434,7 +494,6 @@ fn compute_metric_cotangents_pass1(
 
     // Step Rev 6: Forward sweep (adjoint of backward Albanese–Crépey KVA recursion).
     let mut bar_k_req = vec![0.0; nt * np];
-    let need_kva_proj = gamma_fung > 0.0 || spec.fca_kva_deduction_weight > 0.0;
     let mut bar_running_tail = vec![0.0; np];
 
     for m in 0..nt {
@@ -483,7 +542,6 @@ fn compute_metric_cotangents_pass1(
         }
 
         if m + 1 < nt
-            && need_kva_proj
             && bar_raw_cont.iter().any(|&x| x != 0.0)
             && let Some(fit) = cache.surr_fits[m].as_ref()
         {
@@ -619,32 +677,8 @@ fn compute_metric_cotangents_pass1(
             }
             any_sacva = true;
             let (d_cva_s, d_h_s) = &cache.sa_cva_grad_cache[idx];
-            let mut tot_dcva = d_cva_s.clone();
-            for h in &spec.cva_hedges {
-                match h {
-                    DynamicCvaHedgeSpec::SingleNameCdsDeltaRatio { ratio, .. } => {
-                        for &fi in &primal.sa_cva_layout.cr_factor_indices {
-                            tot_dcva[fi] += ratio * d_h_s[fi];
-                        }
-                    }
-                    DynamicCvaHedgeSpec::InterestRateDeltaRatio { ccy_idx, ratio } => {
-                        for &fi in &primal.sa_cva_layout.ir_factor_indices[*ccy_idx] {
-                            tot_dcva[fi] += ratio * d_h_s[fi];
-                        }
-                    }
-                    DynamicCvaHedgeSpec::FxDeltaRatio {
-                        foreign_ccy_idx,
-                        ratio,
-                    } => {
-                        if let Some(fi) =
-                            primal.sa_cva_layout.fx_factor_indices[*foreign_ccy_idx - 1]
-                        {
-                            tot_dcva[fi] += ratio * d_h_s[fi];
-                        }
-                    }
-                    DynamicCvaHedgeSpec::SingleNameCdsFixed { .. } => {}
-                }
-            }
+            let tot_dcva =
+                accumulate_total_cva_factor_grad(&primal.sa_cva_layout, spec, d_cva_s, d_h_s);
             // Pull back MAR50 factor cotangents into (bar_g_hat_m, bar_cs_fit_m).
             for c in 0..primal.cam.num_currencies() {
                 let jac = primal.fmap.ir_state_to_rate_jac[m + 1][c];
@@ -741,6 +775,7 @@ fn compute_metric_cotangents_pass1(
             primal,
             cache,
             reset_slots,
+            berm_reset_slots,
             times,
             &bar_y_cva,
             &bar_z_cva,
@@ -789,7 +824,16 @@ fn compute_metric_cotangents_pass1(
                         cot.bar_opt_fwd_flat[(m * n_opt + opt_slot) * np + p] += b_addon * dopt;
                     }
                 }
-                let b_rc_fl = be * sc_n.d_rc_d_th_mta_nica;
+                let b_rc_fl = (be * spec.saccr_alpha
+                    + if matches!(
+                        spec.leverage_exposure_mode,
+                        DynamicLeverageExposureMode::DirectRcPlusPfe
+                    ) {
+                        bem
+                    } else {
+                        0.0
+                    })
+                    * sc_n.d_rc_d_floor;
                 if b_rc_fl != 0.0 {
                     cot.capital.d_saccr_nica -= b_rc_fl;
                     if options.csa.is_some() {
@@ -825,6 +869,7 @@ fn unfold_cva_label_cotangents(
     primal: &DynPrimalPathData<f64>,
     cache: &Pass1ReverseCache,
     reset_slots: &[ResetSlotDesc],
+    berm_reset_slots: &[BermResetSlotDesc],
     times: &[f64],
     bar_y: &[f64],
     bar_z: &[f64],
@@ -841,6 +886,10 @@ fn unfold_cva_label_cotangents(
     let z0_i = primal.cam.ir_state_idx(0);
     let lgdc = market.lgd_counterparty;
     let csa_lag = options.csa.as_ref().map_or(0, |c| c.mpor_steps);
+    let mut fx_ccy_of_state = vec![None; dim];
+    for f in 0..primal.cam.fx.len() {
+        fx_ccy_of_state[primal.cam.fx_state_idx(f)] = Some(f + 1);
+    }
 
     // Precompute J_{k | m} for m = 0..nt and k = m..nt.
     let mut j_cum: Vec<Vec<Vec<f64>>> = Vec::with_capacity(nt);
@@ -880,7 +929,7 @@ fn unfold_cva_label_cotangents(
     let mut csa_dv = vec![0.0; if options.csa.is_some() { nt * np } else { 0 }];
     if let Some(csa) = &options.csa {
         for i in 0..(nt * np) {
-            csa_dv[i] = csa_partials_dyn(cache.csa_vlag[i], csa).0;
+            csa_dv[i] = csa_partials(cache.csa_vlag[i], csa).0;
         }
     }
 
@@ -891,6 +940,13 @@ fn unfold_cva_label_cotangents(
     }
     for m in 0..nt {
         slot_offsets[m + 1] += slot_offsets[m];
+    }
+    let mut berm_slot_offsets = vec![0usize; nt + 1];
+    for s in berm_reset_slots {
+        berm_slot_offsets[s.m + 1] += 1;
+    }
+    for m in 0..nt {
+        berm_slot_offsets[m + 1] += berm_slot_offsets[m];
     }
 
     let mut grad_v = vec![0.0; nt * dim];
@@ -959,8 +1015,19 @@ fn unfold_cva_label_cotangents(
                         grad_v[k * dim + c] = s;
                     }
                     for rst in &primal.resets_all[idx_k] {
-                        if rst.reset_time >= t_now - time_tol(rst.reset_time.max(t_now)) {
+                        let rtol = time_tol(rst.reset_time.max(t_now));
+                        if rst.reset_time >= t_now - rtol {
                             grad_v[k * dim + rst.state_idx] += rst.deriv;
+                            if rst.reset_time > t_now + rtol
+                                && let Some(f_ccy) = fx_ccy_of_state[rst.state_idx]
+                            {
+                                let dh0 =
+                                    primal.cam.ir[0].h(rst.reset_time) - primal.cam.ir[0].h(t_now);
+                                let dhf = primal.cam.ir[f_ccy].h(rst.reset_time)
+                                    - primal.cam.ir[f_ccy].h(t_now);
+                                grad_v[k * dim + z0_i] += dh0 * rst.deriv;
+                                grad_v[k * dim + primal.cam.ir_state_idx(f_ccy)] -= dhf * rst.deriv;
+                            }
                         }
                     }
                 }
@@ -1164,9 +1231,29 @@ fn unfold_cva_label_cotangents(
                     }
                     for slot_i in slot_offsets[k]..slot_offsets[k + 1] {
                         let sl = reset_slots[slot_i];
-                        if sl.reset_time >= t_now - time_tol(sl.reset_time.max(t_now)) {
-                            cot.bar_reset_flat[slot_i * np + p] +=
-                                bar_grad_v[k * dim + sl.state_idx];
+                        let rtol = time_tol(sl.reset_time.max(t_now));
+                        if sl.reset_time >= t_now - rtol {
+                            let mut b_r = bar_grad_v[k * dim + sl.state_idx];
+                            if sl.reset_time > t_now + rtol
+                                && let Some(f_ccy) = fx_ccy_of_state[sl.state_idx]
+                            {
+                                let dh0 =
+                                    primal.cam.ir[0].h(sl.reset_time) - primal.cam.ir[0].h(t_now);
+                                let dhf = primal.cam.ir[f_ccy].h(sl.reset_time)
+                                    - primal.cam.ir[f_ccy].h(t_now);
+                                b_r += dh0 * bar_grad_v[k * dim + z0_i]
+                                    - dhf * bar_grad_v[k * dim + primal.cam.ir_state_idx(f_ccy)];
+                            }
+                            cot.bar_reset_flat[slot_i * np + p] += b_r;
+                        }
+                    }
+                    for bslot_i in berm_slot_offsets[k]..berm_slot_offsets[k + 1] {
+                        let bsl = berm_reset_slots[bslot_i];
+                        if primal.berm_policies[bsl.berm_idx].tau_star[p] == Some(bsl.ex_idx)
+                            && bsl.reset_time >= t_now - time_tol(bsl.reset_time.max(t_now))
+                        {
+                            cot.bar_berm_reset_flat[bslot_i * np + p] +=
+                                bar_grad_v[k * dim + bsl.state_idx];
                         }
                     }
                 }
@@ -1218,7 +1305,7 @@ fn unfold_csa_cotangents_dyn(
                 if w == 0.0 {
                     return;
                 }
-                let (dv, dhc, dhp, dia) = csa_partials_dyn(v, csa);
+                let (dv, dhc, dhp, dia) = csa_partials(v, csa);
                 cot.csa.d_threshold_call += w * dhc;
                 cot.csa.d_threshold_post += w * dhp;
                 cot.csa.d_independent_amount += w * dia;
@@ -1362,6 +1449,12 @@ pub fn try_compute_dynamic_capital_kva_simd_aad(
         })?;
         let (nt, np, dim) = (exposure_times.len(), config.n_paths, primal.cam.state_dim());
         let reset_slots = build_reset_slot_table(&primal.resets_all, nt, np);
+        let berm_reset_slots = build_berm_reset_slot_table(
+            &primal.berm_policies,
+            &primal.cam,
+            exposure_times,
+            &primal.grid.exp_to_sim,
+        );
 
         let mut cot_cva = compute_metric_cotangents_pass1(
             TargetMetric::Cva,
@@ -1371,6 +1464,7 @@ pub fn try_compute_dynamic_capital_kva_simd_aad(
             &primal,
             &cache,
             &reset_slots,
+            &berm_reset_slots,
             exposure_times,
         )?;
         let mut cot_kva = compute_metric_cotangents_pass1(
@@ -1381,6 +1475,7 @@ pub fn try_compute_dynamic_capital_kva_simd_aad(
             &primal,
             &cache,
             &reset_slots,
+            &berm_reset_slots,
             exposure_times,
         )?;
         let mut cot_tot = compute_metric_cotangents_pass1(
@@ -1391,10 +1486,26 @@ pub fn try_compute_dynamic_capital_kva_simd_aad(
             &primal,
             &cache,
             &reset_slots,
+            &berm_reset_slots,
             exposure_times,
         )?;
 
-        // Fold Bermudan AMC stopping-time & continuation cotangents for cva, kva, total_xva, t0.
+        // Fold Bermudan AMC stopping-time & continuation cotangents for cva, kva, total_xva, t0,
+        // including pre-exercise continuation numeraire-sensitivity cotangents from bar_dv_dx_flat.
+        let z0_i = primal.cam.ir_state_idx(0);
+        let alpha_with_berm_grad = |c: &DynMetricCotangents| -> Vec<f64> {
+            let mut out = c.alpha_v.clone();
+            for (m, &t_m) in exposure_times.iter().enumerate() {
+                let h0_m = primal.cam.ir[0].h(t_m);
+                if h0_m == 0.0 {
+                    continue;
+                }
+                for p in 0..np {
+                    out[m * np + p] += c.bar_dv_dx_flat[(m * dim + z0_i) * np + p] * h0_m;
+                }
+            }
+            out
+        };
         let fold_berm =
             |c1: &mut DynMetricCotangents, c2: &mut DynMetricCotangents| -> BermudanFoldedOmegas {
                 let (mut t0_1, mut t0_2) = (c1.alpha_t0, c2.alpha_t0);
@@ -1404,6 +1515,8 @@ pub fn try_compute_dynamic_capital_kva_simd_aad(
                         t0_2 += c2.alpha_v[m * np..(m + 1) * np].iter().sum::<f64>();
                     }
                 }
+                let a1 = alpha_with_berm_grad(c1);
+                let a2 = alpha_with_berm_grad(c2);
                 fold_bermudan_cotangents_f64(
                     &primal.berm_policies,
                     exposure_times,
@@ -1412,8 +1525,8 @@ pub fn try_compute_dynamic_capital_kva_simd_aad(
                     &primal.n0,
                     t0_1,
                     t0_2,
-                    &c1.alpha_v,
-                    &c2.alpha_v,
+                    &a1,
+                    &a2,
                     Some(&c1.cf_cot),
                     &c2.cf_cot,
                     Some(&c1.cf_date_cot),
@@ -1423,7 +1536,7 @@ pub fn try_compute_dynamic_capital_kva_simd_aad(
                 )
             };
         let omegas_cva_tot = fold_berm(&mut cot_cva, &mut cot_tot);
-        let mut dummy_cot = DynMetricCotangents::zeros(nt, np, dim, market.fx_spots.len(), 0, 0);
+        let mut dummy_cot = DynMetricCotangents::zeros(nt, np, dim, market.fx_spots.len(), 0, 0, 0);
         let omegas_kva = fold_berm(&mut cot_kva, &mut dummy_cot);
 
         // Compute prefix vol + correlation + WWR convexity Jacobians once in Dual<1>.
@@ -1492,6 +1605,7 @@ pub fn try_compute_dynamic_capital_kva_simd_aad(
             &v_dom_c,
             &v_dom_b,
             &reset_slots,
+            &berm_reset_slots,
             &cot_cva,
             &cot_kva,
             &cot_tot,
@@ -1552,6 +1666,7 @@ fn run_dynamic_pass2_simd(
     v_dom_c: &[LinearizedScalar],
     v_dom_b: &[LinearizedScalar],
     reset_slots: &[ResetSlotDesc],
+    berm_reset_slots: &[BermResetSlotDesc],
     cot_cva: &DynMetricCotangents,
     cot_kva: &DynMetricCotangents,
     cot_tot: &DynMetricCotangents,
@@ -1582,6 +1697,9 @@ fn run_dynamic_pass2_simd(
         let any_reset = [cot_cva, cot_kva, cot_tot]
             .iter()
             .any(|c| c.bar_reset_flat.iter().any(|&x| x != 0.0));
+        let any_berm_reset = [cot_cva, cot_kva, cot_tot]
+            .iter()
+            .any(|c| c.bar_berm_reset_flat.iter().any(|&x| x != 0.0));
 
         let pfx = SimdPass2Prefix::build(
             market,
@@ -1650,13 +1768,21 @@ fn run_dynamic_pass2_simd(
         let mut opt_fwd_chunk = vec![TapeVar8::zero(); if any_opt_fwd { nt * n_opt } else { 0 }];
         let mut dv_dx_chunk = vec![
             TapeVar8::zero();
-            if any_dv_dx || any_reset {
+            if any_dv_dx || any_reset || any_berm_reset {
                 nt * state_dim
             } else {
                 0
             }
         ];
         let mut reset_chunk = Vec::with_capacity(if any_reset { reset_slots.len() } else { 0 });
+        let mut berm_reset_chunk = vec![
+            TapeVar8::zero();
+            if any_berm_reset {
+                berm_reset_slots.len()
+            } else {
+                0
+            }
+        ];
         let [mut seeds_cva, mut seeds_kva, mut seeds_tot, mut seeds_t0] =
             [0; 4].map(|_| Vec::new());
 
@@ -1672,6 +1798,10 @@ fn run_dynamic_pass2_simd(
             let state_at =
                 |idx, ts| lookup_state_at_time(&grid.times, states_chunk, state_dim, idx, ts);
             reset_chunk.clear();
+            if any_berm_reset {
+                berm_reset_chunk.fill(TapeVar8::zero());
+            }
+            let mut berm_reset_cursor = 0usize;
 
             let mut prev_t_chunk = 0.0_f64;
             for (m, (&t_m, &sim_k)) in times.iter().zip(&grid.exp_to_sim).enumerate() {
@@ -1697,7 +1827,7 @@ fn run_dynamic_pass2_simd(
                         &mut opt_fwd_chunk[m * n_opt..(m + 1) * n_opt],
                     );
                 }
-                if any_dv_dx || any_reset {
+                if any_dv_dx || any_reset || any_berm_reset {
                     dv_dx_chunk[m * state_dim..(m + 1) * state_dim].fill(TapeVar8::zero());
                 }
                 let t_dlo = need_cfd
@@ -1725,7 +1855,7 @@ fn run_dynamic_pass2_simd(
                     if let Some(tl) = t_dlo {
                         cfd += cf_at(tl);
                     }
-                    if any_dv_dx || any_reset {
+                    if any_dv_dx || any_reset || any_berm_reset {
                         eval_trade_state_grad_simd(
                             &pricing,
                             tr,
@@ -1756,6 +1886,21 @@ fn run_dynamic_pass2_simd(
                     &mut cf,
                     need_cfd.then_some(&mut cfd),
                 );
+                if any_dv_dx || any_reset || any_berm_reset {
+                    eval_berm_physical_state_grad_simd_step(
+                        &pricing,
+                        &primal.berm_policies,
+                        sim_k,
+                        base_path,
+                        valid_lanes,
+                        t_m,
+                        st,
+                        state_at,
+                        &mut dv_dx_chunk[m * state_dim..(m + 1) * state_dim],
+                        &mut berm_reset_chunk,
+                        &mut berm_reset_cursor,
+                    );
+                }
                 v_chunk[m] = v;
                 cf_chunk[m] = cf;
                 if need_cfd {
@@ -1813,7 +1958,7 @@ fn run_dynamic_pass2_simd(
                             bm: &[(TapeVar8, F64x8)],
                             pk: &mut usize|
              -> DynResult<()> {
-                let extra: [(&[TapeVar8], &[f64]); 6] = [
+                let extra: [(&[TapeVar8], &[f64]); 7] = [
                     (&cfd_chunk, &cot.cf_date_cot),
                     (&sc_chunk, &cot.d_sc_path),
                     (&sb_chunk, &cot.d_sb_path),
@@ -1827,6 +1972,7 @@ fn run_dynamic_pass2_simd(
                         },
                         &cot.bar_reset_flat,
                     ),
+                    (&berm_reset_chunk, &cot.bar_berm_reset_flat),
                 ];
                 propagate_chunk_metric(
                     acc,

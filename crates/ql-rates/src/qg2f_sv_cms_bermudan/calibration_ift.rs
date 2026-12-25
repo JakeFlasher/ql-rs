@@ -2,7 +2,7 @@
 //! joint calibration to short/long European swaption smiles and CMS-spread correlation quotes.
 
 use super::{
-    DualCurveSwapLegs, JetCurve, PrimalCurveRef, Qg2fSvError, Qg2fSvModel, Qg2fSvPillar,
+    DualCurveSwapLegs, Jet1, JetCurve, PrimalCurveRef, Qg2fSvError, Qg2fSvModel, Qg2fSvPillar,
     price_qg2f_sv_cms_spread_riccati, price_qg2f_sv_european_swaption_strip,
     validate_swap_schedule,
 };
@@ -11,8 +11,6 @@ use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope};
 use ql_curves::YieldTermStructure;
 use ql_math::levenberg_marquardt;
 use ql_vol::bachelier_price;
-
-type Jet1<T> = crate::jet::Jet1<T, false>;
 
 // ---------------------------------------------------------------------------
 // 3. Equilibrated LM + 1-/2-Pass SVD-Guarded IFT Joint Calibration
@@ -213,6 +211,7 @@ enum CalibSlot {
 struct Qg2fCalibLayout {
     n_pillars: usize,
     slots: Vec<CalibSlot>,
+    idx_rho_12: Option<usize>,
     idx_rho_1v: Option<usize>,
     idx_rho_2v: Option<usize>,
 }
@@ -249,9 +248,11 @@ impl Qg2fCalibLayout {
                 slots.push(CalibSlot::B21(k));
             }
         }
-        if cfg.calibrate_rho_12 {
+        let idx_rho_12 = cfg.calibrate_rho_12.then(|| {
+            let i = slots.len();
             slots.push(CalibSlot::Rho12);
-        }
+            i
+        });
         if cfg.calibrate_epsilon_v {
             slots.push(CalibSlot::EpsilonV);
         }
@@ -268,6 +269,7 @@ impl Qg2fCalibLayout {
         Self {
             n_pillars: n,
             slots,
+            idx_rho_12,
             idx_rho_1v,
             idx_rho_2v,
         }
@@ -362,7 +364,8 @@ impl Qg2fCalibLayout {
     }
 
     /// Maps unconstrained LM variables `u` onto strictly feasible physical parameters,
-    /// guaranteeing strict $3 \times 3$ positive definiteness of `(rho_12, rho_1v, rho_2v)`.
+    /// guaranteeing strict $3 \times 3$ positive definiteness of `(rho_12, rho_1v, rho_2v)`
+    /// across all combinations of active correlation flags.
     fn u_to_phys<S: Real, T: Real>(&self, cfg: &Qg2fSvCalibrationConfig<T>, u: &[S]) -> Vec<S> {
         const SIGMA_FLOOR: f64 = 1e-7;
         const EPS_FLOOR: f64 = 1e-6;
@@ -375,18 +378,41 @@ impl Qg2fCalibLayout {
             let e2 = (c * 2.0).exp();
             (e2 - 1.0) / (e2 + 1.0)
         };
+        let slice_map = |a: S, b: S, u_val: S| -> S {
+            let spread = ((S::one() - a * a) * (S::one() - b * b))
+                .max_val(S::from_f64(1e-14))
+                .sqrt();
+            a * b + spread * tanh_s(u_val) * RHO_MAX
+        };
 
-        let rho_1v = self
-            .idx_rho_1v
-            .map(|i| tanh_s(u[i]) * RHO_MAX)
-            .unwrap_or_else(|| S::from_f64(cfg.initial_rho_1v));
-        let rho_2v = self
-            .idx_rho_2v
-            .map(|i| tanh_s(u[i]) * RHO_MAX)
-            .unwrap_or_else(|| S::from_f64(cfg.initial_rho_2v));
-        let spread_12 = ((S::one() - rho_1v * rho_1v) * (S::one() - rho_2v * rho_2v))
-            .max_val(S::from_f64(1e-10))
-            .sqrt();
+        let (rho_12, rho_1v, rho_2v) = if let Some(i12) = self.idx_rho_12 {
+            let r1v = self
+                .idx_rho_1v
+                .map(|i| tanh_s(u[i]) * RHO_MAX)
+                .unwrap_or_else(|| S::from_f64(cfg.initial_rho_1v));
+            let r2v = self
+                .idx_rho_2v
+                .map(|i| tanh_s(u[i]) * RHO_MAX)
+                .unwrap_or_else(|| S::from_f64(cfg.initial_rho_2v));
+            (slice_map(r1v, r2v, u[i12]), r1v, r2v)
+        } else if let Some(i2v) = self.idx_rho_2v {
+            let r12 = S::from_f64(cfg.initial_rho_12);
+            let r1v = self
+                .idx_rho_1v
+                .map(|i| tanh_s(u[i]) * RHO_MAX)
+                .unwrap_or_else(|| S::from_f64(cfg.initial_rho_1v));
+            (r12, r1v, slice_map(r12, r1v, u[i2v]))
+        } else if let Some(i1v) = self.idx_rho_1v {
+            let r12 = S::from_f64(cfg.initial_rho_12);
+            let r2v = S::from_f64(cfg.initial_rho_2v);
+            (r12, slice_map(r12, r2v, u[i1v]), r2v)
+        } else {
+            (
+                S::from_f64(cfg.initial_rho_12),
+                S::from_f64(cfg.initial_rho_1v),
+                S::from_f64(cfg.initial_rho_2v),
+            )
+        };
 
         self.slots
             .iter()
@@ -409,7 +435,7 @@ impl Qg2fCalibLayout {
                 }
                 CalibSlot::Rho1v => rho_1v,
                 CalibSlot::Rho2v => rho_2v,
-                CalibSlot::Rho12 => rho_1v * rho_2v + spread_12 * tanh_s(u[i]) * RHO_MAX,
+                CalibSlot::Rho12 => rho_12,
             })
             .collect()
     }
@@ -421,6 +447,10 @@ impl Qg2fCalibLayout {
         const SKEW_SCALE: f64 = 50.0;
         const RHO_MAX: f64 = 0.985;
 
+        let rho_12 = self
+            .idx_rho_12
+            .map(|i| phys[i])
+            .unwrap_or(cfg.initial_rho_12);
         let rho_1v = self
             .idx_rho_1v
             .map(|i| phys[i])
@@ -429,9 +459,12 @@ impl Qg2fCalibLayout {
             .idx_rho_2v
             .map(|i| phys[i])
             .unwrap_or(cfg.initial_rho_2v);
-        let spread_12 = ((1.0 - rho_1v * rho_1v) * (1.0 - rho_2v * rho_2v))
-            .max(1e-10)
-            .sqrt();
+        let inv_slice = |target: f64, a: f64, b: f64| -> f64 {
+            let spread = ((1.0 - a * a) * (1.0 - b * b)).max(1e-14).sqrt();
+            ((target - a * b) / (spread * RHO_MAX))
+                .clamp(-0.999, 0.999)
+                .atanh()
+        };
 
         self.slots
             .iter()
@@ -444,13 +477,20 @@ impl Qg2fCalibLayout {
                     SKEW_SCALE * (phys[i] / SKEW_BOUND).clamp(-0.999, 0.999).atanh()
                 }
                 CalibSlot::EpsilonV => (phys[i] - EPS_FLOOR).max(1e-6).ln().clamp(-16.0, 2.5),
-                CalibSlot::Rho1v | CalibSlot::Rho2v => {
-                    (phys[i] / RHO_MAX).clamp(-0.999, 0.999).atanh()
+                CalibSlot::Rho12 => inv_slice(rho_12, rho_1v, rho_2v),
+                CalibSlot::Rho2v => {
+                    if self.idx_rho_12.is_some() {
+                        (rho_2v / RHO_MAX).clamp(-0.999, 0.999).atanh()
+                    } else {
+                        inv_slice(rho_2v, rho_12, rho_1v)
+                    }
                 }
-                CalibSlot::Rho12 => {
-                    let z =
-                        ((phys[i] - rho_1v * rho_2v) / (spread_12 * RHO_MAX)).clamp(-0.999, 0.999);
-                    z.atanh()
+                CalibSlot::Rho1v => {
+                    if self.idx_rho_12.is_some() || self.idx_rho_2v.is_some() {
+                        (rho_1v / RHO_MAX).clamp(-0.999, 0.999).atanh()
+                    } else {
+                        inv_slice(rho_1v, rho_12, rho_2v)
+                    }
                 }
             })
             .collect()
@@ -546,6 +586,36 @@ struct QuoteScalarParams<S: Real> {
     gearing_1: S,
     gearing_2: S,
     margin: S,
+}
+
+fn extract_primal_quote_params<S: Real, T: Real>(
+    quotes: &[Qg2fSvCalibrationQuote<T>],
+) -> Vec<QuoteScalarParams<S>> {
+    quotes
+        .iter()
+        .map(|q| match &q.instrument {
+            Qg2fSvCalibrationInstrument::EuropeanSwaption { strike, .. } => QuoteScalarParams {
+                notional: S::from_f64(q.notional.val()),
+                strike: S::from_f64(strike.val()),
+                gearing_1: S::one(),
+                gearing_2: S::zero(),
+                margin: S::zero(),
+            },
+            Qg2fSvCalibrationInstrument::CmsSpreadOption {
+                gearing_1,
+                gearing_2,
+                margin,
+                strike,
+                ..
+            } => QuoteScalarParams {
+                notional: S::from_f64(q.notional.val()),
+                strike: S::from_f64(strike.val()),
+                gearing_1: S::from_f64(gearing_1.val()),
+                gearing_2: S::from_f64(gearing_2.val()),
+                margin: S::from_f64(margin.val()),
+            },
+        })
+        .collect()
 }
 
 fn eval_grouped_calibration_prices<
@@ -881,61 +951,8 @@ pub fn calibrate_qg2f_sv<
         let prices0: Vec<f64> = quotes.iter().map(|q| q.market_price.val()).collect();
         let weights: Vec<f64> = quotes.iter().map(|q| q.weight).collect();
 
-        let extract_params_const = |lift: fn(f64) -> Dual<8>| -> Vec<QuoteScalarParams<Dual<8>>> {
-            quotes
-                .iter()
-                .map(|q| match &q.instrument {
-                    Qg2fSvCalibrationInstrument::EuropeanSwaption { strike, .. } => {
-                        QuoteScalarParams {
-                            notional: lift(q.notional.val()),
-                            strike: lift(strike.val()),
-                            gearing_1: lift(1.0),
-                            gearing_2: lift(0.0),
-                            margin: lift(0.0),
-                        }
-                    }
-                    Qg2fSvCalibrationInstrument::CmsSpreadOption {
-                        gearing_1,
-                        gearing_2,
-                        margin,
-                        strike,
-                        ..
-                    } => QuoteScalarParams {
-                        notional: lift(q.notional.val()),
-                        strike: lift(strike.val()),
-                        gearing_1: lift(gearing_1.val()),
-                        gearing_2: lift(gearing_2.val()),
-                        margin: lift(margin.val()),
-                    },
-                })
-                .collect()
-        };
-        let qp_d8 = extract_params_const(Dual::<8>::from_value);
-        let qp_d2: Vec<QuoteScalarParams<Dual2<2>>> = quotes
-            .iter()
-            .map(|q| match &q.instrument {
-                Qg2fSvCalibrationInstrument::EuropeanSwaption { strike, .. } => QuoteScalarParams {
-                    notional: Dual2::from_value(q.notional.val()),
-                    strike: Dual2::from_value(strike.val()),
-                    gearing_1: Dual2::from_value(1.0),
-                    gearing_2: Dual2::from_value(0.0),
-                    margin: Dual2::from_value(0.0),
-                },
-                Qg2fSvCalibrationInstrument::CmsSpreadOption {
-                    gearing_1,
-                    gearing_2,
-                    margin,
-                    strike,
-                    ..
-                } => QuoteScalarParams {
-                    notional: Dual2::from_value(q.notional.val()),
-                    strike: Dual2::from_value(strike.val()),
-                    gearing_1: Dual2::from_value(gearing_1.val()),
-                    gearing_2: Dual2::from_value(gearing_2.val()),
-                    margin: Dual2::from_value(margin.val()),
-                },
-            })
-            .collect();
+        let qp_d8 = extract_primal_quote_params::<Dual<8>, _>(quotes);
+        let qp_d2 = extract_primal_quote_params::<Dual2<2>, _>(quotes);
 
         // 2. Safeguarded unconstrained LM in strictly-PSD correlation-elliptope coordinates.
         let init_phys = layout.initial_phys(cfg);

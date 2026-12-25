@@ -7,11 +7,11 @@ use super::{
 };
 use crate::cpi_vol_surface::{CpiVolSurfaceError, project_cpi_month_with_seasonality};
 use crate::{
-    CpiCouponBase, CpiObservation, DatedCpiCouponError, DatedFlooredInflationBond,
+    CpiCouponBase, CpiObservation, DatedCpiCouponError, DatedCpiError, DatedFlooredInflationBond,
     DatedFlooredInflationBondValue, DatedMultiplicativeSeasonality, DatedYoyCapFloor,
-    DatedYoyCapFloorError, DatedYoyCapFloorValue, DatedYoyOptionletValue, DatedYoyStrike,
-    DatedZciis, DatedZciisValue, Jy3fMarket, MonthlyCpiHistory, MonthlyCpiIndex, MonthlyZeroCurve,
-    YoyHistory, cpi_month_offset, cpi_month_start, observation_is_fixed,
+    DatedYoyCapFloorError, DatedYoyCapFloorValue, DatedYoyError, DatedYoyOptionletValue,
+    DatedYoyStrike, DatedZciis, DatedZciisValue, Jy3fMarket, MonthlyCpiHistory, MonthlyCpiIndex,
+    MonthlyZeroCurve, YoyHistory, cpi_month_offset, cpi_month_start, observation_is_fixed,
 };
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope};
@@ -35,6 +35,147 @@ pub(crate) fn project_cpi_svjy<T: Real>(
 }
 
 impl<T: Real> SvJyModel<T> {
+    /// Month-by-month payment-measure expectation $\mathbb{E}_0^{\mathbb{Q}_n^{T_{\mathrm{pay}}}}[I^{\mathrm{obs}}]$.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_obs_pay<D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        obs: CpiObservation,
+        idx: &MonthlyCpiIndex,
+        history: &MonthlyCpiHistory,
+        market: &Jy3fMarket<'_, T, D>,
+        lag: i32,
+        pay_d: Date,
+        cfg: SvJyRiccatiConfig,
+    ) -> SvJyResult<T> {
+        let t_pay = self.yf(pay_d);
+        ensure(
+            t_pay.is_finite() && t_pay >= 0.0,
+            SvJyInflationError::InvalidDates,
+        )?;
+        let eval_m = |m: Date| -> SvJyResult<T> {
+            if let Some(h) = idx.historical_level(m, market.as_of, history)? {
+                return Ok(T::from_f64(h));
+            }
+            let i0 = project_cpi_svjy(market.zero_curve, market.seasonality, m)?;
+            let tm = self.month_sim_time(m, idx, market.as_of, history, lag, pay_d)?;
+            self.adjusted_forward_ratio(0.0, tm, t_pay.max(tm), i0, cfg)
+        };
+        let a = eval_m(obs.first_month())?;
+        Ok(match obs.second_month() {
+            None => a,
+            Some((m2, w)) => (eval_m(m2)? - a).mul_add(T::from_f64(w), a),
+        })
+    }
+
+    /// Spot-base CPI ratio option on a possibly linearly interpolated observation, with exact
+    /// month-by-month forward ratio, shifted strike on `fix1 ^ fix2` straddles, and exact
+    /// `f_adj == f_ratio` anchoring when both months are unfixed.
+    #[allow(clippy::too_many_arguments)]
+    fn price_spot_obs_svjy<D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        end_obs: CpiObservation,
+        idx: &MonthlyCpiIndex,
+        history: &MonthlyCpiHistory,
+        market: &Jy3fMarket<'_, T, D>,
+        lag: i32,
+        pay_d: Date,
+        base_cpi: T,
+        strike_ratio: T,
+        is_call: bool,
+        cfg: SvJyFourierConfig,
+    ) -> SvJyResult<(T, T)> {
+        let t_pay = self.yf(pay_d);
+        ensure(
+            t_pay.is_finite() && t_pay >= 0.0,
+            SvJyInflationError::InvalidDates,
+        )?;
+        let eval_m = |m: Date| -> SvJyResult<(T, T, f64, bool)> {
+            if let Some(h) = idx.historical_level(m, market.as_of, history)? {
+                let v = T::from_f64(h);
+                return Ok((v, v, 0.0, true));
+            }
+            let i0 = project_cpi_svjy(market.zero_curve, market.seasonality, m)?;
+            let tm = self.month_sim_time(m, idx, market.as_of, history, lag, pay_d)?;
+            if tm <= 0.0 {
+                Ok((i0, i0, 0.0, true))
+            } else {
+                let fwd = self.adjusted_forward_ratio(0.0, tm, t_pay.max(tm), i0, cfg.riccati)?;
+                Ok((i0, fwd, tm, false))
+            }
+        };
+
+        let (raw1, fwd1, t1, fix1) = eval_m(end_obs.first_month())?;
+        let Some((m2, w)) = end_obs.second_month() else {
+            let f_ratio = fwd1 / base_cpi;
+            if fix1 {
+                let diff = if is_call {
+                    f_ratio - strike_ratio
+                } else {
+                    strike_ratio - f_ratio
+                };
+                return Ok((f_ratio, diff.max_val(T::zero())));
+            }
+            return price_ratio_option_fourier_inner(
+                self,
+                t1,
+                0.0,
+                t1,
+                t_pay.max(t1),
+                raw1 / base_cpi,
+                strike_ratio,
+                is_call,
+                cfg,
+            );
+        };
+
+        let (raw2, fwd2, t2, fix2) = eval_m(m2)?;
+        let fwd_end = (fwd2 - fwd1).mul_add(T::from_f64(w), fwd1);
+        let f_ratio = fwd_end / base_cpi;
+        if fix1 && fix2 {
+            let diff = if is_call {
+                f_ratio - strike_ratio
+            } else {
+                strike_ratio - f_ratio
+            };
+            return Ok((f_ratio, diff.max_val(T::zero())));
+        }
+        if fix1 ^ fix2 {
+            let (fixed_p, stoch_raw, t_act) = if fix1 {
+                ((fwd1 * (1.0 - w)) / base_cpi, (raw2 * w) / base_cpi, t2)
+            } else {
+                ((fwd2 * w) / base_cpi, (raw1 * (1.0 - w)) / base_cpi, t1)
+            };
+            let (_, opt) = price_ratio_option_fourier_inner(
+                self,
+                t_act,
+                0.0,
+                t_act,
+                t_pay.max(t_act),
+                stoch_raw,
+                strike_ratio - fixed_p,
+                is_call,
+                cfg,
+            )?;
+            return Ok((f_ratio, opt));
+        }
+
+        let te = (1.0 - w) * t1 + w * t2;
+        let conv_m = self.adjusted_forward_ratio(0.0, te, t_pay.max(te), T::one(), cfg.riccati)?;
+        let ref_ratio_eff = f_ratio / conv_m;
+        let (_, opt) = price_ratio_option_fourier_inner(
+            self,
+            te,
+            0.0,
+            te,
+            t_pay.max(te),
+            ref_ratio_eff,
+            strike_ratio,
+            is_call,
+            cfg,
+        )?;
+        Ok((f_ratio, opt))
+    }
+
     /// Price a dated [`DatedZciis`] under the SV-JY model (including payment-lag and
     /// forward-start convexity, seasonality, and CPI lag).
     pub fn price_dated_zciis<D: YieldTermStructure<T> + ?Sized>(
@@ -57,28 +198,8 @@ impl<T: Real> SvJyModel<T> {
             let lag = self.curve_lag_months(market.zero_curve)?;
             let pay_d = swap.inflation_payment();
             let t_pay = self.yf(pay_d);
-            ensure(
-                t_pay.is_finite() && t_pay >= 0.0,
-                SvJyInflationError::InvalidDates,
-            )?;
+            ensure(t_pay.is_finite(), SvJyInflationError::InvalidDates)?;
             let forecast = |m: Date| project_cpi_svjy(market.zero_curve, market.seasonality, m);
-
-            let eval_obs_pay = |obs: CpiObservation| -> SvJyResult<T> {
-                let eval_m = |m: Date| -> SvJyResult<T> {
-                    if let Some(h) = swap.index().historical_level(m, market.as_of, history)? {
-                        return Ok(T::from_f64(h));
-                    }
-                    let i0 = forecast(m)?;
-                    let tm =
-                        self.month_sim_time(m, swap.index(), market.as_of, history, lag, pay_d)?;
-                    self.adjusted_forward_ratio(0.0, tm, t_pay.max(tm), i0, cfg)
-                };
-                let a = eval_m(obs.first_month())?;
-                Ok(match obs.second_month() {
-                    None => a,
-                    Some((m2, w)) => (eval_m(m2)? - a).mul_add(T::from_f64(w), a),
-                })
-            };
 
             swap.price_with_inflation_ratio(
                 market.as_of,
@@ -87,8 +208,25 @@ impl<T: Real> SvJyModel<T> {
                 market.dates,
                 fixed_rate,
                 || {
-                    let start_cpi = eval_obs_pay(swap.start_observation())?;
-                    let end_cpi = eval_obs_pay(swap.end_observation())?;
+                    ensure(t_pay >= 0.0, SvJyInflationError::InvalidDates)?;
+                    let start_cpi = self.eval_obs_pay(
+                        swap.start_observation(),
+                        swap.index(),
+                        history,
+                        market,
+                        lag,
+                        pay_d,
+                        cfg,
+                    )?;
+                    let end_cpi = self.eval_obs_pay(
+                        swap.end_observation(),
+                        swap.index(),
+                        history,
+                        market,
+                        lag,
+                        pay_d,
+                        cfg,
+                    )?;
                     let ratio = if observation_is_fixed(
                         swap.start_observation(),
                         swap.index(),
@@ -177,14 +315,18 @@ impl<T: Real> SvJyModel<T> {
                 if !market.dates.entitled(opt.payment_date) {
                     optionlet_vals.push(DatedYoyOptionletValue {
                         forward: None,
-                        is_fixed: true,
+                        is_fixed: false,
                         expiry: 0.0,
                         npv: T::zero(),
                     });
                     continue;
                 }
                 let df = disc.at(opt.payment_date)?;
-                let t_pay = self.yf(opt.payment_date).max(0.0);
+                let t_pay = self.yf(opt.payment_date);
+                ensure(
+                    t_pay.is_finite() && t_pay >= 0.0,
+                    SvJyInflationError::InvalidDates,
+                )?;
                 let resolve_m = |m: Date| -> SvJyResult<(T, f64)> {
                     if let Some(h) = cpi_h
                         && let Some(v) = idx.historical_level(m, market.as_of, h)?
@@ -195,73 +337,235 @@ impl<T: Real> SvJyModel<T> {
                         .yf(cpi_month_offset(m, lag)?.min(opt.payment_date))
                         .max(0.0)
                         .min(t_pay);
+                    ensure(tm.is_finite(), SvJyInflationError::InvalidDates)?;
                     let lvl = project_cpi_svjy(market.zero_curve, market.seasonality, m)?;
                     Ok((lvl, tm))
                 };
-                let resolve_yoy_month = |m_curr: Date| -> SvJyResult<(T, T, f64, f64, bool)> {
-                    if let YoyHistory::Quoted(qh) = history
-                        && let Some(r) = qh.historical_rate(m_curr, market.as_of)?
-                    {
-                        let ratio = T::one() + r;
-                        return Ok((ratio, ratio, 0.0, 0.0, true));
-                    }
+                let month_yoy_svjy = |m_curr: Date| -> SvJyResult<(T, T, f64, f64, bool)> {
+                    let m_curr = cpi_month_start(m_curr)?;
                     let m_prev = cpi_month_offset(m_curr, -12)?;
+                    if cpi_h.is_none() && m_prev < market.zero_curve.terms().base_month {
+                        return Err(DatedYoyError::MissingCpiProjection(m_prev).into());
+                    }
                     let ((i1, t1), (i2, t2)) = (resolve_m(m_prev)?, resolve_m(m_curr)?);
                     let raw = i2 / i1;
                     if t2 <= 0.0 {
                         Ok((raw, raw, 0.0, 0.0, true))
                     } else {
                         let t1_e = t1.min(t2);
-                        let adj = self.adjusted_forward_ratio(t1_e, t2, t_pay, raw, cfg.riccati)?;
+                        let adj =
+                            self.adjusted_forward_ratio(t1_e, t2, t_pay.max(t2), raw, cfg.riccati)?;
                         Ok((raw, adj, t1_e, t2, false))
                     }
                 };
-                let m1 = cpi_month_start(opt.observation.first_month())?;
-                let (raw1, adj1, t1a, t1b, fix1) = resolve_yoy_month(m1)?;
-                let (raw_ratio, fwd_ratio, t1_eff, t2, is_fixed) = match cpi_month_offset(m1, 1)
-                    .ok()
-                    .filter(|&m2| opt.observation.latest_month() == m2)
-                {
-                    None => (raw1, adj1, t1a, t1b, fix1),
-                    Some(m2) => {
-                        let (_, mo, day) = opt.observation.contract_date().ymd();
-                        let w = f64::from(day.saturating_sub(1))
-                            / f64::from(ql_time::days_in_month(
-                                opt.observation.contract_date().year(),
-                                mo,
-                            ));
-                        let (raw2, adj2, t2a, t2b, fix2) = resolve_yoy_month(m2)?;
-                        let t1_m = (1.0 - w) * t1a + w * t2a;
-                        let t2_m = (1.0 - w) * t1b + w * t2b;
-                        let adj_m = (adj2 - adj1).mul_add(T::from_f64(w), adj1);
-                        let raw_m = (raw2 - raw1).mul_add(T::from_f64(w), raw1);
-                        (raw_m, adj_m, t1_m.min(t2_m), t2_m, fix1 && fix2)
+                let resolve_yoy_month = |m_curr: Date| -> SvJyResult<(T, T, f64, f64, bool)> {
+                    match history {
+                        YoyHistory::Quoted(qh) => {
+                            if let Some(r) = qh.historical_rate(m_curr, market.as_of)? {
+                                let ratio = T::one() + r;
+                                return Ok((ratio, ratio, 0.0, 0.0, true));
+                            }
+                            month_yoy_svjy(m_curr)
+                        }
+                        YoyHistory::Ratio(ch) => {
+                            if let Some(a) = idx.historical_level(m_curr, market.as_of, ch)? {
+                                let prior = cpi_month_offset(m_curr, -12)?;
+                                let b = idx.historical_level(prior, market.as_of, ch)?.ok_or(
+                                    DatedYoyError::Cpi(DatedCpiError::MissingFixing(prior)),
+                                )?;
+                                let ratio = T::from_f64(a / b);
+                                return Ok((ratio, ratio, 0.0, 0.0, true));
+                            }
+                            month_yoy_svjy(m_curr)
+                        }
                     }
                 };
-                let fwd_rate = fwd_ratio - T::one();
+
+                let used_forecast = std::cell::Cell::new(false);
+                let used_cpi_level_interp = std::cell::Cell::new(false);
+                let fwd_rate = opt.observation.rate_with_cpi_forecast(
+                    market.as_of,
+                    history,
+                    |m| {
+                        used_forecast.set(true);
+                        Ok::<T, SvJyInflationError>(month_yoy_svjy(m)?.1 - T::one())
+                    },
+                    |m| {
+                        used_forecast.set(true);
+                        used_cpi_level_interp.set(true);
+                        match cpi_h {
+                            Some(h) => {
+                                let i0 =
+                                    project_cpi_svjy(market.zero_curve, market.seasonality, m)?;
+                                let tm = self.month_sim_time(
+                                    m,
+                                    idx,
+                                    market.as_of,
+                                    h,
+                                    lag,
+                                    opt.payment_date,
+                                )?;
+                                self.adjusted_forward_ratio(0.0, tm, t_pay.max(tm), i0, cfg.riccati)
+                            }
+                            None => project_cpi_svjy(market.zero_curve, market.seasonality, m),
+                        }
+                    },
+                )?;
+                let is_fixed = !used_forecast.get();
+
+                enum YoyPricingSpec<U> {
+                    Intrinsic,
+                    Single {
+                        t1: f64,
+                        t2: f64,
+                        ref_ratio: U,
+                        fixed_part: U,
+                        stoch_weight: f64,
+                    },
+                }
+
+                let (expiry, spec) = if is_fixed {
+                    (0.0, YoyPricingSpec::Intrinsic)
+                } else {
+                    let m1 = cpi_month_start(opt.observation.first_month())?;
+                    let (raw1, adj1, t1a, t1b, fix1) = resolve_yoy_month(m1)?;
+                    match cpi_month_offset(m1, 1)
+                        .ok()
+                        .filter(|&m2| opt.observation.latest_month() == m2)
+                    {
+                        None => {
+                            if fix1 {
+                                (0.0, YoyPricingSpec::Intrinsic)
+                            } else {
+                                (
+                                    t1b,
+                                    YoyPricingSpec::Single {
+                                        t1: t1a,
+                                        t2: t1b,
+                                        ref_ratio: raw1,
+                                        fixed_part: T::zero(),
+                                        stoch_weight: 1.0,
+                                    },
+                                )
+                            }
+                        }
+                        Some(m2) => {
+                            let (y_c, mo_c, day_c) = opt.observation.contract_date().ymd();
+                            let w = f64::from(day_c.saturating_sub(1))
+                                / f64::from(ql_time::days_in_month(y_c, mo_c));
+                            let (raw2, adj2, t2a, t2b, fix2) = resolve_yoy_month(m2)?;
+                            let t2_m = (1.0 - w) * t1b + w * t2b;
+                            if fix1 && fix2 {
+                                (0.0, YoyPricingSpec::Intrinsic)
+                            } else if fix1 ^ fix2 {
+                                if used_cpi_level_interp.get() {
+                                    // Historical contract month straddle (e.g. lag = 0 at boundary):
+                                    // rate = ((1 - w) I(m1) + w I(m2)) / I_prior - 1.
+                                    let prev_days = ql_time::days_in_month(y_c - 1, mo_c);
+                                    let w_prev = f64::from(day_c.min(prev_days).saturating_sub(1))
+                                        / f64::from(prev_days);
+                                    let b1 = resolve_m(cpi_month_offset(m1, -12)?)?.0;
+                                    let b2 = resolve_m(cpi_month_offset(m2, -12)?)?.0;
+                                    let b_lvl = (b2 - b1).mul_add(T::from_f64(w_prev), b1);
+                                    let (i1_c, _) = resolve_m(m1)?;
+                                    let (i2_c, _) = resolve_m(m2)?;
+                                    let (fixed_part, ref_ratio, stoch_weight, t_act) = if fix1 {
+                                        (i1_c * (1.0 - w) / b_lvl, i2_c / b_lvl, w, t2b)
+                                    } else {
+                                        (i2_c * w / b_lvl, i1_c / b_lvl, 1.0 - w, t1b)
+                                    };
+                                    (
+                                        t2_m,
+                                        YoyPricingSpec::Single {
+                                            t1: 0.0,
+                                            t2: t_act,
+                                            ref_ratio,
+                                            fixed_part,
+                                            stoch_weight,
+                                        },
+                                    )
+                                } else if fix1 {
+                                    (
+                                        t2_m,
+                                        YoyPricingSpec::Single {
+                                            t1: t2a,
+                                            t2: t2b,
+                                            ref_ratio: raw2,
+                                            fixed_part: adj1 * (1.0 - w),
+                                            stoch_weight: w,
+                                        },
+                                    )
+                                } else {
+                                    (
+                                        t2_m,
+                                        YoyPricingSpec::Single {
+                                            t1: t1a,
+                                            t2: t1b,
+                                            ref_ratio: raw1,
+                                            fixed_part: adj2 * w,
+                                            stoch_weight: 1.0 - w,
+                                        },
+                                    )
+                                }
+                            } else {
+                                let t1_m = ((1.0 - w) * t1a + w * t2a).min(t2_m);
+                                let conv_m = self.adjusted_forward_ratio(
+                                    t1_m,
+                                    t2_m,
+                                    t_pay.max(t2_m),
+                                    T::one(),
+                                    cfg.riccati,
+                                )?;
+                                let ref_ratio_eff = (T::one() + fwd_rate) / conv_m;
+                                (
+                                    t2_m,
+                                    YoyPricingSpec::Single {
+                                        t1: t1_m,
+                                        t2: t2_m,
+                                        ref_ratio: ref_ratio_eff,
+                                        fixed_part: T::zero(),
+                                        stoch_weight: 1.0,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                };
+
                 let ann_i = df * (opt.notional * opt.accrual_fraction);
                 yoy_annuity += ann_i;
                 weighted_fwd += ann_i * fwd_rate;
                 let price_side = |strike: T, is_cap: bool| -> SvJyResult<T> {
-                    if is_fixed {
-                        let cpn = opt.gearing.mul_add(fwd_rate, opt.spread);
-                        let raw = if is_cap { cpn - strike } else { strike - cpn };
-                        return Ok(ann_i * raw.max_val(T::zero()));
+                    match spec {
+                        YoyPricingSpec::Intrinsic => {
+                            let cpn = opt.gearing.mul_add(fwd_rate, opt.spread);
+                            let raw = if is_cap { cpn - strike } else { strike - cpn };
+                            Ok(ann_i * raw.max_val(T::zero()))
+                        }
+                        YoyPricingSpec::Single {
+                            t1,
+                            t2,
+                            ref_ratio,
+                            fixed_part,
+                            stoch_weight,
+                        } => {
+                            let k_eff = (strike - opt.spread) / opt.gearing;
+                            let is_call = is_cap == (opt.gearing.val() > 0.0);
+                            let k_shift = ((T::one() + k_eff) - fixed_part) / stoch_weight;
+                            let (_, undisc) = price_ratio_option_fourier_inner(
+                                self,
+                                t2,
+                                t1,
+                                t2,
+                                t_pay.max(t2),
+                                ref_ratio,
+                                k_shift,
+                                is_call,
+                                cfg,
+                            )?;
+                            Ok(ann_i * opt.gearing.abs() * (undisc * stoch_weight))
+                        }
                     }
-                    let k_eff = (strike - opt.spread) / opt.gearing;
-                    let is_call = is_cap == (opt.gearing.val() > 0.0);
-                    let (_, undisc) = price_ratio_option_fourier_inner(
-                        self,
-                        t2,
-                        t1_eff,
-                        t2,
-                        t_pay,
-                        raw_ratio,
-                        T::one() + k_eff,
-                        is_call,
-                        cfg,
-                    )?;
-                    Ok(ann_i * opt.gearing.abs() * undisc)
                 };
                 let net = match opt.strikes {
                     DatedYoyStrike::Cap(k) => price_side(k, true)?,
@@ -273,7 +577,7 @@ impl<T: Real> SvJyModel<T> {
                 optionlet_vals.push(DatedYoyOptionletValue {
                     forward: Some(fwd_rate),
                     is_fixed,
-                    expiry: t2,
+                    expiry,
                     npv: net,
                 });
             }
@@ -326,43 +630,63 @@ impl<T: Real> SvJyModel<T> {
                                        end_obs: CpiObservation,
                                        pay: Date|
              -> SvJyResult<T> {
-                let t_pay = self.yf(pay).max(0.0);
-                let (e_raw, te) = resolve_obs_and_time(end_obs, pay)?;
-                match (base, start_obs) {
-                    (CpiCouponBase::FixedBase(b), _) => {
-                        self.adjusted_forward_ratio(0.0, te, t_pay.max(te), e_raw / b, cfg.riccati)
+                let s_fixed = match (base, start_obs) {
+                    (CpiCouponBase::FixedBase(_), _) => true,
+                    (_, Some(so)) => observation_is_fixed(so, idx, market.as_of, history)?,
+                    _ => {
+                        return Err(SvJyInflationError::InvalidParameters(
+                            "missing start observation on floored inflation bond",
+                        ));
                     }
-                    (_, Some(so)) => {
-                        let (s_raw, ts) = resolve_obs_and_time(so, pay)?;
-                        if ts <= 0.0 {
-                            self.adjusted_forward_ratio(
-                                0.0,
-                                te,
-                                t_pay.max(te),
-                                e_raw / s_raw,
-                                cfg.riccati,
-                            )
-                        } else {
-                            self.adjusted_forward_ratio(
-                                ts.min(te),
-                                te,
-                                t_pay.max(te),
-                                e_raw / s_raw,
-                                cfg.riccati,
-                            )
-                        }
-                    }
-                    _ => Err(SvJyInflationError::InvalidParameters(
-                        "missing start observation on floored inflation bond",
-                    )),
+                };
+                if s_fixed {
+                    let base_cpi = match (base, start_obs) {
+                        (CpiCouponBase::FixedBase(b), _) => b,
+                        (_, Some(so)) => so.level(idx, market.as_of, history, &forecast)?,
+                        _ => unreachable!(),
+                    };
+                    let end_cpi =
+                        self.eval_obs_pay(end_obs, idx, history, market, lag, pay, cfg.riccati)?;
+                    return Ok(end_cpi / base_cpi);
                 }
+                let so = start_obs.unwrap();
+                let t_pay = self.yf(pay);
+                ensure(
+                    t_pay.is_finite() && t_pay >= 0.0,
+                    SvJyInflationError::InvalidDates,
+                )?;
+                let (s_raw, ts) = resolve_obs_and_time(so, pay)?;
+                let (e_raw, te) = resolve_obs_and_time(end_obs, pay)?;
+                self.adjusted_forward_ratio(
+                    ts.min(te),
+                    te,
+                    t_pay.max(te),
+                    e_raw / s_raw,
+                    cfg.riccati,
+                )
             };
 
             let coupons = bond.leg().coupons();
             let mut overrides = Vec::with_capacity(coupons.len());
+            let mut base_levels = Vec::with_capacity(coupons.len());
             for c in coupons {
                 let u = c.underlying();
-                if !u.entitled_at(market.dates) || c.is_capped() || c.is_floored() {
+                if !u.entitled_at(market.dates) {
+                    overrides.push(None);
+                    base_levels.push(T::one());
+                    continue;
+                }
+                let base_lvl = match (u.base(), u.start_observation()) {
+                    (CpiCouponBase::FixedBase(b), _) => b,
+                    (_, Some(so)) => so.level(idx, market.as_of, history, &forecast)?,
+                    _ => {
+                        return Err(SvJyInflationError::InvalidParameters(
+                            "missing start observation on floored inflation bond",
+                        ));
+                    }
+                };
+                base_levels.push(base_lvl);
+                if c.is_capped() || c.is_floored() {
                     overrides.push(None);
                 } else {
                     overrides.push(Some(eval_expected_ratio(
@@ -395,6 +719,7 @@ impl<T: Real> SvJyModel<T> {
                     lag,
                     start_obs: coupons[i].underlying().start_observation(),
                     end_obs: coupons[i].underlying().end_observation(),
+                    base_cpi: base_levels[i],
                     payment_date: coupons[i].underlying().payment_date(),
                     cfg,
                 },
@@ -409,36 +734,66 @@ impl<T: Real> SvJyModel<T> {
                     (T::zero(), T::zero())
                 } else {
                     let df = disc.at(f.payment_date)?;
-                    let t_pay = self.yf(f.payment_date).max(0.0);
+                    let t_pay = self.yf(f.payment_date);
+                    ensure(
+                        t_pay.is_finite() && t_pay >= 0.0,
+                        SvJyInflationError::InvalidDates,
+                    )?;
                     let end_obs =
                         CpiObservation::resolve(f.maturity_date, f.lag_months, f.interpolation)?;
-                    let (e_raw, te) = resolve_obs_and_time(end_obs, f.payment_date)?;
-                    let (base_raw, ts) = match f.base {
-                        CpiCouponBase::FixedBase(b) => (b, 0.0),
-                        CpiCouponBase::ContractBaseDate(d) => resolve_obs_and_time(
-                            CpiObservation::resolve(d, f.lag_months, f.interpolation)?,
-                            f.payment_date,
-                        )?,
-                        CpiCouponBase::PeriodReset => resolve_obs_and_time(
-                            CpiObservation::resolve(f.start_date, f.lag_months, f.interpolation)?,
-                            f.payment_date,
-                        )?,
-                        CpiCouponBase::FixingBaseDate(d) => resolve_obs_and_time(
-                            CpiObservation::resolve(d, 0, f.interpolation)?,
-                            f.payment_date,
-                        )?,
+                    let start_obs = match f.base {
+                        CpiCouponBase::FixedBase(_) => None,
+                        CpiCouponBase::ContractBaseDate(d) => {
+                            Some(CpiObservation::resolve(d, f.lag_months, f.interpolation)?)
+                        }
+                        CpiCouponBase::PeriodReset => Some(CpiObservation::resolve(
+                            f.start_date,
+                            f.lag_months,
+                            f.interpolation,
+                        )?),
+                        CpiCouponBase::FixingBaseDate(d) => {
+                            Some(CpiObservation::resolve(d, 0, f.interpolation)?)
+                        }
                     };
-                    let (_, undisc) = price_ratio_option_fourier_inner(
-                        self,
-                        te,
-                        ts.min(te),
-                        te,
-                        t_pay.max(te),
-                        e_raw / base_raw,
-                        f.floor_ratio,
-                        false,
-                        cfg,
-                    )?;
+                    let s_fixed = match (f.base, start_obs) {
+                        (CpiCouponBase::FixedBase(_), _) => true,
+                        (_, Some(so)) => observation_is_fixed(so, idx, market.as_of, history)?,
+                        _ => unreachable!(),
+                    };
+                    let (_, undisc) = if s_fixed {
+                        let base_cpi = match (f.base, start_obs) {
+                            (CpiCouponBase::FixedBase(b), _) => b,
+                            (_, Some(so)) => so.level(idx, market.as_of, history, &forecast)?,
+                            _ => unreachable!(),
+                        };
+                        self.price_spot_obs_svjy(
+                            end_obs,
+                            idx,
+                            history,
+                            market,
+                            lag,
+                            f.payment_date,
+                            base_cpi,
+                            f.floor_ratio,
+                            false,
+                            cfg,
+                        )?
+                    } else {
+                        let so = start_obs.unwrap();
+                        let (e_raw, te) = resolve_obs_and_time(end_obs, f.payment_date)?;
+                        let (s_raw, ts) = resolve_obs_and_time(so, f.payment_date)?;
+                        price_ratio_option_fourier_inner(
+                            self,
+                            te,
+                            ts.min(te),
+                            te,
+                            t_pay.max(te),
+                            e_raw / s_raw,
+                            f.floor_ratio,
+                            false,
+                            cfg,
+                        )?
+                    };
                     (f.notional * df * undisc, undisc)
                 };
             let vanilla_bond_npv = leg_val.npv;
@@ -464,6 +819,7 @@ struct SvJyLegCouponPricer<'a, T: Real, D: YieldTermStructure<T> + ?Sized> {
     lag: i32,
     start_obs: Option<CpiObservation>,
     end_obs: CpiObservation,
+    base_cpi: T,
     payment_date: Date,
     cfg: SvJyFourierConfig,
 }
@@ -484,53 +840,76 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized> crate::CpiCouponPricer<T>
             if !pos_finite(raw_forward_ratio) || !ratio_strike.all_lanes_finite() {
                 return Err(DatedCpiCouponError::InvalidTerms);
             }
-            if regime == crate::ForwardCpiLifecycleRegime::Historical {
-                let diff = if is_call {
-                    raw_forward_ratio - ratio_strike
-                } else {
-                    ratio_strike - raw_forward_ratio
-                };
-                return Ok((raw_forward_ratio, diff.max_val(T::zero()), T::zero()));
-            }
-            let te = self
-                .model
-                .obs_sim_time(
-                    self.end_obs,
-                    self.idx,
-                    self.market.as_of,
-                    self.history,
-                    self.lag,
-                    self.payment_date,
-                )
-                .map_err(|_| DatedCpiCouponError::InvalidDates)?;
-            let ts = match self.start_obs {
-                Some(so) if regime == crate::ForwardCpiLifecycleRegime::ForwardStarting => self
-                    .model
-                    .obs_sim_time(
-                        so,
-                        self.idx,
-                        self.market.as_of,
-                        self.history,
-                        self.lag,
-                        self.payment_date,
+            match regime {
+                crate::ForwardCpiLifecycleRegime::Historical => {
+                    let diff = if is_call {
+                        raw_forward_ratio - ratio_strike
+                    } else {
+                        ratio_strike - raw_forward_ratio
+                    };
+                    Ok((raw_forward_ratio, diff.max_val(T::zero()), T::zero()))
+                }
+                crate::ForwardCpiLifecycleRegime::SpotBase => {
+                    let (adj, opt) = self
+                        .model
+                        .price_spot_obs_svjy(
+                            self.end_obs,
+                            self.idx,
+                            self.history,
+                            self.market,
+                            self.lag,
+                            self.payment_date,
+                            self.base_cpi,
+                            ratio_strike,
+                            is_call,
+                            self.cfg,
+                        )
+                        .map_err(|_| DatedCpiCouponError::InvalidValue)?;
+                    Ok((adj, opt, T::zero()))
+                }
+                crate::ForwardCpiLifecycleRegime::ForwardStarting => {
+                    let te = self
+                        .model
+                        .obs_sim_time(
+                            self.end_obs,
+                            self.idx,
+                            self.market.as_of,
+                            self.history,
+                            self.lag,
+                            self.payment_date,
+                        )
+                        .map_err(|_| DatedCpiCouponError::InvalidDates)?;
+                    let so = self.start_obs.ok_or(DatedCpiCouponError::InvalidDates)?;
+                    let ts = self
+                        .model
+                        .obs_sim_time(
+                            so,
+                            self.idx,
+                            self.market.as_of,
+                            self.history,
+                            self.lag,
+                            self.payment_date,
+                        )
+                        .map_err(|_| DatedCpiCouponError::InvalidDates)?;
+                    let t_pay = self.model.yf(self.payment_date);
+                    if !t_pay.is_finite() || t_pay < 0.0 {
+                        return Err(DatedCpiCouponError::InvalidDates);
+                    }
+                    let (adj, opt) = price_ratio_option_fourier_inner(
+                        self.model,
+                        te,
+                        ts.min(te),
+                        te,
+                        t_pay.max(te),
+                        raw_forward_ratio,
+                        ratio_strike,
+                        is_call,
+                        self.cfg,
                     )
-                    .map_err(|_| DatedCpiCouponError::InvalidDates)?,
-                _ => 0.0,
-            };
-            let t_pay = self.model.yf(self.payment_date).max(te);
-            let (adj, opt) = price_ratio_option_fourier_inner(
-                self.model,
-                te,
-                ts.min(te),
-                te,
-                t_pay,
-                raw_forward_ratio,
-                ratio_strike,
-                is_call,
-                self.cfg,
-            )
-            .map_err(|_| DatedCpiCouponError::InvalidValue)?;
-            Ok((adj, opt, T::zero()))
+                    .map_err(|_| DatedCpiCouponError::InvalidValue)?;
+                    Ok((adj, opt, T::zero()))
+                }
+            }
         })
     }
 }

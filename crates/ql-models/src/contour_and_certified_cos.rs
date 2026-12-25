@@ -60,53 +60,63 @@ impl From<MathError> for ModelsError {
 // ============================================================================
 
 #[derive(Copy, Clone, Debug)]
-struct TaylorPoly9<T: Real>([T; 9]);
+struct TaylorPoly<T: Real, const D: usize>([T; D]);
 
-impl<T: Real> TaylorPoly9<T> {
+type TaylorPoly9<T> = TaylorPoly<T, 9>;
+
+impl<T: Real, const D: usize> TaylorPoly<T, D> {
+    #[inline]
     fn zero() -> Self {
-        Self([T::zero(); 9])
+        Self([T::zero(); D])
     }
 
+    #[inline]
     fn constant(c0: T) -> Self {
-        let mut c = [T::zero(); 9];
+        let mut c = [T::zero(); D];
         c[0] = c0;
         Self(c)
     }
 
+    #[inline]
     fn variable() -> Self {
-        let mut c = [T::zero(); 9];
+        let mut c = [T::zero(); D];
         c[1] = T::one();
         Self(c)
     }
 
+    #[inline]
     fn scale(self, s: T) -> Self {
         Self(self.0.map(|x| x * s))
     }
 
+    #[inline]
     fn add(self, rhs: Self) -> Self {
         Self(std::array::from_fn(|i| self.0[i] + rhs.0[i]))
     }
 
+    #[inline]
     fn sub(self, rhs: Self) -> Self {
         Self(std::array::from_fn(|i| self.0[i] - rhs.0[i]))
     }
 
+    #[inline]
     fn mul(self, rhs: Self) -> Self {
-        let mut out = [T::zero(); 9];
-        for i in 0..9 {
+        let mut out = [T::zero(); D];
+        for i in 0..D {
             let a = self.0[i];
-            for j in 0..(9 - i) {
+            for j in 0..(D - i) {
                 out[i + j] += a * rhs.0[j];
             }
         }
         Self(out)
     }
 
+    #[inline]
     fn inv(self) -> Self {
         let inv0 = T::one() / self.0[0];
-        let mut out = [T::zero(); 9];
+        let mut out = [T::zero(); D];
         out[0] = inv0;
-        for m in 1..9 {
+        for m in 1..D {
             let mut acc = T::zero();
             for j in 1..=m {
                 acc += self.0[j] * out[m - j];
@@ -116,17 +126,19 @@ impl<T: Real> TaylorPoly9<T> {
         Self(out)
     }
 
+    #[inline]
     fn div(self, rhs: Self) -> Self {
         self.mul(rhs.inv())
     }
 
     /// Positive constant term square root `sqrt(P(w))` when `P[0] > 0`.
+    #[inline]
     fn sqrt_pos(self) -> Self {
         let s0 = self.0[0].sqrt();
         let inv_2s0 = T::from_f64(0.5) / s0;
-        let mut out = [T::zero(); 9];
+        let mut out = [T::zero(); D];
         out[0] = s0;
-        for m in 1..9 {
+        for m in 1..D {
             let mut conv = T::zero();
             for j in 1..m {
                 conv += out[j] * out[m - j];
@@ -137,10 +149,11 @@ impl<T: Real> TaylorPoly9<T> {
     }
 
     /// Exact exponential `exp(P(w))` when `P[0] == 0` via the complete Bell recurrence.
+    #[inline]
     fn exp_zero(self) -> Self {
-        let mut out = [T::zero(); 9];
+        let mut out = [T::zero(); D];
         out[0] = T::one();
-        for m in 1..9 {
+        for m in 1..D {
             let mut acc = T::zero();
             for j in 1..=m {
                 acc += self.0[j] * out[m - j] * (j as f64);
@@ -151,9 +164,10 @@ impl<T: Real> TaylorPoly9<T> {
     }
 
     /// Exact logarithm `ln(1 + P(w))` when `P[0] == 0`.
+    #[inline]
     fn ln_one_plus_zero(self) -> Self {
-        let mut out = [T::zero(); 9];
-        for m in 1..9 {
+        let mut out = [T::zero(); D];
+        for m in 1..D {
             let mut acc = T::zero();
             for j in 1..m {
                 acc += out[j] * self.0[m - j] * (j as f64);
@@ -190,15 +204,15 @@ pub fn bell_central_even_moments_from_cumulants<T: Real>(cumulants: &[T; 8]) -> 
     [mu[4], mu[6], mu[8]]
 }
 
-fn heston_mgf_log_poly9<T: Real>(p: &HestonParams<T>, tau: T) -> TaylorPoly9<T> {
+fn heston_mgf_log_poly<T: Real, const D: usize>(p: &HestonParams<T>, tau: T) -> TaylorPoly<T, D> {
     if tau.val() <= 0.0 {
-        return TaylorPoly9::zero();
+        return TaylorPoly::zero();
     }
-    let w = TaylorPoly9::<T>::variable();
+    let w = TaylorPoly::<T, D>::variable();
     let w2 = w.mul(w);
     // In w = i*z (z = -i*w), -(z^2 + i*z) = w^2 - w.
     let q_neg = w2.sub(w);
-    let xi = TaylorPoly9::constant(p.kappa).sub(w.scale(p.rho * p.sigma_v));
+    let xi = TaylorPoly::constant(p.kappa).sub(w.scale(p.rho * p.sigma_v));
     let sig2 = p.sigma_v * p.sigma_v;
     let d2 = xi.mul(xi).sub(q_neg.scale(sig2));
 
@@ -210,31 +224,31 @@ fn heston_mgf_log_poly9<T: Real>(p: &HestonParams<T>, tau: T) -> TaylorPoly9<T> 
         let d0 = d.0[0];
         let mut d_rem = d;
         d_rem.0[0] = T::zero();
-        let exp_neg_dt = TaylorPoly9::exp_zero(d_rem.scale(-tau)).scale((-d0 * tau).exp());
-        let exp_m1 = exp_neg_dt.sub(TaylorPoly9::constant(T::one()));
+        let exp_neg_dt = TaylorPoly::exp_zero(d_rem.scale(-tau)).scale((-d0 * tau).exp());
+        let exp_m1 = exp_neg_dt.sub(TaylorPoly::constant(T::one()));
         let y = exp_m1.div(d.scale(T::from_f64(2.0)));
         let ry = r.mul(y);
-        // Since q_neg[0] == 0, ry[0] == 0 identically, so 8 powers are exact in R[w]/(w^9).
-        let mut log_ratio = TaylorPoly9::constant(T::one());
-        let mut ry_pow = TaylorPoly9::constant(T::one());
-        for n in 1..=8 {
+        // Since q_neg[0] == 0, ry[0] == 0 identically, so D-1 powers are exact in R[w]/(w^D).
+        let mut log_ratio = TaylorPoly::constant(T::one());
+        let mut ry_pow = TaylorPoly::constant(T::one());
+        for n in 1..D {
             ry_pow = ry_pow.mul(ry);
             log_ratio = log_ratio.add(ry_pow.scale(T::from_f64(1.0 / (n + 1) as f64)));
         }
         let a = r_over_sig2
-            .mul(TaylorPoly9::constant(tau).add(y.mul(log_ratio).scale(T::from_f64(2.0))))
+            .mul(TaylorPoly::constant(tau).add(y.mul(log_ratio).scale(T::from_f64(2.0))))
             .scale(p.kappa * p.theta);
-        let one_minus_ry = TaylorPoly9::constant(T::one()).sub(ry);
-        let b = TaylorPoly9::zero().sub(q_neg).mul(y).div(one_minus_ry);
+        let one_minus_ry = TaylorPoly::constant(T::one()).sub(ry);
+        let b = TaylorPoly::zero().sub(q_neg).mul(y).div(one_minus_ry);
         return a.add(b.scale(p.v0));
     }
 
-    let b_at = |t_cur: T| -> (TaylorPoly9<T>, TaylorPoly9<T>) {
+    let b_at = |t_cur: T| -> (TaylorPoly<T, D>, TaylorPoly<T, D>) {
         let z_dt2 = d2.scale(t_cur * t_cur);
         let quarter_z = z_dt2.scale(T::from_f64(0.25));
-        let mut sinhc = TaylorPoly9::constant(T::one());
-        let mut cosh = TaylorPoly9::constant(T::one());
-        let mut z_pow = TaylorPoly9::constant(T::one());
+        let mut sinhc = TaylorPoly::constant(T::one());
+        let mut cosh = TaylorPoly::constant(T::one());
+        let mut z_pow = TaylorPoly::constant(T::one());
         let mut fact_even = 1.0_f64;
         for m in 1..=18 {
             z_pow = z_pow.mul(quarter_z);
@@ -255,7 +269,7 @@ fn heston_mgf_log_poly9<T: Real>(p: &HestonParams<T>, tau: T) -> TaylorPoly9<T> 
         let mut psi_tilde = psi_plus_tau.scale(T::one() / psi0);
         psi_tilde.0[0] = T::zero();
         let ln_psi_tilde = psi_tilde.ln_one_plus_zero();
-        let xi_minus_k = TaylorPoly9::zero().sub(w.scale(p.rho * p.sigma_v * tau));
+        let xi_minus_k = TaylorPoly::zero().sub(w.scale(p.rho * p.sigma_v * tau));
         xi_minus_k
             .sub(ln_psi_tilde.scale(T::from_f64(2.0)))
             .scale(p.kappa * p.theta / sig2)
@@ -280,7 +294,7 @@ fn heston_mgf_log_poly9<T: Real>(p: &HestonParams<T>, tau: T) -> TaylorPoly9<T> 
             0.222_381_034_453_374_48,
             0.101_228_536_290_376_26,
         ];
-        let mut int_b = TaylorPoly9::zero();
+        let mut int_b = TaylorPoly::zero();
         for (&gx, &gw) in GL8_X.iter().zip(GL8_W.iter()) {
             let s = tau * (0.5 * (gx + 1.0));
             let (b_s, _) = b_at(s);
@@ -292,6 +306,10 @@ fn heston_mgf_log_poly9<T: Real>(p: &HestonParams<T>, tau: T) -> TaylorPoly9<T> 
     a_tau.add(b_tau.scale(p.v0))
 }
 
+fn heston_mgf_log_poly9<T: Real>(p: &HestonParams<T>, tau: T) -> TaylorPoly9<T> {
+    heston_mgf_log_poly::<T, 9>(p, tau)
+}
+
 fn poly9_to_cumulants8<T: Real>(poly: TaylorPoly9<T>) -> [T; 8] {
     const FACT: [f64; 8] = [1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0];
     std::array::from_fn(|idx| poly.0[idx + 1] * FACT[idx])
@@ -300,7 +318,7 @@ fn poly9_to_cumulants8<T: Real>(poly: TaylorPoly9<T>) -> [T; 8] {
 /// Exact 4th cumulant $c_4$ of $\ln(S_T / F_T)$ for a single Heston factor, smooth at
 /// $\sigma_v = 0$ and $\kappa = 0$ across `f64`, `Dual`, `Dual2`, and `TapeVar`.
 pub(crate) fn heston_exact_c4<T: Real>(v0: T, theta: T, sigma_v: T, kappa: T, rho: T, t: T) -> T {
-    heston_mgf_log_poly9(
+    heston_mgf_log_poly::<T, 5>(
         &HestonParams {
             v0,
             kappa,
@@ -376,6 +394,14 @@ pub trait ComplexUnitLogCharFunc<T: Real> {
     /// Exact cumulants `[\kappa_1, ..., \kappa_8]` of `\ln(S_T / F)`.
     fn log_return_cumulants_8(&self, expiry: T) -> [T; 8];
 
+    /// Primal cumulants `[\kappa_1, ..., \kappa_8]` for primal grid sizing without AD lanes.
+    fn primal_log_return_cumulants_8(&self, expiry: f64) -> [f64; 8] {
+        ql_ad::TapeScope::probe(|| {
+            self.log_return_cumulants_8(T::from_f64(expiry))
+                .map(Real::val)
+        })
+    }
+
     /// Control-variate Black-Scholes variance `v_cv` (mean integrated variance per unit time).
     fn control_variate_variance(&self, expiry: T) -> T {
         let c2 = self.log_return_cumulants_8(expiry)[1];
@@ -394,6 +420,20 @@ pub trait ComplexUnitLogCharFunc<T: Real> {
         bell_central_even_moments_from_cumulants(&cumulants)
     }
 
+    /// Populates `out` with the `n_terms` forward-centered COS density expansion
+    /// coefficients `A_k = Re[phi(k * d_eta) * exp(-i * k * d_eta * a_0)]` for
+    /// `k = 0..n_terms`.
+    fn fill_certified_cos_a_coeffs(
+        &self,
+        expiry: T,
+        d_eta: f64,
+        a_0: f64,
+        n_terms: usize,
+        out: &mut Vec<T>,
+    ) {
+        fill_certified_cos_a_coeffs_generic(self, expiry, d_eta, a_0, n_terms, out);
+    }
+
     /// Central even moment `\bar{\mu}_{2n}` for `2n` in `{4, 6, 8}`.
     fn central_even_moment(&self, even_order: usize, expiry: T) -> Result<T, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
@@ -410,6 +450,54 @@ pub trait ComplexUnitLogCharFunc<T: Real> {
                 _ => unreachable!(),
             }
         })
+    }
+}
+
+#[inline]
+pub(crate) fn step_phasor_32(
+    k_idx: usize,
+    d_phase: f64,
+    step_c: f64,
+    step_s: f64,
+    ph_c: &mut f64,
+    ph_s: &mut f64,
+) {
+    if k_idx & 31 == 0 {
+        let (s_k, c_k) = (k_idx as f64 * d_phase).sin_cos();
+        *ph_c = c_k;
+        *ph_s = s_k;
+    } else {
+        let nc = *ph_c * step_c - *ph_s * step_s;
+        let ns = *ph_s * step_c + *ph_c * step_s;
+        *ph_c = nc;
+        *ph_s = ns;
+    }
+}
+
+pub(crate) fn fill_certified_cos_a_coeffs_generic<
+    T: Real,
+    M: ComplexUnitLogCharFunc<T> + ?Sized,
+>(
+    model: &M,
+    expiry: T,
+    d_eta: f64,
+    a_0: f64,
+    n_terms: usize,
+    out: &mut Vec<T>,
+) {
+    if n_terms == 0 {
+        return;
+    }
+    let d_phase = -d_eta * a_0;
+    let (step_s, step_c) = d_phase.sin_cos();
+    out.push(T::one()); // phi(0) == 1 identically.
+    let mut ph_c = 1.0_f64;
+    let mut ph_s = 0.0_f64;
+    for k_idx in 1..n_terms {
+        step_phasor_32(k_idx, d_phase, step_c, step_s, &mut ph_c, &mut ph_s);
+        let eta_k = k_idx as f64 * d_eta;
+        let phi_k = model.char_func_unit_forward(Complex::from_f64(eta_k, 0.0), expiry);
+        out.push(phi_k.re * ph_c - phi_k.im * ph_s);
     }
 }
 
@@ -452,6 +540,17 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for HestonParams<T> {
         poly9_to_cumulants8(heston_mgf_log_poly9(self, expiry))
     }
 
+    fn primal_log_return_cumulants_8(&self, expiry: f64) -> [f64; 8] {
+        let p0 = HestonParams {
+            v0: self.v0.val(),
+            kappa: self.kappa.val(),
+            theta: self.theta.val(),
+            sigma_v: self.sigma_v.val(),
+            rho: self.rho.val(),
+        };
+        poly9_to_cumulants8(heston_mgf_log_poly9(&p0, expiry))
+    }
+
     fn control_variate_variance(&self, expiry: T) -> T {
         self.average_variance(expiry).max_val(T::from_f64(1e-8))
     }
@@ -492,6 +591,12 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for DoubleHestonParams<T> {
     fn log_return_cumulants_8(&self, expiry: T) -> [T; 8] {
         let c1 = self.factor1.log_return_cumulants_8(expiry);
         let c2 = self.factor2.log_return_cumulants_8(expiry);
+        std::array::from_fn(|i| c1[i] + c2[i])
+    }
+
+    fn primal_log_return_cumulants_8(&self, expiry: f64) -> [f64; 8] {
+        let c1 = self.factor1.primal_log_return_cumulants_8(expiry);
+        let c2 = self.factor2.primal_log_return_cumulants_8(expiry);
         std::array::from_fn(|i| c1[i] + c2[i])
     }
 
@@ -576,6 +681,22 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for BatesParams<T> {
         let comp = (self.mu_j + half_sig_j2).exp() - 1.0;
         let j_poly = jump_mgf_m1.sub(w.scale(comp)).scale(self.lambda * expiry);
         poly9_to_cumulants8(h_poly.add(j_poly))
+    }
+
+    fn primal_log_return_cumulants_8(&self, expiry: f64) -> [f64; 8] {
+        let b0 = BatesParams {
+            heston: HestonParams {
+                v0: self.heston.v0.val(),
+                kappa: self.heston.kappa.val(),
+                theta: self.heston.theta.val(),
+                sigma_v: self.heston.sigma_v.val(),
+                rho: self.heston.rho.val(),
+            },
+            lambda: self.lambda.val(),
+            mu_j: self.mu_j.val(),
+            sigma_j: self.sigma_j.val(),
+        };
+        b0.log_return_cumulants_8(expiry)
     }
 
     fn control_variate_variance(&self, expiry: T) -> T {
@@ -1022,21 +1143,11 @@ fn compute_primal_series_bound_b<T: Real, M: ComplexUnitLogCharFunc<T>>(
     sum * std::f64::consts::FRAC_1_PI
 }
 
-/// Cancellation-free Le Floc'h forward-centered put cosine payoff coefficient `V_k^{Put}(z)`
-/// with smooth Taylor series near `k = 0` and `|z - a| < 1e-8` (triggered cleanly for `|z - a| < 1e-2`).
+/// Cancellation-free `exp(-delta) - 1 + delta`, using a smooth alternating Taylor
+/// polynomial when `|delta| < 1e-2` so AD jets stay smooth across the threshold.
 #[inline]
-fn forward_cos_put_vk<T: Real>(
-    forward: T,
-    z: T,
-    a: f64,
-    inv_width: f64,
-    k_idx: usize,
-    eta_k: f64,
-) -> T {
-    let delta = z - a;
-    let ez = z.exp();
-    // exp(-delta) - 1 + delta, evaluated via smooth alternating series when |delta| < 1e-2.
-    let exp_rem = if delta.val().abs() < 1e-2 {
+fn forward_cos_exp_rem<T: Real>(delta: T) -> T {
+    if delta.val().abs() < 1e-2 {
         let d2 = delta * delta;
         d2 * (T::from_f64(0.5)
             + delta
@@ -1050,29 +1161,7 @@ fn forward_cos_put_vk<T: Real>(
                                             - delta * T::from_f64(1.0 / 5040.0))))))
     } else {
         (-delta).exp() - T::one() + delta
-    };
-
-    if k_idx == 0 {
-        return forward * ez * exp_rem * (2.0 * inv_width);
     }
-
-    let theta = delta * eta_k;
-    let half_theta = theta * 0.5;
-    let sin_half = half_theta.sin();
-    let one_minus_cos = sin_half * sin_half * 2.0;
-
-    let sinc_minus_one = if theta.val().abs() < 1e-2 {
-        let t2 = theta * theta;
-        t2 * (-T::from_f64(1.0 / 6.0)
-            + t2 * (T::from_f64(1.0 / 120.0)
-                + t2 * (-T::from_f64(1.0 / 5040.0) + t2 * T::from_f64(1.0 / 362_880.0))))
-    } else {
-        theta.sin() / theta - T::one()
-    };
-
-    let bracket = exp_rem + one_minus_cos + delta * sinc_minus_one;
-    let scale = 2.0 * inv_width / (1.0 + eta_k * eta_k);
-    forward * ez * bracket * scale
 }
 
 /// Junike-Pankrashkin certified forward-centered COS European option strip pricer.
@@ -1117,12 +1206,17 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
             .fold(fwd_0, f64::max)
             .max(1e-12);
 
-        // Grid selection is primal. Keep its temporary operations off the pricing tape.
-        let (mu1_0, c2_0, moment) = ql_ad::TapeScope::probe(|| {
-            let cumulants = model.log_return_cumulants_8(expiry);
-            let moment = model.central_even_moment(config.moment_order, expiry)?;
-            Ok::<_, ModelsError>((cumulants[0].val(), cumulants[1].val(), moment.val()))
-        })?;
+        // Grid selection is strictly primal: compute cumulants and central even moment once in f64.
+        let cumulants_0 = model.primal_log_return_cumulants_8(expiry_0);
+        let [m4_0, m6_0, m8_0] = bell_central_even_moments_from_cumulants(&cumulants_0);
+        let mu1_0 = cumulants_0[0];
+        let c2_0 = cumulants_0[1];
+        let moment = match config.moment_order {
+            4 => m4_0,
+            6 => m6_0,
+            8 => m8_0,
+            _ => unreachable!(),
+        };
         if !mu1_0.is_finite()
             || !c2_0.is_finite()
             || c2_0 < 0.
@@ -1198,19 +1292,14 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
         }
 
         // Precompute strike-shared cosine expansion coefficients A_k = Re[phi(eta_k) * exp(-i * eta_k * a)].
+        let d_eta = std::f64::consts::PI * inv_width_0;
         let mut a_coeffs = Vec::new();
         a_coeffs.try_reserve_exact(n_terms).map_err(|_| {
             ModelsError::InvalidInput("certified COS coefficient array is too large")
         })?;
-        a_coeffs.push(T::one()); // phi(0) == 1 identically.
-        for k_idx in 1..n_terms {
-            let eta_k = k_idx as f64 * std::f64::consts::PI * inv_width_0;
-            let phi_k = model.char_func_unit_forward(Complex::from_f64(eta_k, 0.0), expiry);
-            let angle = -eta_k * a_0;
-            let phase = Complex::from_f64(angle.cos(), angle.sin());
-            a_coeffs.push((phi_k * phase).re);
-        }
+        model.fill_certified_cos_a_coeffs(expiry, d_eta, a_0, n_terms, &mut a_coeffs);
 
+        let two_inv_width = 2.0 * inv_width_0;
         let mut prices = Vec::with_capacity(strikes.len());
         for &strike in strikes {
             let z = log_moneyness(strike, fwd);
@@ -1219,14 +1308,51 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
             } else if z.val() >= b_0 {
                 df_r * (strike - fwd)
             } else {
-                let mut sum =
-                    a_coeffs[0] * forward_cos_put_vk(fwd, z, a_0, inv_width_0, 0, 0.0) * 0.5;
+                let delta = z - a_0;
+                let fwd_ez = fwd * z.exp();
+                let exp_rem = forward_cos_exp_rem(delta);
+                let mut sum = a_coeffs[0] * exp_rem * 0.5;
+                let d_theta = delta * d_eta;
+                let step_tc = d_theta.cos();
+                let step_ts = d_theta.sin();
+                let mut cos_t = T::one();
+                let mut sin_t = T::zero();
                 for (k_idx, &ak) in a_coeffs.iter().enumerate().skip(1) {
-                    let eta_k = k_idx as f64 * std::f64::consts::PI * inv_width_0;
-                    let vk = forward_cos_put_vk(fwd, z, a_0, inv_width_0, k_idx, eta_k);
-                    sum += ak * vk;
+                    let eta_k = k_idx as f64 * d_eta;
+                    let theta = delta * eta_k;
+                    if k_idx == 1 {
+                        cos_t = step_tc;
+                        sin_t = step_ts;
+                    } else if k_idx & 31 == 0 {
+                        cos_t = theta.cos();
+                        sin_t = theta.sin();
+                    } else {
+                        let nc = cos_t * step_tc - sin_t * step_ts;
+                        let ns = sin_t * step_tc + cos_t * step_ts;
+                        cos_t = nc;
+                        sin_t = ns;
+                    }
+                    let bracket = if theta.val().abs() < 1e-2 {
+                        let sin_half = (theta * 0.5).sin();
+                        let one_minus_cos = sin_half * sin_half * 2.0;
+                        let t2 = theta * theta;
+                        let sinc_minus_one = t2
+                            * (-T::from_f64(1.0 / 6.0)
+                                + t2 * (T::from_f64(1.0 / 120.0)
+                                    + t2 * (-T::from_f64(1.0 / 5040.0)
+                                        + t2 * T::from_f64(1.0 / 362_880.0))));
+                        exp_rem + one_minus_cos + delta * sinc_minus_one
+                    } else {
+                        let one_minus_cos = if cos_t.val() > 0.0 {
+                            (sin_t * sin_t) / (T::one() + cos_t)
+                        } else {
+                            T::one() - cos_t
+                        };
+                        exp_rem + one_minus_cos + (sin_t / eta_k - delta)
+                    };
+                    sum += ak * bracket / (1.0 + eta_k * eta_k);
                 }
-                df_r * sum
+                df_r * fwd_ez * sum * two_inv_width
             };
             let price = if is_call {
                 put + df_r * (fwd - strike)

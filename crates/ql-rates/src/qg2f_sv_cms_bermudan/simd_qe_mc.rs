@@ -3,6 +3,7 @@
 
 use super::adi_and_lsmc::{
     Qg2fSvBermudanSteepenerSpec, Qg2fSvBermudanSwaptionSpec, Qg2fSvCmsSpreadSpec, build_time_grid,
+    map_events_to_grid,
 };
 use super::{DualCurveSwapLegs, Qg2fSvError, Qg2fSvModel, checked_df};
 use nalgebra::{DMatrix, DVector};
@@ -64,6 +65,7 @@ impl Qg2fSvMcConfig {
             || self.steps_per_year == 0
             || self.min_steps == 0
             || self.max_work_steps == 0
+            || (self.ab_outer_paths == 1 && self.ab_inner_paths > 0)
         {
             return Err(Qg2fSvError::InvalidParameter("invalid Qg2fSvMcConfig"));
         }
@@ -1037,6 +1039,80 @@ pub fn price_qg2f_sv_cms_spread_qe_mc<
     })
 }
 
+/// Pass-1 LSMC continuation policy trainer for Bermudan swaptions shared across QE-MC and SIMD AAD.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn train_bermudan_lsmc_policies(
+    spec: &Qg2fSvBermudanSwaptionSpec<f64>,
+    mp: &SimdModelPrefix<F64x8>,
+    steps: &[SimdStepCoeff<F64x8>],
+    ex_at_step: &[Option<usize>],
+    p0_ex: &[f64],
+    swap_legs: &[SimdSwapLegs<F64x8>],
+    n_train: usize,
+    seed: u64,
+) -> Result<Vec<Option<LsmcPolicy2F>>, Qg2fSvError> {
+    let n_ex = spec.exercises.len();
+    let mut policies: Vec<Option<LsmcPolicy2F>> = vec![None; n_ex];
+    if n_ex <= 1 {
+        return Ok(policies);
+    }
+    let omega = if spec.is_payer { 1.0 } else { -1.0 };
+    let mut x1s = vec![vec![0.0; n_train]; n_ex];
+    let mut x2s = vec![vec![0.0; n_train]; n_ex];
+    let mut vs = vec![vec![0.0; n_train]; n_ex];
+    let mut dfs = vec![vec![0.0; n_train]; n_ex];
+    let mut pays = vec![vec![0.0; n_train]; n_ex];
+
+    let rng_train = PhiloxRng::new(seed);
+    for b in 0..(n_train / 8) {
+        let mut st = SimdState6::initial(mp.v0);
+        for (step, sc) in steps.iter().enumerate() {
+            let (zv, z1, z2) = batch_antithetic_normals(&rng_train, b, step as u32);
+            qe_step_6state_simd(mp, sc, zv, z1, z2, &mut st);
+            if let Some(ei) = ex_at_step[step + 1] {
+                let df = F64x8::splat(p0_ex[ei]) * (-st.int_x).exp();
+                let (fl, ann) = swap_legs[ei].floating_and_annuity(&st);
+                let imm = F64x8::splat(spec.notional)
+                    * (F64x8::splat(omega) * (fl - F64x8::splat(spec.exercises[ei].strike) * ann))
+                        .simd_max(F64x8::splat(0.0));
+                let x1_a = st.x1.to_array();
+                let x2_a = st.x2.to_array();
+                let v_a = st.v.to_array();
+                let df_a = df.to_array();
+                let im_a = imm.to_array();
+                for lane in 0..8 {
+                    let p = 8 * b + lane;
+                    x1s[ei][p] = x1_a[lane];
+                    x2s[ei][p] = x2_a[lane];
+                    vs[ei][p] = v_a[lane];
+                    dfs[ei][p] = df_a[lane];
+                    pays[ei][p] = im_a[lane];
+                }
+            }
+        }
+    }
+
+    let mut cf_disc: Vec<f64> = (0..n_train)
+        .map(|p| dfs[n_ex - 1][p] * pays[n_ex - 1][p])
+        .collect();
+    for ei in (0..n_ex - 1).rev() {
+        let itm: Vec<usize> = (0..n_train).filter(|&p| pays[ei][p] > 0.0).collect();
+        if !itm.is_empty() {
+            let targets: Vec<f64> = (0..n_train).map(|p| cf_disc[p] / dfs[ei][p]).collect();
+            let pol = LsmcPolicy2F::fit(&x1s[ei], &x2s[ei], &vs[ei], None, &targets, &itm)
+                .ok_or_else(|| Qg2fSvError::NumericalFailure("LSMC regression failed".into()))?;
+            for &p in &itm {
+                let cont = pol.eval(x1s[ei][p], x2s[ei][p], vs[ei][p], 0.0);
+                if pays[ei][p] >= cont {
+                    cf_disc[p] = dfs[ei][p] * pays[ei][p];
+                }
+            }
+            policies[ei] = Some(pol);
+        }
+    }
+    Ok(policies)
+}
+
 /// Evaluates 2-pass out-of-sample LSMC + Andersen-Broadie martingale dual upper bound
 /// for a 2F+SV co-terminal or mid-curve Bermudan swaption using 6-state 8-lane SIMD smooth-QE MC.
 pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
@@ -1054,7 +1130,8 @@ pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
 
     let n_ex = spec.exercises.len();
     let horizon = spec.exercises[n_ex - 1].exercise_time;
-    let mut mandatory: Vec<f64> = spec.exercises.iter().map(|e| e.exercise_time).collect();
+    let ex_times: Vec<f64> = spec.exercises.iter().map(|e| e.exercise_time).collect();
+    let mut mandatory = ex_times.clone();
     for p in &model.pillars {
         if p.time < horizon {
             mandatory.push(p.time);
@@ -1063,22 +1140,11 @@ pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
     let time_grid = build_time_grid(horizon, &mandatory, cfg.steps_per_year, cfg.min_steps);
     let (n_train, n_eval, ab_out, ab_in) = cfg.validate(time_grid.len() - 1, n_ex)?;
 
-    let mut ex_step_idx = Vec::with_capacity(n_ex);
-    let mut ex_at_step: Vec<Option<usize>> = vec![None; time_grid.len()];
-    for (ei, ex) in spec.exercises.iter().enumerate() {
-        let g = time_grid
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                (*a - ex.exercise_time)
-                    .abs()
-                    .total_cmp(&(*b - ex.exercise_time).abs())
-            })
-            .map(|(idx, _)| idx)
-            .unwrap();
-        ex_step_idx.push(g);
-        ex_at_step[g] = Some(ei);
-    }
+    let (ex_step_idx, ex_at_step) = map_events_to_grid(
+        &time_grid,
+        &ex_times,
+        "Bermudan exercise times collide or fall off the MC time grid",
+    )?;
 
     let p0_ex: Vec<f64> = spec
         .exercises
@@ -1106,65 +1172,16 @@ pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
     let omega = if spec.is_payer { 1.0 } else { -1.0 };
 
     // Pass 1: Train LSMC continuation policies on `n_train` antithetic SIMD paths.
-    let mut policies: Vec<Option<LsmcPolicy2F>> = vec![None; n_ex];
-    if n_ex > 1 {
-        let mut x1s = vec![vec![0.0; n_train]; n_ex];
-        let mut x2s = vec![vec![0.0; n_train]; n_ex];
-        let mut vs = vec![vec![0.0; n_train]; n_ex];
-        let mut dfs = vec![vec![0.0; n_train]; n_ex];
-        let mut pays = vec![vec![0.0; n_train]; n_ex];
-
-        let rng_train = PhiloxRng::new(cfg.seed);
-        for b in 0..(n_train / 8) {
-            let mut st = SimdState6::initial(mp.v0);
-            for (step, sc) in steps.iter().enumerate() {
-                let (zv, z1, z2) = batch_antithetic_normals(&rng_train, b, step as u32);
-                qe_step_6state_simd(&mp, sc, zv, z1, z2, &mut st);
-                if let Some(ei) = ex_at_step[step + 1] {
-                    let df = F64x8::splat(p0_ex[ei]) * (-st.int_x).exp();
-                    let (fl, ann) = swap_legs[ei].floating_and_annuity(&st);
-                    let imm = F64x8::splat(spec.notional)
-                        * (F64x8::splat(omega)
-                            * (fl - F64x8::splat(spec.exercises[ei].strike) * ann))
-                            .simd_max(F64x8::splat(0.0));
-                    let x1_a = st.x1.to_array();
-                    let x2_a = st.x2.to_array();
-                    let v_a = st.v.to_array();
-                    let df_a = df.to_array();
-                    let im_a = imm.to_array();
-                    for lane in 0..8 {
-                        let p = 8 * b + lane;
-                        x1s[ei][p] = x1_a[lane];
-                        x2s[ei][p] = x2_a[lane];
-                        vs[ei][p] = v_a[lane];
-                        dfs[ei][p] = df_a[lane];
-                        pays[ei][p] = im_a[lane];
-                    }
-                }
-            }
-        }
-
-        let mut cf_disc: Vec<f64> = (0..n_train)
-            .map(|p| dfs[n_ex - 1][p] * pays[n_ex - 1][p])
-            .collect();
-        for ei in (0..n_ex - 1).rev() {
-            let itm: Vec<usize> = (0..n_train).filter(|&p| pays[ei][p] > 0.0).collect();
-            if !itm.is_empty() {
-                let targets: Vec<f64> = (0..n_train).map(|p| cf_disc[p] / dfs[ei][p]).collect();
-                let pol = LsmcPolicy2F::fit(&x1s[ei], &x2s[ei], &vs[ei], None, &targets, &itm)
-                    .ok_or_else(|| {
-                        Qg2fSvError::NumericalFailure("LSMC regression failed".into())
-                    })?;
-                for &p in &itm {
-                    let cont = pol.eval(x1s[ei][p], x2s[ei][p], vs[ei][p], 0.0);
-                    if pays[ei][p] >= cont {
-                        cf_disc[p] = dfs[ei][p] * pays[ei][p];
-                    }
-                }
-                policies[ei] = Some(pol);
-            }
-        }
-    }
+    let policies = train_bermudan_lsmc_policies(
+        spec,
+        &mp,
+        &steps,
+        &ex_at_step,
+        &p0_ex,
+        &swap_legs,
+        n_train,
+        cfg.seed,
+    )?;
 
     // Pass 2: Out-of-sample evaluation on independent fresh paths for unbiased LSMC lower bound.
     let rng_eval = PhiloxRng::new(cfg.seed ^ 0x9E37_79B9_7F4A_7C15);
@@ -1387,7 +1404,7 @@ pub fn price_qg2f_sv_bermudan_swaption_qe_mc<
 }
 
 /// Precomputed steepener coupon simulation data in `S: SimdScalar`.
-struct SimdSteepenerCouponData<S: SimdScalar> {
+pub(super) struct SimdSteepenerCouponData<S: SimdScalar> {
     p0_tp: f64,
     gp1: S,
     gp2: S,
@@ -1405,143 +1422,110 @@ struct SimdSteepenerCouponData<S: SimdScalar> {
     fixed_rate: f64,
 }
 
-/// Prices a Bermudan Callable CMS Steepener (with optional snowball/memory feature) via
-/// 6-state 8-lane SIMD smooth-QE MC, 2-pass out-of-sample LSMC, and Andersen-Broadie dual.
-pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
-    D: YieldTermStructure<f64> + ?Sized,
-    F: YieldTermStructure<f64> + ?Sized,
->(
-    model: &Qg2fSvModel<f64>,
-    discount_curve: &D,
-    forward_curve: &F,
-    spec: &Qg2fSvBermudanSteepenerSpec<f64>,
-    cfg: &Qg2fSvMcConfig,
-) -> Result<Qg2fSvSteepenerMcReport, Qg2fSvError> {
-    model.validate()?;
-    spec.validate()?;
+impl SimdSteepenerCouponData<F64x8> {
+    pub(super) fn build_all<
+        D: YieldTermStructure<f64> + ?Sized,
+        F: YieldTermStructure<f64> + ?Sized,
+    >(
+        model: &Qg2fSvModel<f64>,
+        discount_curve: &D,
+        forward_curve: &F,
+        spec: &Qg2fSvBermudanSteepenerSpec<f64>,
+        p0_tf_all: &[f64],
+        p0_tp_all: &[f64],
+    ) -> Result<Vec<Self>, Qg2fSvError> {
+        let omega = if spec.is_receiver_of_steepener {
+            1.0
+        } else {
+            -1.0
+        };
+        let mut cpn_data = Vec::with_capacity(spec.coupons.len());
+        for (ci, c) in spec.coupons.iter().enumerate() {
+            let [gp1, gp2] = model.g_factors(c.fixing_time, c.payment_time);
+            cpn_data.push(Self {
+                p0_tp: p0_tp_all[ci],
+                gp1: F64x8::splat(gp1),
+                gp2: F64x8::splat(gp2),
+                gp1_sq_h: F64x8::splat(0.5 * gp1 * gp1),
+                gp12: F64x8::splat(gp1 * gp2),
+                gp2_sq_h: F64x8::splat(0.5 * gp2 * gp2),
+                swap1: SimdSwapLegs::build(
+                    F64x8::splat(model.kappa_1),
+                    F64x8::splat(model.kappa_2),
+                    discount_curve,
+                    forward_curve,
+                    c.fixing_time,
+                    p0_tf_all[ci],
+                    &c.swap_times_1,
+                )?,
+                swap2: SimdSwapLegs::build(
+                    F64x8::splat(model.kappa_1),
+                    F64x8::splat(model.kappa_2),
+                    discount_curve,
+                    forward_curve,
+                    c.fixing_time,
+                    p0_tf_all[ci],
+                    &c.swap_times_2,
+                )?,
+                scale_omega: spec.notional * c.accrual_factor * omega,
+                gearing_1: c.gearing_1,
+                gearing_2: c.gearing_2,
+                margin: c.margin,
+                floor: c.floor,
+                cap: c.cap,
+                fixed_rate: c.fixed_rate,
+            });
+        }
+        Ok(cpn_data)
+    }
 
+    #[inline]
+    fn eval(
+        &self,
+        st: &SimdState6<F64x8>,
+        memory_weight: f64,
+        c_run: &mut F64x8,
+    ) -> (F64x8, F64x8) {
+        let arg_pay = -(st.int_x
+            + self.gp1 * st.x1
+            + self.gp2 * st.x2
+            + self.gp1_sq_h * st.y11
+            + self.gp12 * st.y12
+            + self.gp2_sq_h * st.y22);
+        let df_pay = F64x8::splat(self.p0_tp) * arg_pay.exp();
+        let r1 = self.swap1.swap_rate(st);
+        let r2 = self.swap2.swap_rate(st);
+        let raw = F64x8::splat(memory_weight) * *c_run + F64x8::splat(self.gearing_1) * r1
+            - F64x8::splat(self.gearing_2) * r2
+            + F64x8::splat(self.margin);
+        let collared = raw
+            .simd_max(F64x8::splat(self.floor))
+            .simd_min(F64x8::splat(self.cap));
+        *c_run = collared;
+        let cf_pv =
+            F64x8::splat(self.scale_omega) * (collared - F64x8::splat(self.fixed_rate)) * df_pay;
+        (cf_pv, df_pay)
+    }
+}
+
+/// Pass-1 LSMC immediate & continuation policy trainer for Bermudan callable CMS steepeners
+/// shared across QE-MC and SIMD AAD.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn train_steepener_lsmc_policies(
+    spec: &Qg2fSvBermudanSteepenerSpec<f64>,
+    mp: &SimdModelPrefix<F64x8>,
+    steps: &[SimdStepCoeff<F64x8>],
+    cpn_at_step: &[Option<usize>],
+    call_of_cpn: &[Option<usize>],
+    p0_call: &[f64],
+    cpn_data: &[SimdSteepenerCouponData<F64x8>],
+    n_train: usize,
+    seed: u64,
+) -> Result<(Vec<LsmcPolicy2F>, Vec<Option<LsmcPolicy2F>>), Qg2fSvError> {
     let n_cpn = spec.coupons.len();
     let n_calls = spec.call_indices.len();
-    let horizon = spec.coupons[n_cpn - 1].fixing_time;
-    let mut mandatory: Vec<f64> = spec.coupons.iter().map(|c| c.fixing_time).collect();
-    for p in &model.pillars {
-        if p.time < horizon {
-            mandatory.push(p.time);
-        }
-    }
-    let time_grid = build_time_grid(horizon, &mandatory, cfg.steps_per_year, cfg.min_steps);
-    let (n_train, n_eval, ab_out, ab_in) = cfg.validate(time_grid.len() - 1, n_calls)?;
-
-    let mut cpn_step_idx = Vec::with_capacity(n_cpn);
-    let mut cpn_at_step: Vec<Option<usize>> = vec![None; time_grid.len()];
-    for (ci, c) in spec.coupons.iter().enumerate() {
-        let g = time_grid
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                (*a - c.fixing_time)
-                    .abs()
-                    .total_cmp(&(*b - c.fixing_time).abs())
-            })
-            .map(|(idx, _)| idx)
-            .unwrap();
-        cpn_step_idx.push(g);
-        cpn_at_step[g] = Some(ci);
-    }
-    let mut call_of_cpn: Vec<Option<usize>> = vec![None; n_cpn];
-    for (l, &ci) in spec.call_indices.iter().enumerate() {
-        call_of_cpn[ci] = Some(l);
-    }
-
-    let omega = if spec.is_receiver_of_steepener {
-        1.0
-    } else {
-        -1.0
-    };
     let has_mem = spec.memory_weight > 0.0;
-    let p0_cpn_pay: Vec<f64> = spec
-        .coupons
-        .iter()
-        .map(|c| checked_df(discount_curve, c.payment_time, "steepener payment df"))
-        .collect::<Result<_, _>>()?;
-    let p0_call: Vec<f64> = spec
-        .call_indices
-        .iter()
-        .map(|&ci| {
-            checked_df(
-                discount_curve,
-                spec.coupons[ci].fixing_time,
-                "steepener call df",
-            )
-        })
-        .collect::<Result<_, _>>()?;
 
-    let mut cpn_data = Vec::with_capacity(n_cpn);
-    for (ci, c) in spec.coupons.iter().enumerate() {
-        let p0_tf = checked_df(discount_curve, c.fixing_time, "steepener fixing df")?;
-        let [gp1, gp2] = model.g_factors(c.fixing_time, c.payment_time);
-        cpn_data.push(SimdSteepenerCouponData {
-            p0_tp: p0_cpn_pay[ci],
-            gp1: F64x8::splat(gp1),
-            gp2: F64x8::splat(gp2),
-            gp1_sq_h: F64x8::splat(0.5 * gp1 * gp1),
-            gp12: F64x8::splat(gp1 * gp2),
-            gp2_sq_h: F64x8::splat(0.5 * gp2 * gp2),
-            swap1: SimdSwapLegs::build(
-                F64x8::splat(model.kappa_1),
-                F64x8::splat(model.kappa_2),
-                discount_curve,
-                forward_curve,
-                c.fixing_time,
-                p0_tf,
-                &c.swap_times_1,
-            )?,
-            swap2: SimdSwapLegs::build(
-                F64x8::splat(model.kappa_1),
-                F64x8::splat(model.kappa_2),
-                discount_curve,
-                forward_curve,
-                c.fixing_time,
-                p0_tf,
-                &c.swap_times_2,
-            )?,
-            scale_omega: spec.notional * c.accrual_factor * omega,
-            gearing_1: c.gearing_1,
-            gearing_2: c.gearing_2,
-            margin: c.margin,
-            floor: c.floor,
-            cap: c.cap,
-            fixed_rate: c.fixed_rate,
-        });
-    }
-
-    let (mp, steps) = build_primal_prefix_and_steps(model, &time_grid);
-
-    let eval_coupon_simd =
-        |ci: usize, st: &SimdState6<F64x8>, c_run: &mut F64x8| -> (F64x8, F64x8) {
-            let cd = &cpn_data[ci];
-            let arg_pay = -(st.int_x
-                + cd.gp1 * st.x1
-                + cd.gp2 * st.x2
-                + cd.gp1_sq_h * st.y11
-                + cd.gp12 * st.y12
-                + cd.gp2_sq_h * st.y22);
-            let df_pay = F64x8::splat(cd.p0_tp) * arg_pay.exp();
-            let r1 = cd.swap1.swap_rate(st);
-            let r2 = cd.swap2.swap_rate(st);
-            let raw = F64x8::splat(spec.memory_weight) * *c_run + F64x8::splat(cd.gearing_1) * r1
-                - F64x8::splat(cd.gearing_2) * r2
-                + F64x8::splat(cd.margin);
-            let collared = raw
-                .simd_max(F64x8::splat(cd.floor))
-                .simd_min(F64x8::splat(cd.cap));
-            *c_run = collared;
-            let cf_pv =
-                F64x8::splat(cd.scale_omega) * (collared - F64x8::splat(cd.fixed_rate)) * df_pay;
-            (cf_pv, df_pay)
-        };
-
-    // Pass 1: Train LSMC regressions (immediate tail value H_l and continuation C_l) on `n_train`.
     let mut x1s = vec![vec![0.0; n_train]; n_calls];
     let mut x2s = vec![vec![0.0; n_train]; n_calls];
     let mut vs = vec![vec![0.0; n_train]; n_calls];
@@ -1549,14 +1533,14 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
     let mut call_dfs = vec![vec![0.0; n_train]; n_calls];
     let mut tail_z = vec![vec![0.0; n_train]; n_calls];
 
-    let rng_train = PhiloxRng::new(cfg.seed);
+    let rng_train = PhiloxRng::new(seed);
     for b in 0..(n_train / 8) {
         let mut st = SimdState6::initial(mp.v0);
         let mut c_run = F64x8::splat(spec.initial_coupon_rate);
         let mut cf_per_cpn = vec![[0.0; 8]; n_cpn];
         for (step, sc) in steps.iter().enumerate() {
             let (zv, z1, z2) = batch_antithetic_normals(&rng_train, b, step as u32);
-            qe_step_6state_simd(&mp, sc, zv, z1, z2, &mut st);
+            qe_step_6state_simd(mp, sc, zv, z1, z2, &mut st);
             if let Some(ci) = cpn_at_step[step + 1] {
                 if let Some(l) = call_of_cpn[ci] {
                     let df_call = (F64x8::splat(p0_call[l]) * (-st.int_x).exp()).to_array();
@@ -1573,7 +1557,7 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
                         call_dfs[l][p] = df_call[lane];
                     }
                 }
-                let (cf_pv, _) = eval_coupon_simd(ci, &st, &mut c_run);
+                let (cf_pv, _) = cpn_data[ci].eval(&st, spec.memory_weight, &mut c_run);
                 cf_per_cpn[ci] = cf_pv.to_array();
             }
         }
@@ -1638,6 +1622,87 @@ pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
         }
         cont_policies[l] = Some(pol);
     }
+    Ok((imm_policies, cont_policies))
+}
+
+/// Prices a Bermudan Callable CMS Steepener (with optional snowball/memory feature) via
+/// 6-state 8-lane SIMD smooth-QE MC, 2-pass out-of-sample LSMC, and Andersen-Broadie dual.
+pub fn price_qg2f_sv_bermudan_steepener_qe_mc<
+    D: YieldTermStructure<f64> + ?Sized,
+    F: YieldTermStructure<f64> + ?Sized,
+>(
+    model: &Qg2fSvModel<f64>,
+    discount_curve: &D,
+    forward_curve: &F,
+    spec: &Qg2fSvBermudanSteepenerSpec<f64>,
+    cfg: &Qg2fSvMcConfig,
+) -> Result<Qg2fSvSteepenerMcReport, Qg2fSvError> {
+    model.validate()?;
+    spec.validate()?;
+
+    let n_cpn = spec.coupons.len();
+    let n_calls = spec.call_indices.len();
+    let horizon = spec.coupons[n_cpn - 1].fixing_time;
+    let cpn_times: Vec<f64> = spec.coupons.iter().map(|c| c.fixing_time).collect();
+    let mut mandatory = cpn_times.clone();
+    for p in &model.pillars {
+        if p.time < horizon {
+            mandatory.push(p.time);
+        }
+    }
+    let time_grid = build_time_grid(horizon, &mandatory, cfg.steps_per_year, cfg.min_steps);
+    let (n_train, n_eval, ab_out, ab_in) = cfg.validate(time_grid.len() - 1, n_calls)?;
+
+    let (cpn_step_idx, cpn_at_step) = map_events_to_grid(
+        &time_grid,
+        &cpn_times,
+        "steepener coupon fixing_times collide or fall off the MC time grid",
+    )?;
+    let mut call_of_cpn: Vec<Option<usize>> = vec![None; n_cpn];
+    for (l, &ci) in spec.call_indices.iter().enumerate() {
+        call_of_cpn[ci] = Some(l);
+    }
+
+    let p0_tf_all: Vec<f64> = spec
+        .coupons
+        .iter()
+        .map(|c| checked_df(discount_curve, c.fixing_time, "steepener fixing df"))
+        .collect::<Result<_, _>>()?;
+    let p0_cpn_pay: Vec<f64> = spec
+        .coupons
+        .iter()
+        .map(|c| checked_df(discount_curve, c.payment_time, "steepener payment df"))
+        .collect::<Result<_, _>>()?;
+    let p0_call: Vec<f64> = spec.call_indices.iter().map(|&ci| p0_tf_all[ci]).collect();
+
+    let cpn_data = SimdSteepenerCouponData::build_all(
+        model,
+        discount_curve,
+        forward_curve,
+        spec,
+        &p0_tf_all,
+        &p0_cpn_pay,
+    )?;
+
+    let (mp, steps) = build_primal_prefix_and_steps(model, &time_grid);
+    let eval_coupon_simd =
+        |ci: usize, st: &SimdState6<F64x8>, c_run: &mut F64x8| -> (F64x8, F64x8) {
+            cpn_data[ci].eval(st, spec.memory_weight, c_run)
+        };
+
+    // Pass 1: Train LSMC regressions (immediate tail value H_l and continuation C_l) on `n_train`.
+    let (imm_policies, cont_policies) = train_steepener_lsmc_policies(
+        spec,
+        &mp,
+        &steps,
+        &cpn_at_step,
+        &call_of_cpn,
+        &p0_call,
+        &cpn_data,
+        n_train,
+        cfg.seed,
+    )?;
+    let last_l = n_calls - 1;
 
     let policy_exercises = |l: usize, x1: f64, x2: f64, v: f64, cp: f64| -> bool {
         let h_hat = imm_policies[l].eval(x1, x2, v, cp);

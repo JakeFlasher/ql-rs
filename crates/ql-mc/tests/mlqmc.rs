@@ -1,5 +1,7 @@
+#![feature(portable_simd)]
+
 use nalgebra::DMatrix;
-use ql_ad::{Dual, Dual2, Real, SimdTapeScope, TapeScope, TapeVar};
+use ql_ad::{Dual, Dual2, F64x8, Real, SimdTapeScope, TapeScope, TapeVar};
 use ql_instruments::{
     SingleBarrierOptionSpec, TwoAssetExchangeRainbowOptionSpec,
     evaluate_margrabe_exchange_and_stulz_min_max_rainbow_option,
@@ -8,11 +10,11 @@ use ql_instruments::{
 use ql_math::{MvnQmcConfig, PhiloxRng, mvn_rectangle_cdf};
 use ql_mc::{
     GbmLocalVolMlqmcSpec, HestonIntegratedVarRule, HestonMlqmcPayoff, HestonMlqmcSpec,
-    HierarchicalSobolTree, MAX_SOBOL_DIMENSION, MlmcConfig, MlqmcConfig, MlqmcError,
-    MlqmcFixedAllocation, MlqmcGbmScheme, MlqmcLevelEvaluator, MlqmcLocalVol, MlqmcPayoff,
-    MlqmcScrambleMode, SobolFamily, TwoAssetBarrierPayoff, adaptive_mlmc_with_cost,
-    adaptive_mlqmc_with_cost, derive_mlqmc_scramble_seed, estimate_rqmc_variance_rate,
-    try_estimate_gbm_mlqmc_rates, try_estimate_gbm_rqmc_variance_rate,
+    HierarchicalSobolTree, MAX_SOBOL_DIMENSION, MLQMC_MAX_LEVEL_CAP, MLQMC_MAX_REPLICATES,
+    MlmcConfig, MlqmcConfig, MlqmcError, MlqmcFixedAllocation, MlqmcGbmScheme, MlqmcLevelEvaluator,
+    MlqmcLocalVol, MlqmcPayoff, MlqmcScrambleMode, SobolFamily, TwoAssetBarrierPayoff,
+    adaptive_mlmc_with_cost, adaptive_mlqmc_with_cost, derive_mlqmc_scramble_seed,
+    estimate_rqmc_variance_rate, try_estimate_gbm_mlqmc_rates, try_estimate_gbm_rqmc_variance_rate,
     try_evaluate_smooth_qe_step_real, try_price_and_greeks_gbm_mlqmc_simd_aad,
     try_price_and_greeks_heston_mlqmc_simd_aad, try_price_gbm_mlqmc, try_price_gbm_mlqmc_real,
     try_price_heston_mlqmc, try_price_heston_mlqmc_real,
@@ -2209,4 +2211,552 @@ fn continuous_barrier_1d_and_2d_simd_aad_zero_nan_bleed_vs_fd() {
         / (2.0 * er);
     assert!((simd2.deltas[0] - fd_d0).abs() < 1e-3 * (1.0 + fd_d0.abs()));
     assert!((simd2.corr_lower_sensitivities[0] - fd_rho).abs() < 1e-3 * (1.0 + fd_rho.abs()));
+}
+
+fn bs_call_price(s0: f64, k: f64, r: f64, q: f64, sigma: f64, t: f64) -> f64 {
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+    let vol_sqrt_t = sigma * t.sqrt();
+    let d1 = ((s0 / k).ln() + (r - q + 0.5 * sigma * sigma) * t) / vol_sqrt_t;
+    let d2 = d1 - vol_sqrt_t;
+    s0 * df_q * d1.norm_cdf() - k * df_r * d2.norm_cdf()
+}
+
+#[test]
+fn heston_sigma_v_zero_exact_bs_parity_continuity_and_dsigma_v_ad() {
+    let (s0, k_atm, r, q, t) = (100.0, 100.0, 0.04, 0.01, 1.0);
+    let (v0, kappa, theta) = (0.09, 1.5, 0.04);
+    // Exact deterministic integrated variance int_0^T (theta + (v0 - theta) e^{-kappa u}) du.
+    let iv_exact = theta * t + (v0 - theta) * (1.0 - (-kappa * t).exp()) / kappa;
+    let sigma_eff = (iv_exact / t).sqrt();
+    let bs_exact = bs_call_price(s0, k_atm, r, q, sigma_eff, t);
+
+    let cfg = MlqmcConfig {
+        tolerance: 1e-2,
+        max_level: 4,
+        initial_max_level: 2,
+        replicates: 12,
+        initial_log2_points: 6,
+        max_log2_points: 12,
+        seed: 901,
+        ..Default::default()
+    };
+    let payoff_atm = HestonMlqmcPayoff::EuropeanCall { strike: k_atm };
+
+    // 1. Exact BS parity at sigma_v = 0.0 for |rho| = 0.8 and |rho| = 1.0 in both
+    // 1-factor Romano-Touzi and 2-factor pathwise modes.
+    for rho in [-0.8, 0.8, -1.0, 1.0] {
+        for use_pre in [true, false] {
+            let mut spec = HestonMlqmcSpec::new(s0, r, q, t, v0, kappa, theta, 0.0, rho, 8);
+            spec.use_conditional_pre_integration = use_pre;
+            let rep = try_price_heston_mlqmc(&spec, &payoff_atm, &cfg).unwrap();
+            let err = (rep.estimate - bs_exact).abs();
+            let tol = if rho.abs() == 1.0 { 3e-2 } else { 1.5e-2 };
+            assert!(
+                err < tol,
+                "sigma_v=0 BS parity failed (rho={rho}, pre={use_pre}): got {:.6} vs exact {:.6} (err={err:.3e}, se={:.3e})",
+                rep.estimate,
+                bs_exact,
+                rep.standard_error
+            );
+        }
+    }
+
+    // 2. Smooth continuity across the former 1e-15 threshold (no price jump).
+    let alloc = MlqmcFixedAllocation {
+        log2_points_per_level: vec![5, 4],
+        replicates: 8,
+        seed: 902,
+        sobol_family: SobolFamily::JoeKuoD6,
+        direction_seed: 1,
+        scramble_mode: MlqmcScrambleMode::OwenDigitalNet,
+    };
+    let k_otm = 110.0;
+    let eval_sv = |sv: f64, rho: f64| {
+        let spec = HestonMlqmcSpec::new(s0, r, q, t, v0, kappa, theta, sv, rho, 4);
+        try_price_heston_mlqmc_real(
+            &spec,
+            &HestonMlqmcPayoff::EuropeanCall { strike: k_otm },
+            &alloc,
+        )
+        .unwrap()
+    };
+    let p0 = eval_sv(0.0, -0.8);
+    let p_1e15 = eval_sv(1e-15, -0.8);
+    let p_above = eval_sv(1.01e-15, -0.8);
+    assert!(
+        (p0 - p_1e15).abs() < 1e-12 && (p_1e15 - p_above).abs() < 1e-12,
+        "discontinuity across sigma_v = 1e-15: p0={p0:.15} p_1e15={p_1e15:.15} p_above={p_above:.15}"
+    );
+
+    // 3. Exact non-zero dsigma_v AD sensitivity at sigma_v = 0.0 (Dual, TapeVar, TapeVar8) vs forward FD.
+    for rho in [-0.8, 0.8, 1.0] {
+        let eps = 1e-4;
+        let f0 = eval_sv(0.0, rho);
+        let f1 = eval_sv(0.5 * eps, rho);
+        let f2 = eval_sv(eps, rho);
+        let fd_dsv = (4.0 * f1 - f2 - 3.0 * f0) / eps;
+
+        let dual_spec = HestonMlqmcSpec::new(
+            Dual::<1>::from_value(s0),
+            Dual::from_value(r),
+            Dual::from_value(q),
+            Dual::from_value(t),
+            Dual::from_value(v0),
+            Dual::from_value(kappa),
+            Dual::from_value(theta),
+            Dual::variable(0.0, 0),
+            Dual::from_value(rho),
+            4,
+        );
+        let dual_out = try_price_heston_mlqmc_real(
+            &dual_spec,
+            &HestonMlqmcPayoff::EuropeanCall {
+                strike: Dual::from_value(k_otm),
+            },
+            &alloc,
+        )
+        .unwrap();
+
+        let (tape_val, tape_dsv) = {
+            let _g = TapeScope::guard();
+            let sv_t = TapeScope::with_active(|tp| tp.input(0.0));
+            let t_spec = HestonMlqmcSpec::new(
+                TapeVar::from_f64(s0),
+                TapeVar::from_f64(r),
+                TapeVar::from_f64(q),
+                TapeVar::from_f64(t),
+                TapeVar::from_f64(v0),
+                TapeVar::from_f64(kappa),
+                TapeVar::from_f64(theta),
+                sv_t,
+                TapeVar::from_f64(rho),
+                4,
+            );
+            let out = try_price_heston_mlqmc_real(
+                &t_spec,
+                &HestonMlqmcPayoff::EuropeanCall {
+                    strike: TapeVar::from_f64(k_otm),
+                },
+                &alloc,
+            )
+            .unwrap();
+            let grad = TapeScope::gradient_from(out);
+            (out.val(), grad.gradient(sv_t))
+        };
+
+        let simd_rep = try_price_and_greeks_heston_mlqmc_simd_aad(
+            &HestonMlqmcSpec::new(s0, r, q, t, v0, kappa, theta, 0.0, rho, 4),
+            &HestonMlqmcPayoff::EuropeanCall { strike: k_otm },
+            &alloc,
+        )
+        .unwrap();
+
+        assert!((dual_out.val - f0).abs() < 1e-12);
+        assert!((tape_val - f0).abs() < 1e-12);
+        assert!((simd_rep.price - f0).abs() < 1e-11);
+        assert!(
+            fd_dsv.abs() > 1e-2,
+            "expected nontrivial dsigma_v at sigma_v=0, rho={rho}, got {fd_dsv:.6}"
+        );
+        assert!(
+            (dual_out.d[0] - tape_dsv).abs() < 1e-10,
+            "Dual vs TapeVar dsigma_v mismatch (rho={rho}): {:.12} vs {:.12}",
+            dual_out.d[0],
+            tape_dsv
+        );
+        assert!(
+            (simd_rep.dsigma_v - dual_out.d[0]).abs() < 1e-10,
+            "SIMD AAD vs Dual dsigma_v mismatch (rho={rho}): {:.12} vs {:.12}",
+            simd_rep.dsigma_v,
+            dual_out.d[0]
+        );
+        assert!(
+            (dual_out.d[0] - fd_dsv).abs() < 5e-4 * (1.0 + fd_dsv.abs()),
+            "dsigma_v AD vs FD mismatch at sigma_v=0 (rho={rho}): ad={:.8} fd={:.8}",
+            dual_out.d[0],
+            fd_dsv
+        );
+    }
+
+    // 4. Single Smooth-QE step at sigma_v = 0.0 preserves correlated excess return & smooth Dual/Dual2 AD.
+    let step_d2 = try_evaluate_smooth_qe_step_real(
+        Dual2::<1>::from_value(0.04),
+        Dual2::from_value(0.75),
+        Dual2::from_value(0.125),
+        Dual2::from_value(1.5),
+        Dual2::from_value(0.04),
+        Dual2::variable(0.0, 0),
+        Dual2::from_value(-0.8),
+        HestonIntegratedVarRule::ExactMeanSimpson,
+    )
+    .unwrap();
+    assert!(step_d2.next_v.val > 0.0 && (step_d2.next_v.val - 0.04).abs() < 1e-14);
+    assert!(step_d2.excess_log_return.val.abs() > 1e-2);
+    assert!(step_d2.next_v.d1[0].is_finite() && step_d2.next_v.d1[0].abs() > 1e-3);
+    assert!(step_d2.excess_log_return.d1[0].is_finite());
+    assert!(step_d2.excess_log_return.d2[0][0].is_finite());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exact_margrabe_price(
+    s1: f64,
+    s2: f64,
+    q1: f64,
+    q2: f64,
+    v1: f64,
+    v2: f64,
+    rho: f64,
+    t: f64,
+) -> f64 {
+    let f1 = s1 * (-q1 * t).exp();
+    let f2 = s2 * (-q2 * t).exp();
+    let v_sum = v1 + v2;
+    let p1 = v1 / v_sum;
+    let p2 = v2 / v_sum;
+    let sig_m = v_sum * (p1 * p1 + p2 * p2 - 2.0 * rho * p1 * p2).sqrt();
+    let std_dev = sig_m * t.sqrt();
+    let d1 = ((f1 / f2).ln() + 0.5 * std_dev * std_dev) / std_dev;
+    let d2 = d1 - std_dev;
+    f1 * d1.norm_cdf() - f2 * d2.norm_cdf()
+}
+
+#[test]
+fn tiny_vol_margrabe_exchange_parity_and_ad() {
+    let alloc = MlqmcFixedAllocation {
+        log2_points_per_level: vec![4, 3],
+        replicates: 8,
+        seed: 903,
+        sobol_family: SobolFamily::JoeKuoD6,
+        direction_seed: 1,
+        scramble_mode: MlqmcScrambleMode::OwenDigitalNet,
+    };
+    let (r, q0, q1, t, rho) = (0.03, 0.01, 0.01, 1.0, 0.35);
+
+    // 1. vols = [1e-15, 2e-15] and [1e-15, 1e-15] across OTM, ATM, and ITM spots:
+    // never NaN, never negative, and matches exact analytical Margrabe price.
+    for vols in [[1e-15, 2e-15], [1e-15, 1e-15]] {
+        for spots in [[100.0, 105.0], [100.0, 100.0], [105.0, 100.0]] {
+            let exact = exact_margrabe_price(spots[0], spots[1], q0, q1, vols[0], vols[1], rho, t);
+
+            let spec = GbmLocalVolMlqmcSpec {
+                spots: spots.to_vec(),
+                vols: vols.to_vec(),
+                dividends: vec![q0, q1],
+                weights: vec![1.0, 1.0],
+                corr: vec![1.0, rho, rho, 1.0],
+                rate: r,
+                maturity: t,
+                base_steps: 2,
+                scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+                local_vol: MlqmcLocalVol::Constant,
+                pre_integrate: true,
+            };
+            let price =
+                try_price_gbm_mlqmc_real(&spec, &MlqmcPayoff::MargrabeExchange, &alloc).unwrap();
+            assert!(
+                price.is_finite() && price >= 0.0,
+                "tiny-vol Margrabe invalid price={price} for vols={vols:?} spots={spots:?}"
+            );
+            assert!(
+                (price - exact).abs() <= 1e-11 * (1.0 + exact.abs()),
+                "tiny-vol Margrabe parity mismatch (vols={vols:?}, spots={spots:?}): got {price:.15e} vs exact {exact:.15e}"
+            );
+
+            // Forward Dual<2> Deltas stay finite and match 8-lane SIMD AAD.
+            let dual_spec = GbmLocalVolMlqmcSpec {
+                spots: vec![
+                    Dual::<2>::variable(spots[0], 0),
+                    Dual::variable(spots[1], 1),
+                ],
+                vols: vec![Dual::from_value(vols[0]), Dual::from_value(vols[1])],
+                dividends: vec![Dual::from_value(q0), Dual::from_value(q1)],
+                weights: vec![Dual::from_value(1.0), Dual::from_value(1.0)],
+                corr: vec![
+                    Dual::from_value(1.0),
+                    Dual::from_value(rho),
+                    Dual::from_value(rho),
+                    Dual::from_value(1.0),
+                ],
+                rate: Dual::from_value(r),
+                maturity: Dual::from_value(t),
+                base_steps: 2,
+                scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+                local_vol: MlqmcLocalVol::Constant,
+                pre_integrate: true,
+            };
+            let dual = try_price_gbm_mlqmc_real(&dual_spec, &MlqmcPayoff::MargrabeExchange, &alloc)
+                .unwrap();
+            assert!(dual.val.is_finite() && dual.d[0].is_finite() && dual.d[1].is_finite());
+
+            // 8-lane SIMD AAD stays finite and matches primal price & Dual Deltas.
+            let simd = try_price_and_greeks_gbm_mlqmc_simd_aad(
+                &spec,
+                &MlqmcPayoff::MargrabeExchange,
+                &alloc,
+            )
+            .unwrap();
+            assert!((simd.price - price).abs() < 1e-11);
+            assert!(simd.deltas.iter().all(|v| v.is_finite()));
+            assert!(simd.vegas.iter().all(|v| v.is_finite()));
+            assert!(simd.corr_lower_sensitivities[0].is_finite());
+            if spots[0] != spots[1] {
+                let expected_d0 = if spots[0] > spots[1] {
+                    (-q0 * t).exp()
+                } else {
+                    0.0
+                };
+                let expected_d1 = if spots[0] > spots[1] {
+                    -(-q1 * t).exp()
+                } else {
+                    0.0
+                };
+                assert!(
+                    (dual.d[0] - expected_d0).abs() < 1e-10
+                        && (dual.d[1] - expected_d1).abs() < 1e-10,
+                    "Dual OTM/ITM Delta mismatch (vols={vols:?}, spots={spots:?}): got {:?} vs [{expected_d0}, {expected_d1}]",
+                    dual.d
+                );
+                assert!(
+                    (simd.deltas[0] - dual.d[0]).abs() < 1e-10
+                        && (simd.deltas[1] - dual.d[1]).abs() < 1e-10,
+                    "SIMD vs Dual Delta mismatch (vols={vols:?}, spots={spots:?}): simd={:?} dual={:?}",
+                    simd.deltas,
+                    dual.d
+                );
+            } else {
+                // At exact ATM with dc ~ 1e-15, chain-rule d(Phi)/d(zeta) has O(eps_mach / dc) ~ O(1e-2) conditioning,
+                // yet remains strictly finite with zero NaN and sensible sign/bounds.
+                assert!(simd.deltas[0] > 0.0 && simd.deltas[0] < 1.0);
+                assert!(simd.deltas[1] < 0.0 && simd.deltas[1] > -1.0);
+                assert!((simd.deltas[0] - dual.d[0]).abs() < 5e-2);
+                assert!((simd.deltas[1] - dual.d[1]).abs() < 5e-2);
+            }
+
+            // CEV local-vol path also uses scaled (g0, g1) without NaN or negative prices.
+            let mut lv_spec = spec.clone();
+            lv_spec.local_vol = MlqmcLocalVol::Cev {
+                beta: 0.85,
+                floor_ratio: 0.05,
+            };
+            let lv_price =
+                try_price_gbm_mlqmc_real(&lv_spec, &MlqmcPayoff::MargrabeExchange, &alloc).unwrap();
+            assert!(lv_price.is_finite() && lv_price >= 0.0);
+        }
+    }
+
+    // 2. Subnormal/ultra-tiny vols triggering the dc < 1e-20 smooth deterministic guard.
+    for vols in [[1e-25, 2e-25], [1e-25, 1e-25]] {
+        for spots in [[100.0, 105.0], [100.0, 100.0], [105.0, 100.0]] {
+            let spec = GbmLocalVolMlqmcSpec {
+                spots: spots.to_vec(),
+                vols: vols.to_vec(),
+                dividends: vec![q0, q1],
+                weights: vec![1.0, 1.0],
+                corr: vec![1.0, rho, rho, 1.0],
+                rate: r,
+                maturity: t,
+                base_steps: 2,
+                scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+                local_vol: MlqmcLocalVol::Constant,
+                pre_integrate: true,
+            };
+            let expected = (spots[0] * (-q0 * t).exp() - spots[1] * (-q1 * t).exp()).max(0.0);
+            let simd = try_price_and_greeks_gbm_mlqmc_simd_aad(
+                &spec,
+                &MlqmcPayoff::MargrabeExchange,
+                &alloc,
+            )
+            .unwrap();
+            assert!(simd.price.is_finite() && (simd.price - expected).abs() < 1e-12);
+            assert!(simd.deltas.iter().all(|v| v.is_finite()));
+            assert!(simd.vegas.iter().all(|v| v.is_finite()));
+        }
+    }
+}
+
+#[test]
+fn mlqmc_max_replicates_dim_zero_batch8_and_rate_contracts() {
+    // 1. MLQMC_MAX_REPLICATES upper cap across MlqmcConfig, MlqmcFixedAllocation, and estimate_rqmc_variance_rate.
+    assert!(
+        (MlqmcConfig {
+            replicates: MLQMC_MAX_REPLICATES,
+            ..Default::default()
+        })
+        .validate()
+        .is_ok()
+    );
+    assert!(matches!(
+        (MlqmcConfig {
+            replicates: MLQMC_MAX_REPLICATES + 1,
+            ..Default::default()
+        })
+        .validate(),
+        Err(MlqmcError::InvalidInput(_))
+    ));
+
+    let valid_alloc = MlqmcFixedAllocation {
+        log2_points_per_level: vec![2],
+        replicates: MLQMC_MAX_REPLICATES,
+        seed: 1,
+        sobol_family: SobolFamily::JoeKuoD6,
+        direction_seed: 1,
+        scramble_mode: MlqmcScrambleMode::OwenDigitalNet,
+    };
+    assert!(valid_alloc.validate().is_ok());
+    let over_alloc = MlqmcFixedAllocation {
+        replicates: MLQMC_MAX_REPLICATES + 1,
+        ..valid_alloc
+    };
+    assert!(matches!(
+        over_alloc.validate(),
+        Err(MlqmcError::InvalidInput(_))
+    ));
+
+    struct DummyEval;
+    impl MlqmcLevelEvaluator for DummyEval {
+        fn eval_range(
+            &mut self,
+            _level: usize,
+            _replicate: usize,
+            _scramble_seed: u32,
+            _start_ordinal: u32,
+            count: u32,
+        ) -> Result<(f64, f64), MlqmcError> {
+            Ok((0.0, count as f64))
+        }
+    }
+    let mut dummy = DummyEval;
+    assert!(matches!(
+        estimate_rqmc_variance_rate(0, 2, 3, MLQMC_MAX_REPLICATES + 1, 1, &mut dummy),
+        Err(MlqmcError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        estimate_rqmc_variance_rate(MLQMC_MAX_LEVEL_CAP + 1, 2, 3, 8, 1, &mut dummy),
+        Err(MlqmcError::InvalidInput(_))
+    ));
+
+    // 2. correlation_matrix_from_lower(0, &[]) returns InvalidInput (not DimensionMismatch 0 vs 0).
+    assert!(matches!(
+        GbmLocalVolMlqmcSpec::<f64>::correlation_matrix_from_lower(0, &[]),
+        Err(MlqmcError::InvalidInput(_))
+    ));
+    assert_eq!(
+        GbmLocalVolMlqmcSpec::<f64>::correlation_matrix_from_lower(1, &[]).unwrap(),
+        vec![1.0]
+    );
+
+    // 3. sample_increments_batch8 reports accurate context/lengths when only level0_out mismatches.
+    let mut tree = HierarchicalSobolTree::try_new(
+        2,
+        1,
+        1,
+        1.0,
+        SobolFamily::JoeKuoD6,
+        1,
+        7,
+        MlqmcScrambleMode::OwenDigitalNet,
+    )
+    .unwrap();
+    let mut fine_out = vec![F64x8::splat(0.0); 4];
+    let mut coarse_out = vec![F64x8::splat(0.0); 2];
+    let mut bad_level0 = vec![F64x8::splat(0.0); 3];
+    let err = tree
+        .sample_increments_batch8(0, 8, &mut fine_out, Some(&mut coarse_out), &mut bad_level0)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        MlqmcError::DimensionMismatch {
+            expected: 2,
+            actual: 3,
+            context: "SIMD batch level0_out",
+        }
+    );
+
+    // 4. Upfront check_dimension in prepare_gbm_market_generic catches oversized d * base_steps.
+    let oversized = GbmLocalVolMlqmcSpec {
+        spots: vec![100.0; 100],
+        vols: vec![0.2; 100],
+        dividends: vec![0.0; 100],
+        weights: vec![0.01; 100],
+        corr: Vec::new(),
+        rate: 0.05,
+        maturity: 1.0,
+        base_steps: 250,
+        scheme: MlqmcGbmScheme::AntitheticLogMilstein,
+        local_vol: MlqmcLocalVol::Constant,
+        pre_integrate: true,
+    };
+    assert!(matches!(
+        try_price_gbm_mlqmc(
+            &oversized,
+            &MlqmcPayoff::BasketCall { strike: 100.0 },
+            &MlqmcConfig::default(),
+        ),
+        Err(MlqmcError::DimensionExceeded {
+            required: 25_000,
+            max: MAX_SOBOL_DIMENSION
+        })
+    ));
+
+    // 5. try_estimate_gbm_mlqmc_rates rejects non-finite payoffs instead of returning NaN/Inf.
+    let overflow_spec = GbmLocalVolMlqmcSpec::single_asset(
+        1e305,
+        0.2,
+        -20.0,
+        0.0,
+        1.0,
+        2,
+        MlqmcGbmScheme::AntitheticLogMilstein,
+    );
+    let rate_cfg = MlqmcConfig {
+        replicates: 8,
+        seed: 19,
+        ..Default::default()
+    };
+    assert!(matches!(
+        try_estimate_gbm_mlqmc_rates(
+            &overflow_spec,
+            &MlqmcPayoff::EuropeanCall { strike: 1.0 },
+            1,
+            3,
+            &rate_cfg,
+        ),
+        Err(MlqmcError::Numerical(_))
+    ));
+
+    // 6. QuantLibBurley mode runs cleanly without allocating unused Owen direction tables.
+    let burley_alloc = MlqmcFixedAllocation {
+        log2_points_per_level: vec![4, 3],
+        replicates: 8,
+        seed: 77,
+        sobol_family: SobolFamily::JoeKuoD6,
+        direction_seed: 1,
+        scramble_mode: MlqmcScrambleMode::QuantLibBurley,
+    };
+    let gbm_s = GbmLocalVolMlqmcSpec::single_asset(
+        100.0,
+        0.2,
+        0.0,
+        0.05,
+        1.0,
+        2,
+        MlqmcGbmScheme::AntitheticLogMilstein,
+    );
+    let gbm_b = try_price_and_greeks_gbm_mlqmc_simd_aad(
+        &gbm_s,
+        &MlqmcPayoff::EuropeanCall { strike: 100.0 },
+        &burley_alloc,
+    )
+    .unwrap();
+    assert!(gbm_b.price.is_finite() && gbm_b.price > 0.0);
+
+    let heston_s = HestonMlqmcSpec::new(100.0, 0.04, 0.01, 1.0, 0.04, 1.8, 0.04, 0.5, -0.6, 2);
+    let heston_b = try_price_and_greeks_heston_mlqmc_simd_aad(
+        &heston_s,
+        &HestonMlqmcPayoff::EuropeanCall { strike: 100.0 },
+        &burley_alloc,
+    )
+    .unwrap();
+    assert!(heston_b.price.is_finite() && heston_b.price > 0.0);
 }

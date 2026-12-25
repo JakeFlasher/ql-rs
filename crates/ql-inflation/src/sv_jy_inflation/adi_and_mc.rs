@@ -6,7 +6,7 @@ use super::{
     SvJyComplex, SvJyFourierConfig, SvJyInflationError, SvJyModel, SvJyResult, SvJyRiccatiConfig,
     all_finite, ensure, integrate_sv_jy_riccati_window, nonneg_finite, pos_finite,
 };
-use ql_ad::{Dual2, Real, TapeScope, try_ift_lift_1d};
+use ql_ad::{Real, TapeScope, try_ift_lift_1d};
 use ql_math::{brent_solve, solve_tridiagonal};
 
 pub use super::mc_lsmc::*;
@@ -230,29 +230,20 @@ fn fd2_central_weights(nodes: &[f64], i: usize) -> (f64, f64, f64) {
 }
 
 /// Build 1D convection-diffusion-reaction stencil `(c_prev, c_curr, c_next)` at index `i`
-/// with Péclet-safe upwind fallback so `(I - theta dt A)` is always an M-matrix.
+/// with Péclet-safe upwind fallback and homogeneous Neumann outflow clamping on outward
+/// boundary drift so `(I - theta dt A)` is unconditionally an M-matrix.
 #[inline]
-fn stencil_1d<T: Real>(
-    nodes: &[f64],
-    i: usize,
-    drift: T,
-    diff: T,
-    reaction: T,
-    zero_gamma_bc: bool,
-) -> (T, T, T) {
+fn stencil_1d<T: Real>(nodes: &[f64], i: usize, drift: T, diff: T, reaction: T) -> (T, T, T) {
     let n = nodes.len();
     if i == 0 {
         let hp = nodes[1] - nodes[0];
-        if zero_gamma_bc {
-            // Zero second derivative d^2u/dx^2 = 0 at boundary; first-order forward diff for drift.
-            return (T::zero(), -drift / hp + reaction, drift / hp);
-        }
-        // Fichera inflow boundary at V = 0 (diff = 0, drift = kappa_v * theta_v >= 0).
-        return (T::zero(), -drift / hp + reaction, drift / hp);
+        let d0 = if drift.val() > 0.0 { drift } else { T::zero() };
+        return (T::zero(), -d0 / hp + reaction, d0 / hp);
     }
     if i == n - 1 {
         let hm = nodes[n - 1] - nodes[n - 2];
-        return (-drift / hm, drift / hm + reaction, T::zero());
+        let dn = if drift.val() < 0.0 { drift } else { T::zero() };
+        return (-dn / hm, dn / hm + reaction, T::zero());
     }
     let hm = nodes[i] - nodes[i - 1];
     let hp = nodes[i + 1] - nodes[i];
@@ -548,15 +539,14 @@ pub fn price_bermudan_zciis_swaption_adi<T: Real>(
                     let drift_z = var_f * (-0.5 * v);
                     let diff_z = var_f * (0.5 * v);
                     for iy in 0..ny {
-                        az[idx(iy, iv)] =
-                            stencil_1d(&z_nodes, iy, drift_z, diff_z, T::zero(), true);
+                        az[idx(iy, iv)] = stencil_1d(&z_nodes, iy, drift_z, diff_z, T::zero());
                     }
                 }
                 for iv in 0..nv {
                     let v = v_nodes[iv];
                     let drift_v = kv_th - kv_tilde * v;
                     let diff_v = xi2 * (0.5 * v);
-                    av[iv] = stencil_1d(&v_nodes, iv, drift_v, diff_v, T::zero(), false);
+                    av[iv] = stencil_1d(&v_nodes, iv, drift_v, diff_v, T::zero());
                 }
 
                 for iv in 0..nv {
@@ -922,7 +912,6 @@ fn eval_3d_operator<T: Real>(axes: &Adi3dAxes, c: &Adi3dCoeffs<T>, src: &[T], ds
             c.drift_v0 + c.drift_v_v * v,
             c.diff_v_v * v,
             T::zero(),
-            false,
         );
         for iy in 0..ny {
             let yv = axes.y[iy];
@@ -935,7 +924,6 @@ fn eval_3d_operator<T: Real>(axes: &Adi3dAxes, c: &Adi3dCoeffs<T>, src: &[T], ds
                     c.drift_x0 + c.drift_x_x * xv,
                     c.diff_x_v * v,
                     T::from_f64(-xv),
-                    true,
                 );
                 let (ym, y0c, yp) = stencil_1d(
                     &axes.y,
@@ -943,7 +931,6 @@ fn eval_3d_operator<T: Real>(axes: &Adi3dAxes, c: &Adi3dCoeffs<T>, src: &[T], ds
                     c.drift_y0 + c.drift_y_x * xv + c.drift_y_y * yv + c.drift_y_v * v,
                     c.diff_y_v * v,
                     T::zero(),
-                    true,
                 );
                 let mut val = (x0c + y0c + v0c) * src[k];
                 if ix > 0 {
@@ -1038,7 +1025,6 @@ fn solve_3d_sweeps<T: Real>(
                     c.drift_x0 + c.drift_x_x * xv,
                     c.diff_x_v * v,
                     T::from_f64(-xv),
-                    true,
                 );
                 let mut ax_b = x0c * base[k];
                 if ix > 0 {
@@ -1084,7 +1070,6 @@ fn solve_3d_sweeps<T: Real>(
                     c.drift_y0 + c.drift_y_x * xv + c.drift_y_y * yv + c.drift_y_v * v,
                     c.diff_y_v * v,
                     T::zero(),
-                    true,
                 );
                 let mut ay_b = y0c * base[k];
                 if iy > 0 {
@@ -1128,7 +1113,6 @@ fn solve_3d_sweeps<T: Real>(
                     c.drift_v0 + c.drift_v_v * v,
                     c.diff_v_v * v,
                     T::zero(),
-                    false,
                 );
                 let mut av_b = v0c * base[k];
                 if iv > 0 {
@@ -1257,7 +1241,9 @@ impl<T: Real> SvJyBermudanYyiisSwaption<T> {
 }
 
 /// Precomputed affine convexity coefficients $(\psi_0^{(j)}(T_k), \psi_V^{(j)}(T_k))$ for
-/// $\mathbb{E}_{T_k}^{\mathbb{Q}_n^{T_j}}[P_r(T_j, T_{j+1})]$ across all exercise dates $T_k$.
+/// $P_n(T_k, T_{j+1})\mathbb{E}_{T_k}^{\mathbb{Q}_n^{T_{j+1}}}[I(T_{j+1})/I(T_j)]
+/// = P_n(T_k, T_j)\frac{P_r(T_k, T_{j+1})}{P_r(T_k, T_j)} e^{\psi_0^{(j)}(T_k) + \psi_V^{(j)}(T_k) V(T_k)}$
+/// across all exercise dates $T_k$.
 pub(crate) fn precompute_yyiis_convexity<T: Real>(
     model: &SvJyModel<T>,
     swaption: &SvJyBermudanYyiisSwaption<T>,
@@ -1274,14 +1260,14 @@ pub(crate) fn precompute_yyiis_convexity<T: Real>(
             if j == k {
                 row.push((T::zero(), T::zero()));
             } else {
-                // Backward from T_j to T_k on interval [0, T_j] with t1 = T_j, t2 = T_{j+1}, t_pay = T_j, w = 1.
+                // Backward from T_j to T_k under Q_n^{T_{j+1}} (t1 = T_j, t2 = T_{j+1}, t_pay = T_{j+1}, w = 1).
                 let res = integrate_sv_jy_riccati_window(
                     model,
                     tk,
                     tj,
                     tj,
                     tj1,
-                    tj,
+                    tj1,
                     SvJyComplex::one(),
                     riccati_cfg,
                 )?;
@@ -1582,6 +1568,31 @@ impl<T: Real> SvJyCallableFlooredLinker<T> {
                     && pos_finite(e.forward_cpi_ratio),
                 SvJyInflationError::InvalidParameters("invalid linker call/put event"),
             )?;
+        }
+        for i in 0..self.events.len() {
+            let ei = &self.events[i];
+            for ej in &self.events[(i + 1)..] {
+                if (ei.time - ej.time).abs() <= 1e-11 {
+                    ensure(
+                        ei.is_call != ej.is_call,
+                        SvJyInflationError::InvalidParameters(
+                            "duplicate linker call/put event at the same exercise time",
+                        ),
+                    )?;
+                    let (call_ev, put_ev) = if ei.is_call { (ei, ej) } else { (ej, ei) };
+                    if call_ev.strike_type == put_ev.strike_type {
+                        let call_dirty = (call_ev.strike_price + call_ev.accrued_interest).val();
+                        let put_dirty = (put_ev.strike_price + put_ev.accrued_interest).val();
+                        ensure(
+                            put_ev.strike_price.val() <= call_ev.strike_price.val()
+                                && put_dirty <= call_dirty,
+                            SvJyInflationError::InvalidParameters(
+                                "simultaneous linker put_strike must be <= call_strike",
+                            ),
+                        )?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2032,17 +2043,15 @@ pub fn solve_callable_floored_linker_oas<T: Real>(
             }
         }
 
-        // Exact primal f_xx via Dual2<1> for second-order 1D-IFT curvature.
-        let m_d2 = m0.map_scalars(Dual2::<1>::from_value);
-        let l_d2 = l0.map_scalars(Dual2::<1>::from_value);
-        let (v_d2, _, _) =
-            solve_linker_3d_adi_jets(&m_d2, &l_d2, Dual2::<1>::variable(s_star, 0), cfg, false)?;
-        let f_xx = v_d2.d2[0][0];
-
-        // Single live <T: Real> pass at s_star gives both residual and live slope f_x: T.
-        let (v_star, dv_star, _) =
+        // Single live <T: Real> pass at s_star gives residual, live slope f_x: T, and exact primal f_xx.
+        let (v_star, dv_star, d2v_star) =
             solve_linker_3d_adi_jets(model, linker, T::from_f64(s_star), cfg, true)?;
-        let oas = try_ift_lift_1d(s_star, |_| v_star - target_dirty_price, dv_star, f_xx)?;
+        let oas = try_ift_lift_1d(
+            s_star,
+            |_| v_star - target_dirty_price,
+            dv_star,
+            d2v_star.val(),
+        )?;
 
         // Evaluate final live (dirty, dV/ds, d^2V/ds^2) at lifted oas: T.
         let (dirty_npv, dv_ds, d2v_ds2) = solve_linker_3d_adi_jets(model, linker, oas, cfg, true)?;

@@ -295,114 +295,151 @@ fn genz_sov_qmc<T: Real>(
     }
     Ok(out)
 }
-fn finite_lift_fallible<T: Real + 'static>(
-    inputs: &[T],
-    max_steps: &[f64],
-    value: f64,
-    f: impl Fn(&[f64]) -> Result<f64, MvnExpmAaaError>,
+fn bivariate_student_t_jet<T: Real + 'static>(
+    h: T,
+    k: T,
+    rho: T,
+    nu: f64,
+    val: f64,
 ) -> Result<T, MvnExpmAaaError> {
-    if !value.is_finite() {
+    if !val.is_finite() {
         return Err(MvnExpmAaaError::NonFiniteInput);
     }
-    if inputs.is_empty()
-        || (!T::needs_second_order() && inputs.iter().all(|v| !v.has_nonzero_derivative_lanes()))
-    {
-        return Ok(T::from_f64(value));
+    let need_d2 = T::needs_second_order();
+    let h_act = h.has_nonzero_derivative_lanes();
+    let k_act = k.has_nonzero_derivative_lanes();
+    let r_act = rho.has_nonzero_derivative_lanes();
+    if !need_d2 && !h_act && !k_act && !r_act {
+        return Ok(T::from_f64(val));
     }
-    let x: Vec<f64> = inputs.iter().map(|v| v.val()).collect();
-    let n = x.len();
-    let mut grad = vec![0.0; n];
-    let mut hess = vec![vec![0.0; n]; n];
-    let mut steps = vec![0.0; n];
-    let mut plus = x.clone();
-    let mut minus = x.clone();
-    for i in 0..n {
-        let mut ei = (1e-5 * (1.0 + x[i].abs())).min(max_steps[i]);
-        if !ei.is_finite() || ei <= 0.0 {
-            return Err(MvnExpmAaaError::ConvergenceFailed);
+
+    let hv = h.val();
+    let kv = k.val();
+    let r = rho.val();
+    let s2 = (1.0 - r) * (1.0 + r);
+    let s = s2.sqrt();
+    let dh = kv - r * hv;
+    let dk = hv - r * kv;
+    let sqrt_nu = nu.sqrt();
+    let m_h = sqrt_nu.hypot(hv);
+    let m_k = sqrt_nu.hypot(kv);
+
+    let g_h = if need_d2 || h_act {
+        let th = student_t_pdf_f64(hv, nu);
+        if th == 0.0 {
+            0.0
+        } else {
+            let scale_h = if nu >= 1e150 {
+                (1.0 + 1.0 / nu).sqrt() / 1.0_f64.hypot(hv / sqrt_nu)
+            } else {
+                (nu + 1.0).sqrt() / m_h
+            };
+            th * student_t_cdf_f64((dh * scale_h) / s, nu + 1.0)?
         }
-        let mut ok_pair = None;
-        for _ in 0..16 {
-            plus[i] = x[i] + ei;
-            minus[i] = x[i] - ei;
-            if plus[i] == x[i] || minus[i] == x[i] {
-                break;
+    } else {
+        0.0
+    };
+
+    let g_k = if need_d2 || k_act {
+        let tk = student_t_pdf_f64(kv, nu);
+        if tk == 0.0 {
+            0.0
+        } else {
+            let scale_k = if nu >= 1e150 {
+                (1.0 + 1.0 / nu).sqrt() / 1.0_f64.hypot(kv / sqrt_nu)
+            } else {
+                (nu + 1.0).sqrt() / m_k
+            };
+            tk * student_t_cdf_f64((dk * scale_k) / s, nu + 1.0)?
+        }
+    } else {
+        0.0
+    };
+
+    // Exact bivariate Student-t Plackett derivative and joint density:
+    //   dT_{2,nu}/drho = (1 / (2*pi*s)) * (1 + Q/nu)^{-nu/2}
+    //   f_{2,nu}(h,k;rho) = d^2 T_{2,nu}/(dh dk) = (1 / (2*pi*s)) * (1 + Q/nu)^{-(nu+2)/2}
+    // where Q = (h^2 - 2*rho*h*k + k^2) / (1 - rho^2) = h^2 + (k - rho*h)^2 / s^2.
+    let (g_rho, f2) = if need_d2 || r_act {
+        let (a_q, b_q) = if hv.abs() >= kv.abs() {
+            (hv, kv)
+        } else {
+            (kv, hv)
+        };
+        let log_inv_2pi_s = -(std::f64::consts::TAU * s).ln();
+        let (log_g_rho, log_f2) = if a_q.abs() > 1e300 {
+            let a_s = 0.25 * a_q;
+            let d_s = 0.25 * b_q - r * a_s;
+            let ln_q_root = (a_s * s).hypot(d_s).ln() + 2.0 * std::f64::consts::LN_2 - s.ln();
+            let log1p_q = (2.0 * ln_q_root - nu.ln()).max(0.0);
+            let half_nu_log = nu * (0.5 * log1p_q);
+            (
+                log_inv_2pi_s - half_nu_log,
+                log_inv_2pi_s - half_nu_log - log1p_q,
+            )
+        } else {
+            let d_q = if hv.abs() >= kv.abs() { dh } else { dk };
+            let q_root = a_q.hypot(d_q / s);
+            if nu > 1e50 && q_root.is_finite() && q_root < 1e10 {
+                let half_q = 0.5 * q_root * q_root;
+                (log_inv_2pi_s - half_q, log_inv_2pi_s - half_q)
+            } else {
+                let log1p_q = log1p_q_over_nu_from_ad(a_q, d_q, s, nu, sqrt_nu);
+                let half_nu_log = nu * (0.5 * log1p_q);
+                (
+                    log_inv_2pi_s - half_nu_log,
+                    log_inv_2pi_s - half_nu_log - log1p_q,
+                )
             }
-            if let (Ok(fp), Ok(fm)) = (f(&plus), f(&minus))
-                && fp.is_finite()
-                && fm.is_finite()
-            {
-                ok_pair = Some((ei, fp, fm));
-                break;
-            }
-            ei *= 0.25;
-        }
-        plus[i] = x[i];
-        minus[i] = x[i];
-        let (ei_ok, fp, fm) = ok_pair.ok_or(MvnExpmAaaError::ConvergenceFailed)?;
-        steps[i] = ei_ok;
-        grad[i] = (fp - fm) / (2.0 * ei_ok);
-        hess[i][i] = (fp - 2.0 * value + fm) / (ei_ok * ei_ok);
-        if !grad[i].is_finite() || !hess[i][i].is_finite() {
-            return Err(MvnExpmAaaError::NonFiniteInput);
-        }
-    }
-    if T::needs_second_order() {
-        let mut pp = x.clone();
-        let mut pm = x.clone();
-        let mut mp = x.clone();
-        let mut mm = x.clone();
-        for i in 0..n {
-            for j in 0..i {
-                let mut ei = steps[i];
-                let mut ej = steps[j];
-                let mut ok_quad = None;
-                for _ in 0..16 {
-                    pp[i] = x[i] + ei;
-                    pp[j] = x[j] + ej;
-                    pm[i] = x[i] + ei;
-                    pm[j] = x[j] - ej;
-                    mp[i] = x[i] - ei;
-                    mp[j] = x[j] + ej;
-                    mm[i] = x[i] - ei;
-                    mm[j] = x[j] - ej;
-                    if pp[i] == x[i] || pp[j] == x[j] {
-                        break;
-                    }
-                    if let (Ok(vpp), Ok(vpm), Ok(vmp), Ok(vmm)) = (f(&pp), f(&pm), f(&mp), f(&mm))
-                        && vpp.is_finite()
-                        && vpm.is_finite()
-                        && vmp.is_finite()
-                        && vmm.is_finite()
-                    {
-                        ok_quad = Some((ei, ej, vpp, vpm, vmp, vmm));
-                        break;
-                    }
-                    ei *= 0.25;
-                    ej *= 0.25;
-                }
-                pp[i] = x[i];
-                pp[j] = x[j];
-                pm[i] = x[i];
-                pm[j] = x[j];
-                mp[i] = x[i];
-                mp[j] = x[j];
-                mm[i] = x[i];
-                mm[j] = x[j];
-                let (ei_ok, ej_ok, vpp, vpm, vmp, vmm) =
-                    ok_quad.ok_or(MvnExpmAaaError::ConvergenceFailed)?;
-                let v = (vpp - vpm - vmp + vmm) / (4.0 * ei_ok * ej_ok);
-                if !v.is_finite() {
-                    return Err(MvnExpmAaaError::NonFiniteInput);
-                }
-                hess[i][j] = v;
-                hess[j][i] = v;
-            }
-        }
-    }
+        };
+        (log_g_rho.exp(), if need_d2 { log_f2.exp() } else { 0.0 })
+    } else {
+        (0.0, 0.0)
+    };
+
+    let grad = [g_h, g_k, g_rho];
+    let hess = if need_d2 {
+        let sn_mh = sqrt_nu / m_h;
+        let uh = hv / m_h;
+
+        let sn_mk = sqrt_nu / m_k;
+        let uk = kv / m_k;
+
+        let h_hh = -(if g_h == 0.0 {
+            0.0
+        } else {
+            (sn_mh * sn_mh * g_h) * hv + uh * (g_h / m_h)
+        }) - (if f2 == 0.0 {
+            0.0
+        } else {
+            (r * sn_mh * sn_mh + uh * (kv / m_h)) * f2
+        });
+        let h_kk = -(if g_k == 0.0 {
+            0.0
+        } else {
+            (sn_mk * sn_mk * g_k) * kv + uk * (g_k / m_k)
+        }) - (if f2 == 0.0 {
+            0.0
+        } else {
+            (r * sn_mk * sn_mk + (hv / m_k) * uk) * f2
+        });
+        let h_hk = f2;
+        let h_hr = if f2 == 0.0 { 0.0 } else { -(f2 * dk) / s2 };
+        let h_kr = if f2 == 0.0 { 0.0 } else { -(f2 * dh) / s2 };
+        let h_rr = (if g_rho == 0.0 { 0.0 } else { (r * g_rho) / s2 })
+            + (if f2 == 0.0 {
+                0.0
+            } else {
+                ((f2 * (dk / s2)) * dh) / s2
+            });
+        [[h_hh, h_hk, h_hr], [h_hk, h_kk, h_kr], [h_hr, h_kr, h_rr]]
+    } else {
+        [[0.0; 3]; 3]
+    };
+
     let out = T::lift_jet2_fn(
-        inputs,
-        value,
+        &[h, k, rho],
+        val,
         |i| ScaledJetCoeff::from_f64(grad[i]),
         |i, j| ScaledJetCoeff::from_f64(hess[i][j]),
     );
@@ -418,6 +455,10 @@ fn student_t_log_norm_f64(nu: f64) -> f64 {
         let inv2 = inv * inv;
         -0.5 * std::f64::consts::TAU.ln()
             + inv * (-0.25 + inv2 * (1.0 / 24.0 + inv2 * (-1.0 / 20.0 + inv2 * (17.0 / 112.0))))
+    } else if nu < 1.0 {
+        0.5 * nu.ln() - std::f64::consts::LN_2 + libm::lgamma(0.5 * (nu + 1.0))
+            - libm::lgamma(1.0 + 0.5 * nu)
+            - 0.5 * std::f64::consts::PI.ln()
     } else {
         libm::lgamma((nu + 1.0) * 0.5)
             - libm::lgamma(nu * 0.5)
@@ -428,21 +469,13 @@ fn student_t_log_norm_f64(nu: f64) -> f64 {
 fn student_t_pdf_f64(x: f64, nu: f64) -> f64 {
     let log_norm = student_t_log_norm_f64(nu);
     let ax = x.abs();
-    let log_kernel = if nu >= 1e4 {
-        if ax > 1e150 {
-            -(nu + 1.0) * (ax.ln() - 0.5 * nu.ln())
-        } else if nu > 1e200 && ax < 1e50 {
-            -0.5 * x * x
-        } else {
-            -0.5 * (nu + 1.0) * (x * x / nu).ln_1p()
-        }
+    let ratio = ax / nu.sqrt();
+    let log_kernel = if ratio > 1e150 {
+        -(nu + 1.0) * ratio.ln()
+    } else if nu > 1e200 && ax < 1e50 {
+        -0.5 * x * x
     } else {
-        let ratio = ax / nu.sqrt();
-        if ratio > 1e150 {
-            -(nu + 1.0) * ratio.ln()
-        } else {
-            -0.5 * (nu + 1.0) * (ratio * ratio).ln_1p()
-        }
+        -0.5 * (nu + 1.0) * (ratio * ratio).ln_1p()
     };
     (log_norm + log_kernel).exp()
 }
@@ -494,6 +527,27 @@ fn student_t_cdf_f64(x: f64, nu: f64) -> Result<f64, MvnExpmAaaError> {
     }
     let sqrt_nu = nu.sqrt();
     let ax = x.abs();
+    if nu < 1e-30 {
+        if ax < sqrt_nu {
+            return Ok(0.5);
+        }
+        let ln_r = 0.5 * nu.ln() - ax.ln();
+        let r = if ax > 1e150 * sqrt_nu {
+            0.0
+        } else {
+            sqrt_nu / ax
+        };
+        let log_tail = nu * ln_r - 0.5 * nu * (r * r).ln_1p() + libm::lgamma(0.5 * (nu + 1.0))
+            - libm::lgamma(1.0 + 0.5 * nu)
+            - 0.5 * std::f64::consts::PI.ln()
+            - std::f64::consts::LN_2;
+        let tail = log_tail.exp();
+        return Ok(if x >= 0.0 {
+            (1.0 - tail).clamp(0.0, 1.0)
+        } else {
+            tail.clamp(0.0, 1.0)
+        });
+    }
     if ax < 1.5 && ax < sqrt_nu {
         let ratio = ax / sqrt_nu;
         let r2 = ratio * ratio;
@@ -515,8 +569,9 @@ fn student_t_cdf_f64(x: f64, nu: f64) -> Result<f64, MvnExpmAaaError> {
                 .map_err(|_| MvnExpmAaaError::ConvergenceFailed)?;
             0.5 * ib
         } else {
-            let log_tail = nu * r.ln() - (0.5 * nu).ln() + libm::lgamma(0.5 * (nu + 1.0))
-                - libm::lgamma(0.5 * nu)
+            let ln_r = 0.5 * nu.ln() - ax.ln();
+            let log_tail = nu * ln_r + libm::lgamma(0.5 * (nu + 1.0))
+                - libm::lgamma(1.0 + 0.5 * nu)
                 - 0.5 * std::f64::consts::PI.ln()
                 - std::f64::consts::LN_2;
             log_tail.exp()
@@ -542,18 +597,15 @@ pub fn student_t_cdf<T: Real + 'static>(x: T, nu: f64) -> Result<T, MvnExpmAaaEr
         let pdf = student_t_pdf_f64(z, nu);
         let dpdf = if pdf == 0.0 {
             0.0
-        } else if nu >= 1e4 {
-            if z.abs() > 1e150 {
-                -pdf * (nu + 1.0) / z
-            } else {
-                -pdf * (1.0 + 1.0 / nu) * z / (1.0 + z * z / nu)
-            }
         } else {
-            let ratio = z / nu.sqrt();
+            let inv_sn = 1.0 / nu.sqrt();
+            let ratio = z * inv_sn;
             if ratio.abs() > 1e150 {
                 -pdf * (nu + 1.0) / z
+            } else if nu >= 1e4 {
+                -pdf * (1.0 + 1.0 / nu) * (z / (1.0 + ratio * ratio))
             } else {
-                -pdf * (nu + 1.0) * (z / nu) / (1.0 + ratio * ratio)
+                -pdf * ((nu + 1.0) * inv_sn) * (ratio / (1.0 + ratio * ratio))
             }
         };
         let out = T::lift_jet2_fn(
@@ -619,18 +671,7 @@ pub fn bivariate_student_t_cdf<T: Real + 'static>(
             return Ok(out);
         }
         let val = bivariate_student_t_cdf_f64(h.val(), k.val(), rho.val(), nu)?.clamp(0.0, 1.0);
-        let max_rho_step = 0.25 * (1.0 - rho.val().abs());
-        finite_lift_fallible(
-            &[h, k, rho],
-            &[f64::INFINITY, f64::INFINITY, max_rho_step],
-            val,
-            |xs| {
-                if xs[2].abs() >= 1.0 {
-                    return Err(MvnExpmAaaError::NonSpdCorrelation);
-                }
-                bivariate_student_t_cdf_f64(xs[0], xs[1], xs[2], nu)
-            },
-        )
+        bivariate_student_t_jet(h, k, rho, nu, val)
     })
 }
 
@@ -846,7 +887,7 @@ fn bivariate_student_t_cdf_tanh_sinh_f64(
     };
     let sqrt_nu = nu.sqrt();
     let one_m_r2 = ((1.0 - r) * (1.0 + r)).max(0.0);
-    let denom = ((nu / (nu + 1.0)) * one_m_r2).sqrt();
+    let denom = (sqrt_nu / (nu + 1.0).sqrt()) * one_m_r2.sqrt();
     let log_c_sqrt_nu = student_t_log_norm_f64(nu) + 0.5 * nu.ln();
 
     // Compact substitution x = sqrt(nu) * tan(theta), theta in (-pi/2, atan(h / sqrt(nu))).
@@ -1024,6 +1065,91 @@ fn bivariate_student_t_cdf_tanh_sinh_f64(
     Ok(integrate_subinterval(lo, lo_dist_neg_pi2, hi, hi_dist_pos_pi2)?.clamp(0.0, 1.0))
 }
 
+#[inline]
+fn log1p_q_over_nu_from_ad(a: f64, d: f64, s: f64, nu: f64, sqrt_nu: f64) -> f64 {
+    if a == 0.0 && d == 0.0 {
+        return 0.0;
+    }
+    let q_root = a.hypot(d / s);
+    if q_root.is_finite() && q_root <= 1e150 * sqrt_nu {
+        let rq = q_root / sqrt_nu;
+        (rq * rq).ln_1p()
+    } else {
+        let ln_q_root = if q_root.is_finite() {
+            q_root.ln()
+        } else {
+            (0.25 * a * s).hypot(0.25 * d).ln() + 2.0 * std::f64::consts::LN_2 - s.ln()
+        };
+        (2.0 * ln_q_root - nu.ln()).max(0.0)
+    }
+}
+
+fn bivariate_student_t_cdf_plackett_small_nu(
+    h_in: f64,
+    k_in: f64,
+    r: f64,
+    nu: f64,
+) -> Result<f64, MvnExpmAaaError> {
+    let (h, k) = if h_in <= k_in {
+        (h_in, k_in)
+    } else {
+        (k_in, h_in)
+    };
+    let sqrt_nu = nu.sqrt();
+    let plackett_integral = |hh: f64, kk: f64, rr: f64| -> Result<f64, MvnExpmAaaError> {
+        let u_hi = (-rr).acos();
+        if u_hi <= 0.0 {
+            return Ok(0.0);
+        }
+        let (a, b) = if hh.abs() >= kk.abs() {
+            (hh, kk)
+        } else {
+            (kk, hh)
+        };
+        let huge = a.abs() > 1e300;
+        let (a_sc, b_sc) = if huge { (0.25 * a, 0.25 * b) } else { (a, b) };
+        let val = crate::tanh_sinh_integrate(
+            |u| {
+                let s = u.sin();
+                if s <= 0.0 {
+                    return 0.0;
+                }
+                let sin_th = -u.cos();
+                let d = if sin_th < 0.0 {
+                    let t = (0.5 * u).sin();
+                    (b_sc + a_sc) - (2.0 * t * t) * a_sc
+                } else {
+                    let t = (0.5 * u).cos();
+                    (b_sc - a_sc) + (2.0 * t * t) * a_sc
+                };
+                let log1p_q = if huge {
+                    let ln_q_root =
+                        (a_sc * s).hypot(d).ln() + 2.0 * std::f64::consts::LN_2 - s.ln();
+                    (2.0 * ln_q_root - nu.ln()).max(0.0)
+                } else {
+                    log1p_q_over_nu_from_ad(a_sc, d, s, nu, sqrt_nu)
+                };
+                (-nu * (0.5 * log1p_q)).exp() / std::f64::consts::TAU
+            },
+            0.0,
+            u_hi,
+            1e-13,
+            9,
+        )
+        .map_err(|_| MvnExpmAaaError::ConvergenceFailed)?;
+        Ok(val)
+    };
+
+    let raw = if 0.5 * h + 0.5 * k <= 0.0 {
+        plackett_integral(h, k, r)?
+    } else if r < 0.0 {
+        (student_t_cdf_f64(h, nu)? - student_t_cdf_f64(-k, nu)?) + plackett_integral(h, k, r)?
+    } else {
+        student_t_cdf_f64(h, nu)? - plackett_integral(h, -k, -r)?
+    };
+    Ok(raw.clamp(0.0, 1.0))
+}
+
 fn bivariate_student_t_cdf_f64(h: f64, k: f64, r: f64, nu: f64) -> Result<f64, MvnExpmAaaError> {
     if h.is_nan() || k.is_nan() || !r.is_finite() || !nu.is_finite() || nu <= 0.0 || r.abs() >= 1.0
     {
@@ -1040,6 +1166,9 @@ fn bivariate_student_t_cdf_f64(h: f64, k: f64, r: f64, nu: f64) -> Result<f64, M
     }
     if h == 0.0 && k == 0.0 {
         return Ok(0.25 + r.asin() / std::f64::consts::TAU);
+    }
+    if nu < 0.5 {
+        return bivariate_student_t_cdf_plackett_small_nu(h, k, r, nu);
     }
     bivariate_student_t_cdf_tanh_sinh_f64(h, k, r, nu)
 }

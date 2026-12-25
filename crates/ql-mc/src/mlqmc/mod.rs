@@ -43,7 +43,7 @@ pub mod allocator;
 pub mod bridge;
 pub mod gbm_local_vol;
 pub mod heston_qe;
-pub mod simd_aad;
+mod simd_aad;
 
 pub use allocator::{
     MlqmcLevelEvaluator, MlqmcVarianceRatePoint, MlqmcVarianceRateReport, adaptive_mlqmc,
@@ -78,6 +78,9 @@ pub const MLQMC_MAX_LEVEL_CAP: usize = 14;
 /// Minimum number of independent Owen-scrambled replicates required for
 /// unbiased RQMC variance estimation.
 pub const MLQMC_MIN_REPLICATES: usize = 8;
+
+/// Maximum number of independent Owen-scrambled replicates per level.
+pub const MLQMC_MAX_REPLICATES: usize = 65_536;
 
 /// Maximum log2 point count per replicate per level (`2^24 = 16,777,216`).
 pub const MLQMC_MAX_LOG2_POINTS: u32 = 24;
@@ -173,9 +176,9 @@ impl MlqmcConfig {
                 "max_level must lie in 1..=MLQMC_MAX_LEVEL_CAP",
             ));
         }
-        if self.replicates < MLQMC_MIN_REPLICATES {
+        if !(MLQMC_MIN_REPLICATES..=MLQMC_MAX_REPLICATES).contains(&self.replicates) {
             return Err(MlqmcError::InvalidInput(
-                "replicates R must be at least 8 for unbiased RQMC variance",
+                "replicates R must lie in MLQMC_MIN_REPLICATES..=MLQMC_MAX_REPLICATES",
             ));
         }
         if self.initial_log2_points == 0
@@ -317,8 +320,10 @@ impl MlqmcFixedAllocation {
                 "log2_points_per_level must have length in 1..=MLQMC_MAX_LEVEL_CAP+1",
             ));
         }
-        if self.replicates == 0 {
-            return Err(MlqmcError::InvalidInput("replicates must be >= 1"));
+        if !(1..=MLQMC_MAX_REPLICATES).contains(&self.replicates) {
+            return Err(MlqmcError::InvalidInput(
+                "replicates must lie in 1..=MLQMC_MAX_REPLICATES",
+            ));
         }
         if self
             .log2_points_per_level
@@ -363,7 +368,7 @@ pub(crate) trait MlqmcScalar:
 {
     type Shock: Copy;
     const LANES: usize;
-    const NEEDS_SECOND_ORDER: bool;
+    fn needs_second_order() -> bool;
 
     fn zero() -> Self;
     fn one() -> Self;
@@ -456,7 +461,11 @@ impl<T: Real> DivAssign for RealScalar<T> {
 impl<T: Real> MlqmcScalar for RealScalar<T> {
     type Shock = f64;
     const LANES: usize = 1;
-    const NEEDS_SECOND_ORDER: bool = true;
+
+    #[inline(always)]
+    fn needs_second_order() -> bool {
+        T::needs_second_order()
+    }
 
     #[inline(always)]
     fn zero() -> Self {
@@ -559,7 +568,11 @@ impl<T: Real> MlqmcScalar for RealScalar<T> {
 impl MlqmcScalar for TapeVar8 {
     type Shock = F64x8;
     const LANES: usize = 8;
-    const NEEDS_SECOND_ORDER: bool = false;
+
+    #[inline(always)]
+    fn needs_second_order() -> bool {
+        false
+    }
 
     #[inline(always)]
     fn zero() -> Self {
@@ -667,4 +680,33 @@ pub(crate) fn any_active_lane_le<S: MlqmcScalar>(x: S, threshold: f64, valid_lan
     arr[..valid_lanes.min(S::LANES)]
         .iter()
         .any(|&v| !v.is_finite() || v <= threshold)
+}
+
+/// Compute mean and unbiased RQMC estimator variance across replicate means,
+/// centered on `rep_means[0]` to preserve precision on large cash offsets.
+#[inline]
+pub(crate) fn rqmc_mean_and_variance(rep_means: &[f64]) -> (f64, f64) {
+    let r = rep_means.len();
+    if r == 0 {
+        return (0.0, 0.0);
+    }
+    let rf = r as f64;
+    let base = rep_means[0];
+    let mut mean_shift = 0.0;
+    for &m in rep_means {
+        mean_shift += m - base;
+    }
+    mean_shift /= rf;
+    let mean = base + mean_shift;
+    let var = if r >= 2 {
+        let mut sum_sq = 0.0;
+        for &m in rep_means {
+            let diff = (m - base) - mean_shift;
+            sum_sq += diff * diff;
+        }
+        sum_sq / (rf * (rf - 1.0))
+    } else {
+        0.0
+    };
+    (mean, var)
 }

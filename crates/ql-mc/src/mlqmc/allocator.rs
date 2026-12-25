@@ -392,9 +392,14 @@ pub fn estimate_rqmc_variance_rate<E: MlqmcLevelEvaluator>(
     seed: u64,
     eval: &mut E,
 ) -> Result<MlqmcVarianceRateReport, MlqmcError> {
-    if replicates < super::MLQMC_MIN_REPLICATES {
+    if level > super::MLQMC_MAX_LEVEL_CAP {
         return Err(MlqmcError::InvalidInput(
-            "replicates R must be at least 8 for variance rate estimation",
+            "level must be <= MLQMC_MAX_LEVEL_CAP",
+        ));
+    }
+    if !(super::MLQMC_MIN_REPLICATES..=super::MLQMC_MAX_REPLICATES).contains(&replicates) {
+        return Err(MlqmcError::InvalidInput(
+            "replicates R must lie in MLQMC_MIN_REPLICATES..=MLQMC_MAX_REPLICATES for variance rate estimation",
         ));
     }
     if min_log2_points == 0

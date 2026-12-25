@@ -200,8 +200,16 @@ impl<T: Real> GbmLocalVolMlqmcSpec<T> {
         dim: usize,
         lower_tri: &[T],
     ) -> Result<Vec<T>, MlqmcError> {
-        let expected = dim.saturating_mul(dim.saturating_sub(1)) / 2;
-        if dim == 0 || lower_tri.len() != expected {
+        if dim == 0 {
+            return Err(MlqmcError::InvalidInput(
+                "correlation dimension must be >= 1",
+            ));
+        }
+        let expected = dim
+            .checked_mul(dim - 1)
+            .map(|n| n / 2)
+            .ok_or(MlqmcError::InvalidInput("correlation dimension overflow"))?;
+        if lower_tri.len() != expected {
             return Err(MlqmcError::DimensionMismatch {
                 expected,
                 actual: lower_tri.len(),
@@ -382,6 +390,7 @@ pub(crate) fn prepare_gbm_market_generic<S: MlqmcScalar>(
     if base_steps == 0 {
         return Err(MlqmcError::InvalidInput("base_steps must be >= 1"));
     }
+    let _ = MlqmcConfig::check_dimension(d, base_steps, 0)?;
     if vols.len() != d {
         return Err(MlqmcError::DimensionMismatch {
             expected: d,
@@ -500,15 +509,15 @@ pub(crate) fn prepare_gbm_market_generic<S: MlqmcScalar>(
     let u_pos: Vec<S> = v.into_iter().map(|vi| vi * alpha_pos).collect();
 
     // For d == 2, precompute unit direction along sigma_0 * L_0 - sigma_1 * L_1 for Margrabe.
+    // Normalize by `vols[0] + vols[1]` first so `gn >= 0.5 * chol_l[3] > 0` for all positive vols.
     let u_margrabe = if d == 2 {
-        let g0 = vols[0] * chol_l[0] - vols[1] * chol_l[2];
-        let g1 = -vols[1] * chol_l[3];
+        let vol_sum = vols[0] + vols[1];
+        let v0 = vols[0] / vol_sum;
+        let v1 = vols[1] / vol_sum;
+        let g0 = v0 * chol_l[0] - v1 * chol_l[2];
+        let g1 = -v1 * chol_l[3];
         let gn = (g0 * g0 + g1 * g1).sqrt();
-        if any_active_lane_le(gn, 1e-14, valid_lanes) {
-            u_pos.clone()
-        } else {
-            vec![g0 / gn, g1 / gn]
-        }
+        vec![g0 / gn, g1 / gn]
     } else {
         Vec::new()
     };
@@ -1127,25 +1136,18 @@ fn conditional_gaussian_decomp<S: MlqmcScalar>(
 }
 
 /// Solve `ln(sum_i exp(log_w_i + a_i + c_i * zeta)) = log_k` via log-sum-exp
-/// Newton in `f64` per active lane followed by exact IFT Newton lift in `S`
-/// (`1` step for first-order `TapeVar8`, `2` steps for second-order `Dual2`).
-fn solve_basket_zeta_star<S: MlqmcScalar>(
-    log_w: &[S],
-    a: &[S],
-    c: &[S],
-    log_k: S,
-    valid_lanes: usize,
-) -> S {
+/// Newton in `f64` per SIMD lane followed by exact IFT Newton lift in `S`
+/// (`1` step for first-order scalars, `2` steps when `S::needs_second_order()`).
+fn solve_basket_zeta_star<S: MlqmcScalar>(log_w: &[S], a: &[S], c: &[S], log_k: S) -> S {
     let d = a.len();
     if d == 1 {
         return (log_k - log_w[0] - a[0]) / c[0];
     }
 
-    let lanes = valid_lanes.min(S::LANES);
     let mut zeta_arr = [0.0_f64; 8];
     let mut shift_arr = [0.0_f64; 8];
 
-    for lane in 0..lanes {
+    for lane in 0..S::LANES {
         let lk = log_k.primal_lanes()[lane];
         // Initial log-moment guess at zeta = 0.
         let mut m0 = f64::NEG_INFINITY;
@@ -1207,15 +1209,9 @@ fn solve_basket_zeta_star<S: MlqmcScalar>(
         shift_arr[lane] = m;
     }
 
-    // Populate any inactive SIMD lanes with lane 0's values so inactive lanes never hit NaN.
-    for lane in lanes..S::LANES {
-        zeta_arr[lane] = zeta_arr[0];
-        shift_arr[lane] = shift_arr[0];
-    }
-
     let mut zeta = S::from_lane_array(zeta_arr);
     let shift = S::from_lane_array(shift_arr);
-    let n_ift = if S::NEEDS_SECOND_ORDER { 2 } else { 1 };
+    let n_ift = if S::needs_second_order() { 2 } else { 1 };
     for _ in 0..n_ift {
         let mut sum_e = S::zero();
         let mut sum_ce = S::zero();
@@ -1241,9 +1237,8 @@ fn eval_preintegrated_basket<S: MlqmcScalar>(
     strike: S,
     log_strike: S,
     is_call: bool,
-    valid_lanes: usize,
 ) -> S {
-    let zeta = solve_basket_zeta_star(log_weights, a, c, log_strike, valid_lanes);
+    let zeta = solve_basket_zeta_star(log_weights, a, c, log_strike);
     let mut weighted_spot_term = S::zero();
     for i in 0..weights.len() {
         let mean_i = weights[i] * (a[i] + (c[i] * c[i]).mul_f64(0.5)).exp();
@@ -1340,7 +1335,6 @@ fn eval_gbm_single_path<S: MlqmcScalar>(
     level0_unit_dw: &[S::Shock],
     n_steps: usize,
     swap_pairs: bool,
-    valid_lanes: usize,
     ws: &mut GbmWorkspace<S>,
 ) -> S {
     let d = market.dim;
@@ -1473,8 +1467,11 @@ fn eval_gbm_single_path<S: MlqmcScalar>(
             if matches!(payoff, PreparedPayoff::MargrabeExchange)
                 && market.local_vol != MlqmcLocalVol::Constant
             {
-                let g0 = ws.sigmas[0] * market.chol_l[0] - ws.sigmas[1] * market.chol_l[2];
-                let g1 = -ws.sigmas[1] * market.chol_l[3];
+                let sig_sum = ws.sigmas[0] + ws.sigmas[1];
+                let s0 = ws.sigmas[0] / sig_sum;
+                let s1 = ws.sigmas[1] / sig_sum;
+                let g0 = s0 * market.chol_l[0] - s1 * market.chol_l[2];
+                let g1 = -s1 * market.chol_l[3];
                 let gn = (g0 * g0 + g1 * g1).sqrt();
                 margrabe_u_local = [g0 / gn, g1 / gn];
                 u_dir = &margrabe_u_local[..];
@@ -1526,7 +1523,6 @@ fn eval_gbm_single_path<S: MlqmcScalar>(
                     *strike,
                     strike.ln(),
                     *is_call,
-                    valid_lanes,
                 ),
                 PreparedPayoff::Basket { strike, is_call } => eval_preintegrated_basket(
                     &market.weights,
@@ -1536,7 +1532,6 @@ fn eval_gbm_single_path<S: MlqmcScalar>(
                     *strike,
                     strike.ln(),
                     *is_call,
-                    valid_lanes,
                 ),
                 PreparedPayoff::MargrabeExchange => {
                     let dc = ws.c_cond[0] - ws.c_cond[1];
@@ -1544,11 +1539,15 @@ fn eval_gbm_single_path<S: MlqmcScalar>(
                         * (ws.a_cond[0] + (ws.c_cond[0] * ws.c_cond[0]).mul_f64(0.5)).exp();
                     let f1 = market.weights[1]
                         * (ws.a_cond[1] + (ws.c_cond[1] * ws.c_cond[1]).mul_f64(0.5)).exp();
+                    let dc_safe = dc.max_val(S::from_f64(1e-24));
                     let zeta = (market.log_weights[1] + ws.a_cond[1]
                         - market.log_weights[0]
                         - ws.a_cond[0])
-                        / dc;
-                    f0 * (ws.c_cond[0] - zeta).norm_cdf() - f1 * (ws.c_cond[1] - zeta).norm_cdf()
+                        / dc_safe;
+                    let bs = f0 * (ws.c_cond[0] - zeta).norm_cdf()
+                        - f1 * (ws.c_cond[1] - zeta).norm_cdf();
+                    let det = (f0 - f1).max_val(S::zero());
+                    (dc - S::from_f64(1e-20)).select_ge_zero(bs, det)
                 }
                 PreparedPayoff::BasketDigital {
                     log_strike,
@@ -1561,7 +1560,6 @@ fn eval_gbm_single_path<S: MlqmcScalar>(
                         &ws.a_cond,
                         &ws.c_cond,
                         *log_strike,
-                        valid_lanes,
                     );
                     let prob = if *is_call {
                         (-zeta).norm_cdf()
@@ -1743,7 +1741,6 @@ fn eval_gbm_single_path<S: MlqmcScalar>(
             k_eff_pos,
             k_eff_pos.ln(),
             *is_call,
-            valid_lanes,
         );
         let itm_val = if *is_call {
             expected_term - k_eff
@@ -1904,7 +1901,6 @@ pub(crate) fn eval_gbm_coupled_sample<S: MlqmcScalar>(
     fine_unit_dw: &[S::Shock],
     coarse_unit_dw: Option<&[S::Shock]>,
     level0_unit_dw: &[S::Shock],
-    valid_lanes: usize,
     ws: &mut GbmWorkspace<S>,
 ) -> S {
     let fine_steps = market.base_steps << level;
@@ -1916,7 +1912,6 @@ pub(crate) fn eval_gbm_coupled_sample<S: MlqmcScalar>(
             level0_unit_dw,
             fine_steps,
             false,
-            valid_lanes,
             ws,
         );
     }
@@ -1928,7 +1923,6 @@ pub(crate) fn eval_gbm_coupled_sample<S: MlqmcScalar>(
         level0_unit_dw,
         fine_steps,
         false,
-        valid_lanes,
         ws,
     );
     let p_fine_neg = eval_gbm_single_path(
@@ -1938,7 +1932,6 @@ pub(crate) fn eval_gbm_coupled_sample<S: MlqmcScalar>(
         level0_unit_dw,
         fine_steps,
         true,
-        valid_lanes,
         ws,
     );
     let p_coarse = eval_gbm_single_path(
@@ -1948,7 +1941,6 @@ pub(crate) fn eval_gbm_coupled_sample<S: MlqmcScalar>(
         level0_unit_dw,
         coarse_steps,
         false,
-        valid_lanes,
         ws,
     );
     (p_fine_pos + p_fine_neg).mul_f64(0.5) - p_coarse
@@ -1998,7 +1990,7 @@ impl GbmMlqmcEvaluator {
             spec.pre_integrate,
             1,
         )?;
-        let payoff_s = map_payoff_real(payoff);
+        let payoff_s = map_gbm_payoff(payoff, RealScalar);
         let prepared_payoff = prepare_payoff_generic(&market, &payoff_s, 1)?;
         let d = market.dim;
         Ok(Self {
@@ -2024,7 +2016,7 @@ impl GbmMlqmcEvaluator {
             self.trees.resize_with(level + 1, Vec::new);
         }
         let dirs = if let Some(existing) = &self.directions[level] {
-            Arc::clone(existing)
+            Some(Arc::clone(existing))
         } else {
             let built = shared_sobol_directions(
                 dim,
@@ -2032,7 +2024,9 @@ impl GbmMlqmcEvaluator {
                 self.cfg.direction_seed,
                 self.cfg.scramble_mode,
             )?;
-            self.directions[level] = Some(Arc::clone(&built));
+            if let Some(arc) = &built {
+                self.directions[level] = Some(Arc::clone(arc));
+            }
             built
         };
         if self.trees[level].len() <= replicate {
@@ -2040,6 +2034,7 @@ impl GbmMlqmcEvaluator {
         }
         if self.trees[level][replicate].is_none() {
             let stream = HierarchicalSobolStream::from_shared_directions(
+                dim,
                 dirs,
                 self.cfg.sobol_family,
                 self.cfg.direction_seed,
@@ -2077,7 +2072,6 @@ impl MlqmcLevelEvaluator for GbmMlqmcEvaluator {
                 inc.fine_dw,
                 inc.coarse_dw,
                 inc.level0_dw,
-                1,
                 &mut self.ws,
             )
             .0;
@@ -2090,66 +2084,61 @@ impl MlqmcLevelEvaluator for GbmMlqmcEvaluator {
     }
 }
 
-pub(crate) fn map_payoff_real<T: Real>(p: &MlqmcPayoff<T>) -> MlqmcPayoff<RealScalar<T>> {
+pub(crate) fn map_gbm_payoff<A: Copy, B>(
+    p: &MlqmcPayoff<A>,
+    mut f: impl FnMut(A) -> B,
+) -> MlqmcPayoff<B> {
     match p {
-        MlqmcPayoff::EuropeanCall { strike } => MlqmcPayoff::EuropeanCall {
-            strike: RealScalar(*strike),
-        },
-        MlqmcPayoff::EuropeanPut { strike } => MlqmcPayoff::EuropeanPut {
-            strike: RealScalar(*strike),
-        },
-        MlqmcPayoff::BasketCall { strike } => MlqmcPayoff::BasketCall {
-            strike: RealScalar(*strike),
-        },
-        MlqmcPayoff::BasketPut { strike } => MlqmcPayoff::BasketPut {
-            strike: RealScalar(*strike),
-        },
+        MlqmcPayoff::EuropeanCall { strike } => MlqmcPayoff::EuropeanCall { strike: f(*strike) },
+        MlqmcPayoff::EuropeanPut { strike } => MlqmcPayoff::EuropeanPut { strike: f(*strike) },
+        MlqmcPayoff::BasketCall { strike } => MlqmcPayoff::BasketCall { strike: f(*strike) },
+        MlqmcPayoff::BasketPut { strike } => MlqmcPayoff::BasketPut { strike: f(*strike) },
         MlqmcPayoff::MargrabeExchange => MlqmcPayoff::MargrabeExchange,
-        MlqmcPayoff::ArithmeticAsianCall { strike } => MlqmcPayoff::ArithmeticAsianCall {
-            strike: RealScalar(*strike),
-        },
-        MlqmcPayoff::ArithmeticAsianPut { strike } => MlqmcPayoff::ArithmeticAsianPut {
-            strike: RealScalar(*strike),
-        },
+        MlqmcPayoff::ArithmeticAsianCall { strike } => {
+            MlqmcPayoff::ArithmeticAsianCall { strike: f(*strike) }
+        }
+        MlqmcPayoff::ArithmeticAsianPut { strike } => {
+            MlqmcPayoff::ArithmeticAsianPut { strike: f(*strike) }
+        }
         MlqmcPayoff::BasketDigitalCall { strike, payout } => MlqmcPayoff::BasketDigitalCall {
-            strike: RealScalar(*strike),
-            payout: RealScalar(*payout),
+            strike: f(*strike),
+            payout: f(*payout),
         },
         MlqmcPayoff::BasketDigitalPut { strike, payout } => MlqmcPayoff::BasketDigitalPut {
-            strike: RealScalar(*strike),
-            payout: RealScalar(*payout),
+            strike: f(*strike),
+            payout: f(*payout),
         },
         MlqmcPayoff::WorstOfDigitalCall { strikes, payout } => MlqmcPayoff::WorstOfDigitalCall {
-            strikes: strikes.iter().map(|&k| RealScalar(k)).collect(),
-            payout: RealScalar(*payout),
+            strikes: strikes.iter().map(|&k| f(k)).collect(),
+            payout: f(*payout),
         },
         MlqmcPayoff::WorstOfDigitalPut { strikes, payout } => MlqmcPayoff::WorstOfDigitalPut {
-            strikes: strikes.iter().map(|&k| RealScalar(k)).collect(),
-            payout: RealScalar(*payout),
+            strikes: strikes.iter().map(|&k| f(k)).collect(),
+            payout: f(*payout),
         },
         MlqmcPayoff::DownAndOutCall { strike, barrier } => MlqmcPayoff::DownAndOutCall {
-            strike: RealScalar(*strike),
-            barrier: RealScalar(*barrier),
+            strike: f(*strike),
+            barrier: f(*barrier),
         },
         MlqmcPayoff::UpAndOutCall { strike, barrier } => MlqmcPayoff::UpAndOutCall {
-            strike: RealScalar(*strike),
-            barrier: RealScalar(*barrier),
+            strike: f(*strike),
+            barrier: f(*barrier),
         },
         MlqmcPayoff::DownAndOutPut { strike, barrier } => MlqmcPayoff::DownAndOutPut {
-            strike: RealScalar(*strike),
-            barrier: RealScalar(*barrier),
+            strike: f(*strike),
+            barrier: f(*barrier),
         },
         MlqmcPayoff::UpAndOutPut { strike, barrier } => MlqmcPayoff::UpAndOutPut {
-            strike: RealScalar(*strike),
-            barrier: RealScalar(*barrier),
+            strike: f(*strike),
+            barrier: f(*barrier),
         },
         MlqmcPayoff::OutsideBarrierCall {
             strike,
             barrier,
             is_down,
         } => MlqmcPayoff::OutsideBarrierCall {
-            strike: RealScalar(*strike),
-            barrier: RealScalar(*barrier),
+            strike: f(*strike),
+            barrier: f(*barrier),
             is_down: *is_down,
         },
         MlqmcPayoff::TwoAssetContinuousBarrier {
@@ -2157,24 +2146,20 @@ pub(crate) fn map_payoff_real<T: Real>(p: &MlqmcPayoff<T>) -> MlqmcPayoff<RealSc
             is_down,
             payoff,
         } => MlqmcPayoff::TwoAssetContinuousBarrier {
-            barriers: [RealScalar(barriers[0]), RealScalar(barriers[1])],
+            barriers: [f(barriers[0]), f(barriers[1])],
             is_down: *is_down,
             payoff: match payoff {
                 TwoAssetBarrierPayoff::NoTouchDigital { payout } => {
-                    TwoAssetBarrierPayoff::NoTouchDigital {
-                        payout: RealScalar(*payout),
-                    }
+                    TwoAssetBarrierPayoff::NoTouchDigital { payout: f(*payout) }
                 }
-                TwoAssetBarrierPayoff::Asset0Call { strike } => TwoAssetBarrierPayoff::Asset0Call {
-                    strike: RealScalar(*strike),
-                },
-                TwoAssetBarrierPayoff::BasketCall { strike } => TwoAssetBarrierPayoff::BasketCall {
-                    strike: RealScalar(*strike),
-                },
+                TwoAssetBarrierPayoff::Asset0Call { strike } => {
+                    TwoAssetBarrierPayoff::Asset0Call { strike: f(*strike) }
+                }
+                TwoAssetBarrierPayoff::BasketCall { strike } => {
+                    TwoAssetBarrierPayoff::BasketCall { strike: f(*strike) }
+                }
                 TwoAssetBarrierPayoff::WorstOfCall { strike } => {
-                    TwoAssetBarrierPayoff::WorstOfCall {
-                        strike: RealScalar(*strike),
-                    }
+                    TwoAssetBarrierPayoff::WorstOfCall { strike: f(*strike) }
                 }
             },
         },
@@ -2218,7 +2203,7 @@ pub fn try_price_gbm_mlqmc_real<T: Real>(
             spec.pre_integrate,
             1,
         )?;
-        let payoff_s = map_payoff_real(payoff);
+        let payoff_s = map_gbm_payoff(payoff, RealScalar);
         let prepared_payoff = prepare_payoff_generic(&market, &payoff_s, 1)?;
         let d = market.dim;
         let mut ws = GbmWorkspace::<RealScalar<T>>::new(d);
@@ -2237,7 +2222,8 @@ pub fn try_price_gbm_mlqmc_real<T: Real>(
             for r in 0..alloc.replicates {
                 let scramble_seed = derive_mlqmc_scramble_seed(alloc.seed, level, r);
                 let stream = HierarchicalSobolStream::from_shared_directions(
-                    Arc::clone(&dirs),
+                    dim,
+                    dirs.clone(),
                     alloc.sobol_family,
                     alloc.direction_seed,
                     scramble_seed,
@@ -2255,7 +2241,6 @@ pub fn try_price_gbm_mlqmc_real<T: Real>(
                         inc.fine_dw,
                         inc.coarse_dw,
                         inc.level0_dw,
-                        1,
                         &mut ws,
                     );
                     if !y.all_lanes_finite(1) {
@@ -2309,7 +2294,7 @@ pub fn try_estimate_gbm_mlqmc_rates(
         spec.pre_integrate,
         1,
     )?;
-    let payoff_s = map_payoff_real(payoff);
+    let payoff_s = map_gbm_payoff(payoff, RealScalar);
     let prepared_payoff = prepare_payoff_generic(&market, &payoff_s, 1)?;
     let d = market.dim;
     let n_points = 1_u32 << log2_points;
@@ -2327,7 +2312,8 @@ pub fn try_estimate_gbm_mlqmc_rates(
         for r in 0..cfg.replicates {
             let scramble_seed = derive_mlqmc_scramble_seed(cfg.seed, level, r);
             let stream = HierarchicalSobolStream::from_shared_directions(
-                Arc::clone(&dirs),
+                dim,
+                dirs.clone(),
                 cfg.sobol_family,
                 cfg.direction_seed,
                 scramble_seed,
@@ -2345,10 +2331,14 @@ pub fn try_estimate_gbm_mlqmc_rates(
                     inc.fine_dw,
                     inc.coarse_dw,
                     inc.level0_dw,
-                    1,
                     &mut ws,
                 )
                 .0;
+                if !y.is_finite() {
+                    return Err(MlqmcError::Numerical(
+                        "non-finite GBM MLQMC payoff in rate estimation",
+                    ));
+                }
                 sum += y;
                 all_n += 1;
                 let delta = y - all_mean;
@@ -2357,18 +2347,22 @@ pub fn try_estimate_gbm_mlqmc_rates(
             }
             rep_means.push(sum / (n_points as f64));
         }
-        let rf = cfg.replicates as f64;
-        let mean = rep_means.iter().sum::<f64>() / rf;
-        let rqmc_variance = rep_means
-            .iter()
-            .map(|&m| (m - mean) * (m - mean))
-            .sum::<f64>()
-            / (rf * (rf - 1.0));
+        let (mean, rqmc_variance) = super::rqmc_mean_and_variance(&rep_means);
         let sample_variance = if all_n > 1 {
             all_m2 / ((all_n - 1) as f64)
         } else {
             0.0
         };
+        let cost_per_sample = gbm_level_sample_steps(market.base_steps, level);
+        if !mean.is_finite()
+            || !rqmc_variance.is_finite()
+            || !sample_variance.is_finite()
+            || !cost_per_sample.is_finite()
+        {
+            return Err(MlqmcError::Numerical(
+                "non-finite level statistics in GBM MLQMC rate estimation",
+            ));
+        }
         stats.push(MlqmcLevelRateStats {
             level,
             log2_points,
@@ -2377,7 +2371,7 @@ pub fn try_estimate_gbm_mlqmc_rates(
             rqmc_variance,
             standard_error: rqmc_variance.sqrt(),
             sample_variance,
-            cost_per_sample: gbm_level_sample_steps(market.base_steps, level),
+            cost_per_sample,
         });
     }
 
@@ -2413,11 +2407,20 @@ pub fn try_estimate_gbm_mlqmc_rates(
         .map(|s| (s.level as f64, s.cost_per_sample.log2()))
         .collect();
 
+    let alpha = -ols_slope(&alpha_pts);
+    let beta = -ols_slope(&beta_pts);
+    let gamma = ols_slope(&gamma_pts);
+    if !alpha.is_finite() || !beta.is_finite() || !gamma.is_finite() {
+        return Err(MlqmcError::Numerical(
+            "non-finite convergence rate in GBM MLQMC rate estimation",
+        ));
+    }
+
     Ok(MlqmcRateReport {
         levels: stats,
-        alpha: -ols_slope(&alpha_pts),
-        beta: -ols_slope(&beta_pts),
-        gamma: ols_slope(&gamma_pts),
+        alpha,
+        beta,
+        gamma,
     })
 }
 

@@ -101,11 +101,14 @@ pub(crate) fn cholesky_ridge_factor<T: Real>(
     let mut rg = vec![T::zero(); nb * nb];
     for scale in [1.0, 1e2, 1e4, 1e6] {
         let lam = base_ridge * scale;
-        rg.copy_from_slice(gram);
-        for i in 1..nb {
-            rg[i * nb + i] += T::from_f64(lam);
-        }
-        if let Ok(lower) = dense_cholesky_factor(&rg, nb, 1e-18) {
+        let trial = TapeScope::rollback_on_err(|| {
+            rg.copy_from_slice(gram);
+            for i in 1..nb {
+                rg[i * nb + i] += T::from_f64(lam);
+            }
+            dense_cholesky_factor(&rg, nb, 1e-18)
+        });
+        if let Ok(lower) = trial {
             return Ok((lower, lam));
         }
     }
@@ -170,6 +173,14 @@ pub fn try_fit_differential_cva_surrogate<T: Real>(
         {
             return Err(DynamicCapitalKvaError::InvalidConfig(
                 "invalid differential surrogate hyperparameters".into(),
+            ));
+        }
+        if let Some(ws) = &cfg.coord_weights
+            && (ws.len() != state_dim || ws.iter().any(|w| !w.is_finite() || *w < 0.0))
+        {
+            return Err(DynamicCapitalKvaError::InvalidConfig(
+                "surrogate coord_weights must have length == state_dim and be finite and >= 0"
+                    .into(),
             ));
         }
         if states

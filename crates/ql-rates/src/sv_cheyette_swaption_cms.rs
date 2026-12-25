@@ -149,10 +149,7 @@ impl<T: Real> Cplx<T> {
     /// Principal square root on `C \ (-inf, 0]` (`re > 0` or `im != 0`), smooth across `im = 0`.
     #[inline]
     pub(crate) fn sqrt_cut_plane(self) -> Self {
-        let r = self.norm_sq().sqrt();
-        let w_re = ((r + self.re) * 0.5).sqrt();
-        let w_im = self.im / (w_re * 2.0);
-        Self { re: w_re, im: w_im }
+        self.sqrt_right_half()
     }
 
     /// Principal square root with `Re >= 0` across `C \ {0}`, avoiding cancellation for `Re < 0`.
@@ -161,12 +158,20 @@ impl<T: Real> Cplx<T> {
         let r = self.norm_sq().sqrt();
         if self.re.val() >= 0.0 {
             let w_re = ((r + self.re) * 0.5).sqrt();
-            let w_im = self.im / (w_re * 2.0);
+            let w_im = if w_re.val() == 0.0 && self.im.val() == 0.0 {
+                T::zero()
+            } else {
+                self.im / (w_re * 2.0)
+            };
             Self { re: w_re, im: w_im }
         } else {
             let sgn = if self.im.val() >= 0.0 { 1.0 } else { -1.0 };
             let w_im = ((r - self.re) * 0.5).sqrt() * sgn;
-            let w_re = self.im / (w_im * 2.0);
+            let w_re = if w_im.val() == 0.0 && self.im.val() == 0.0 {
+                T::zero()
+            } else {
+                self.im / (w_im * 2.0)
+            };
             Self { re: w_re, im: w_im }
         }
     }
@@ -954,62 +959,151 @@ fn eval_piecewise_riccati_exponent<T: Real>(
         let rho_eps_sig = rho_eps * sig;
         let beta = Cplx::new(seg.tilde_theta_v - rho_eps_sig * eta_re, -rho_eps_sig * u);
         let gamma = w_prod.scale(sig * sig * 0.5);
-
-        let disc = beta.mul(beta).sub(gamma.scale(eps2 * 2.0));
-        let d_root = if mid_strip {
-            disc.sqrt_cut_plane()
-        } else {
-            disc.sqrt_right_half()
-        };
-        let d_dt = d_root.scale_f64(dt);
-        let exp_neg_d = Cplx::new(-d_dt.re, -d_dt.im).exp();
-        let s_d = cplx_decay_ratio(d_dt).scale_f64(dt);
-
-        // Compute fixed point r_- = (beta - d) / eps^2 = 2 * gamma / (beta + d)
-        // without cancellation in either half-plane and smoothly as eps -> 0.
-        let beta_plus_d = beta.add(d_root);
-        let beta_minus_d = beta.sub(d_root);
-        let use_plus = if mid_strip {
-            beta.re.val() >= 0.0 || eps2.val() <= 1e-16
-        } else {
-            beta_plus_d.primal_norm_sq() >= beta_minus_d.primal_norm_sq() || eps2.val() <= 1e-16
-        };
-        let r_minus = if use_plus {
-            if beta_plus_d.primal_norm_sq() <= 1e-24 {
-                let d_next = d_cur.add(gamma.scale_f64(dt));
-                let dc = d_cur
-                    .scale_f64(dt)
-                    .add(gamma.scale_f64(0.5 * dt * dt))
-                    .scale(model.theta_v);
-                c_acc = c_acc.add(dc);
-                d_cur = d_next;
-                continue;
-            }
-            gamma.scale_f64(2.0).div(beta_plus_d)
-        } else {
-            beta_minus_d.scale(T::one() / eps2)
-        };
-
-        let eta_r = r_minus.sub(d_cur).scale_f64(0.5);
-        let w = eta_r.mul(s_d).scale(eps2);
-        let denom = Cplx::one().add(w);
-        if denom.primal_norm_sq() <= if mid_strip { 1e-28 } else { 1e-24 } {
-            return Err(RatesError::InvalidInput(
-                "singular Riccati denominator in SV-Cheyette characteristic function".into(),
-            ));
-        }
-
-        let c_tilde = gamma.sub(r_minus.mul(d_cur).scale(eps2 * 0.5));
-        let num_d = d_cur.mul(exp_neg_d).add(c_tilde.mul(s_d));
-        let d_next = num_d.div(denom);
-
-        let log_term = eta_r.mul(s_d).scale_f64(2.0).mul(cplx_log1p_over_x(w));
-        let int_d = r_minus.scale_f64(dt).sub(log_term);
+        let (d_next, int_d) =
+            step_sv_cheyette_riccati_segment(d_cur, beta, gamma, eps2, dt, mid_strip)
+                .map_err(|msg| RatesError::InvalidInput(msg.into()))?;
         c_acc = c_acc.add(int_d.scale(model.theta_v));
         d_cur = d_next;
     }
 
     Ok(c_acc.add(d_cur.scale(model.v0)))
+}
+
+/// Exact branch-cut-free Riccati step over length `dt` for
+/// $D'(\tau) = \gamma - \beta D + \frac{1}{2}\varepsilon_v^2 D^2$, returning
+/// $(D(\Delta t), \int_0^{\Delta t} D(\tau)\,d\tau)$ smoothly across both
+/// $\varepsilon_v \to 0^+$ and $\mathrm{disc} = \beta^2 - 2\varepsilon_v^2\gamma \to 0$.
+pub(crate) fn step_sv_cheyette_riccati_segment<T: Real>(
+    d_cur: Cplx<T>,
+    beta: Cplx<T>,
+    gamma: Cplx<T>,
+    eps2: T,
+    dt: f64,
+    mid_strip: bool,
+) -> Result<(Cplx<T>, Cplx<T>), &'static str> {
+    if dt <= 0.0 {
+        return Ok((d_cur, Cplx::zero()));
+    }
+    let c = eps2 * 0.5;
+    let c_val = c.val();
+    let disc = beta.mul(beta).sub(gamma.scale(eps2 * 2.0));
+    let d_norm = disc.primal_norm_sq().sqrt().sqrt();
+    let b_norm = beta.primal_norm_sq().sqrt();
+    let c_d_norm = c_val * d_cur.primal_norm_sq().sqrt();
+    let rate = d_norm.max(b_norm).max(c_d_norm);
+
+    // Tier 1: Analytic 18-term ODE Taylor series when `rate * dt <= 0.16`
+    // (sqrt-free and 1/eps^2-free; exact across disc = 0, beta = 0, and eps_v = 0).
+    if rate * dt <= 0.16 {
+        let mut coeffs = [Cplx::zero(); 18];
+        coeffs[0] = d_cur;
+        let mut sum_d = d_cur;
+        let mut sum_int = d_cur.scale_f64(dt);
+        let mut h_pow = dt;
+        for n in 0..17 {
+            let mut sq = Cplx::zero();
+            for j in 0..=n {
+                sq = sq.add(coeffs[j].mul(coeffs[n - j]));
+            }
+            let rhs = if n == 0 {
+                gamma.sub(beta.mul(coeffs[0])).add(sq.scale(c))
+            } else {
+                sq.scale(c).sub(beta.mul(coeffs[n]))
+            };
+            let cn1 = rhs.scale_f64(1.0 / ((n + 1) as f64));
+            coeffs[n + 1] = cn1;
+            sum_d = sum_d.add(cn1.scale_f64(h_pow));
+            h_pow *= dt;
+            sum_int = sum_int.add(cn1.scale_f64(h_pow / ((n + 2) as f64)));
+        }
+        return Ok((sum_d, sum_int));
+    }
+
+    // Tier 2: Analytic 8-term even cosh/sinhc series in z = disc * dt^2 / 4 when
+    // `d_norm * dt <= 0.08` (avoids conical sqrt(0) singularity in Dual/Dual2/TapeVar).
+    if d_norm * dt <= 0.08 {
+        const COSH_COEFFS: [f64; 8] = [
+            1.0,
+            1.0 / 2.0,
+            1.0 / 24.0,
+            1.0 / 720.0,
+            1.0 / 40_320.0,
+            1.0 / 3_628_800.0,
+            1.0 / 479_001_600.0,
+            1.0 / 87_178_291_200.0,
+        ];
+        const SINHC_COEFFS: [f64; 8] = [
+            1.0,
+            1.0 / 6.0,
+            1.0 / 120.0,
+            1.0 / 5_040.0,
+            1.0 / 362_880.0,
+            1.0 / 39_916_800.0,
+            1.0 / 6_227_020_800.0,
+            1.0 / 1_307_674_368_000.0,
+        ];
+        if c_val <= 1e-24 {
+            return Err("degenerate Riccati step with vanishing epsilon_v");
+        }
+        let z = disc.scale_f64(0.25 * dt * dt);
+        let mut c0 = Cplx::zero();
+        for &ck in COSH_COEFFS.iter().rev() {
+            c0 = c0.mul(z);
+            c0.re += T::from_f64(ck);
+        }
+        let mut sh0 = Cplx::zero();
+        for &sk in SINHC_COEFFS.iter().rev() {
+            sh0 = sh0.mul(z);
+            sh0.re += T::from_f64(sk);
+        }
+        let s = sh0.scale_f64(dt);
+        let half_b_s = beta.scale_f64(0.5).mul(s);
+        let p_even = c0.sub(half_b_s).mul(d_cur).add(gamma.mul(s));
+        let q_even = c0.add(half_b_s).sub(s.mul(d_cur).scale(c));
+        let q_abs = q_even.primal_norm_sq().sqrt();
+        if !q_abs.is_finite() || (q_abs + q_even.re.val()) <= 1e-14 {
+            return Err("singular Riccati denominator in SV-Cheyette characteristic function");
+        }
+        let d_next = p_even.div(q_even);
+        let int_d = beta
+            .scale_f64(0.5 * dt)
+            .sub(q_even.ln_cut_plane())
+            .scale(T::one() / c);
+        return Ok((d_next, int_d));
+    }
+
+    // Tier 3: Standard AMS branch (d_norm * dt > 0.08 => disc bounded away from 0).
+    let d_root = disc.sqrt_right_half();
+    let d_dt = d_root.scale_f64(dt);
+    let exp_neg_d = Cplx::new(-d_dt.re, -d_dt.im).exp();
+    let s_d = cplx_decay_ratio(d_dt).scale_f64(dt);
+
+    // Compute fixed point r_- = (beta - d) / eps^2 = 2 * gamma / (beta + d)
+    // without cancellation in either half-plane and smoothly as eps -> 0.
+    let beta_plus_d = beta.add(d_root);
+    let beta_minus_d = beta.sub(d_root);
+    let use_plus =
+        beta_plus_d.primal_norm_sq() >= beta_minus_d.primal_norm_sq() || eps2.val() <= 1e-16;
+    let r_minus = if use_plus {
+        gamma.scale_f64(2.0).div(beta_plus_d)
+    } else {
+        beta_minus_d.scale(T::one() / eps2)
+    };
+
+    let eta_r = r_minus.sub(d_cur).scale_f64(0.5);
+    let w = eta_r.mul(s_d).scale(eps2);
+    let denom = Cplx::one().add(w);
+    if denom.primal_norm_sq() <= if mid_strip { 1e-28 } else { 1e-24 } {
+        return Err("singular Riccati denominator in SV-Cheyette characteristic function");
+    }
+
+    let c_tilde = gamma.sub(r_minus.mul(d_cur).scale(c));
+    let num_d = d_cur.mul(exp_neg_d).add(c_tilde.mul(s_d));
+    let d_next = num_d.div(denom);
+
+    let log_term = eta_r.mul(s_d).scale_f64(2.0).mul(cplx_log1p_over_x(w));
+    let int_d = r_minus.scale_f64(dt).sub(log_term);
+    Ok((d_next, int_d))
 }
 
 /// Builds prefix-nested geometric panels `[0, u0], [u0, 2*u0], ...` up to `u_max` with a
@@ -1077,11 +1171,15 @@ fn eval_real_shifted_exponent(
             let r_m = if beta >= 0.0 || eps2 <= 1e-16 {
                 let bp = beta + d;
                 if bp.abs() <= 1e-24 {
-                    c_acc += model.theta_v * (d_cur * dt + 0.5 * gamma * dt * dt);
-                    d_cur += gamma * dt;
-                    continue;
+                    if eps2 <= 1e-16 {
+                        c_acc += model.theta_v * (d_cur * dt + 0.5 * gamma * dt * dt);
+                        d_cur += gamma * dt;
+                        continue;
+                    }
+                    0.0
+                } else {
+                    2.0 * gamma / bp
                 }
-                2.0 * gamma / bp
             } else {
                 (beta - d) / eps2
             };

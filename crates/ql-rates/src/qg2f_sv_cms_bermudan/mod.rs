@@ -29,7 +29,7 @@ use thiserror::Error;
 pub mod adi_and_lsmc;
 pub mod calibration_ift;
 pub mod projection_riccati;
-pub mod simd_aad;
+mod simd_aad;
 pub mod simd_qe_mc;
 pub use adi_and_lsmc::*;
 pub use calibration_ift::*;
@@ -69,187 +69,7 @@ pub enum Qg2fSvError {
 // Internal complex & smooth special-function helpers over generic `T: Real`
 // ---------------------------------------------------------------------------
 
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(super) struct Cplx<T: Real> {
-    pub(super) re: T,
-    pub(super) im: T,
-}
-
-impl<T: Real> Cplx<T> {
-    #[inline]
-    pub(super) fn zero() -> Self {
-        Self {
-            re: T::zero(),
-            im: T::zero(),
-        }
-    }
-
-    #[inline]
-    pub(super) fn one() -> Self {
-        Self {
-            re: T::one(),
-            im: T::zero(),
-        }
-    }
-
-    #[inline]
-    pub(super) fn from_real(re: T) -> Self {
-        Self { re, im: T::zero() }
-    }
-
-    #[inline]
-    pub(super) fn new(re: T, im: T) -> Self {
-        Self { re, im }
-    }
-
-    #[inline]
-    pub(super) fn add(self, rhs: Self) -> Self {
-        Self {
-            re: self.re + rhs.re,
-            im: self.im + rhs.im,
-        }
-    }
-
-    #[inline]
-    pub(super) fn sub(self, rhs: Self) -> Self {
-        Self {
-            re: self.re - rhs.re,
-            im: self.im - rhs.im,
-        }
-    }
-
-    #[inline]
-    pub(super) fn mul(self, rhs: Self) -> Self {
-        Self {
-            re: self.re * rhs.re - self.im * rhs.im,
-            im: self.re * rhs.im + self.im * rhs.re,
-        }
-    }
-
-    #[inline]
-    pub(super) fn scale(self, s: T) -> Self {
-        Self {
-            re: self.re * s,
-            im: self.im * s,
-        }
-    }
-
-    #[inline]
-    pub(super) fn scale_f64(self, s: f64) -> Self {
-        Self {
-            re: self.re * s,
-            im: self.im * s,
-        }
-    }
-
-    #[inline]
-    fn norm_sq(self) -> T {
-        self.re * self.re + self.im * self.im
-    }
-
-    #[inline]
-    pub(super) fn primal_norm_sq(self) -> f64 {
-        let r = self.re.val();
-        let i = self.im.val();
-        r * r + i * i
-    }
-
-    #[inline]
-    pub(super) fn div(self, rhs: Self) -> Self {
-        let den = rhs.norm_sq();
-        Self {
-            re: (self.re * rhs.re + self.im * rhs.im) / den,
-            im: (self.im * rhs.re - self.re * rhs.im) / den,
-        }
-    }
-
-    #[inline]
-    pub(super) fn exp(self) -> Self {
-        let r = self.re.exp();
-        Self {
-            re: r * self.im.cos(),
-            im: r * self.im.sin(),
-        }
-    }
-
-    #[inline]
-    pub(super) fn expm1(self) -> Self {
-        if self.primal_norm_sq() <= 0.04 {
-            let mut p = Self::one();
-            for k in (2..=18).rev() {
-                p = Self::one().add(self.mul(p).scale_f64(1.0 / k as f64));
-            }
-            self.mul(p)
-        } else {
-            self.exp().sub(Self::one())
-        }
-    }
-
-    #[inline]
-    pub(super) fn sqrt_cut_plane(self) -> Self {
-        let r = self.norm_sq().sqrt();
-        let w_re = ((r + self.re) * 0.5).sqrt();
-        let w_im = self.im / (w_re * 2.0);
-        Self { re: w_re, im: w_im }
-    }
-
-    #[inline]
-    pub(super) fn sqrt_right_half(self) -> Self {
-        let r = self.norm_sq().sqrt();
-        if self.re.val() >= 0.0 {
-            let w_re = ((r + self.re) * 0.5).sqrt();
-            let w_im = self.im / (w_re * 2.0);
-            Self { re: w_re, im: w_im }
-        } else {
-            let sgn = if self.im.val() >= 0.0 { 1.0 } else { -1.0 };
-            let w_im = ((r - self.re) * 0.5).sqrt() * sgn;
-            let w_re = self.im / (w_im * 2.0);
-            Self { re: w_re, im: w_im }
-        }
-    }
-
-    #[inline]
-    fn ln_cut_plane(self) -> Self {
-        let r2 = self.norm_sq();
-        let r = r2.sqrt();
-        let arg = (self.im / (r + self.re)).atan() * 2.0;
-        Self {
-            re: r2.ln() * 0.5,
-            im: arg,
-        }
-    }
-}
-
-#[inline]
-pub(super) fn cplx_decay_ratio<T: Real>(z: Cplx<T>) -> Cplx<T> {
-    if z.primal_norm_sq() <= 0.04 {
-        let mut p = Cplx::one();
-        for k in (2..=18).rev() {
-            p = Cplx::one().sub(z.mul(p).scale_f64(1.0 / k as f64));
-        }
-        p
-    } else {
-        Cplx::one().sub(Cplx::new(-z.re, -z.im).exp()).div(z)
-    }
-}
-
-#[inline]
-pub(super) fn cplx_log1p_over_x<T: Real>(w: Cplx<T>) -> Cplx<T> {
-    if w.primal_norm_sq() <= 1e-4 {
-        let mut p = Cplx::from_real(T::from_f64(-1.0 / 16.0));
-        for k in (1..16).rev() {
-            let c = if k % 2 == 0 {
-                -1.0 / k as f64
-            } else {
-                1.0 / k as f64
-            };
-            p = w.mul(p).add(Cplx::from_real(T::from_f64(c)));
-        }
-        p
-    } else {
-        Cplx::one().add(w).ln_cut_plane().div(w)
-    }
-}
+pub(super) use crate::sv_cheyette_swaption_cms::Cplx;
 
 #[inline]
 pub(crate) fn real_log1p_over_x<T: Real>(x: T) -> T {
@@ -458,14 +278,13 @@ pub(crate) fn checked_df<T: Real, C: YieldTermStructure<T> + ?Sized>(
     t: f64,
     label: &'static str,
 ) -> Result<T, Qg2fSvError> {
-    if !t.is_finite() || t < 0.0 {
-        return Err(Qg2fSvError::InvalidSchedule(label));
-    }
-    let df = curve.discount_factor(t);
-    if !df.all_lanes_finite() || df.val() <= 0.0 {
-        return Err(Qg2fSvError::InvalidDiscountFactor(label));
-    }
-    Ok(df)
+    crate::checked_discount_factor(
+        curve,
+        t,
+        label,
+        Qg2fSvError::InvalidSchedule,
+        Qg2fSvError::InvalidDiscountFactor,
+    )
 }
 
 pub(crate) fn validate_swap_schedule(min_time: f64, swap_times: &[f64]) -> Result<(), Qg2fSvError> {
@@ -776,7 +595,10 @@ impl<T: Real> Qg2fSvModel<T> {
                 return p;
             }
         }
-        *self.pillars.last().expect("validated non-empty pillars")
+        self.pillars
+            .last()
+            .copied()
+            .unwrap_or_else(|| Qg2fSvPillar::gaussian(0.0, T::zero(), T::zero()))
     }
 
     /// Exact analytical $2 \times 2$ Lyapunov closure $\bar Y(t) = [\bar y_{11}(t), \bar y_{12}(t), \bar y_{22}(t)]$
@@ -825,7 +647,9 @@ impl<T: Real> Qg2fSvModel<T> {
             prev_t = seg_end;
         }
         if prev_t < t {
-            let last = self.pillars.last().expect("validated non-empty");
+            let Some(last) = self.pillars.last() else {
+                return [T::zero(), T::zero(), T::zero()];
+            };
             add_seg(prev_t, t, last.sigma_1, last.sigma_2);
         }
         [y11, y12, y22]

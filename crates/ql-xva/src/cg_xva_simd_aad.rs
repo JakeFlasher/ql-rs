@@ -714,7 +714,13 @@ pub(crate) struct SimdPricingCtx<'a> {
 
 impl SimdPricingCtx<'_> {
     #[inline]
-    fn discount_bond(&self, ccy_idx: usize, t: f64, big_t: f64, z_t: TapeVar8) -> TapeVar8 {
+    pub(crate) fn discount_bond(
+        &self,
+        ccy_idx: usize,
+        t: f64,
+        big_t: f64,
+        z_t: TapeVar8,
+    ) -> TapeVar8 {
         if (big_t - t).abs() <= 1e-15 {
             return TapeVar8::one();
         }
@@ -732,7 +738,7 @@ impl SimdPricingCtx<'_> {
     }
 
     #[inline]
-    fn fx_spot(&self, state: &[TapeVar8], ccy_idx: usize) -> TapeVar8 {
+    pub(crate) fn fx_spot(&self, state: &[TapeVar8], ccy_idx: usize) -> TapeVar8 {
         if ccy_idx == 0 {
             TapeVar8::one()
         } else {

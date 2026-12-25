@@ -146,7 +146,6 @@ pub(crate) struct PreparedHeston<S: MlqmcScalar> {
     pub(crate) rule: HestonIntegratedVarRule,
     pub(crate) use_cond_pre: bool,
     pub(crate) antithetic_fine_pair: bool,
-    pub(crate) deterministic_vol: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -200,11 +199,8 @@ impl<S: MlqmcScalar> PreparedHeston<S> {
         };
 
         // Martingale coefficient A * sigma_v = rho * (1 + gamma * kappa * dt - 0.5 * gamma * rho * sigma_v * dt).
-        let a_sigma = if self.deterministic_vol {
-            S::zero()
-        } else {
-            self.rho * (S::one() + gamma * x - (gamma * self.rho * self.sigma_v * dt).mul_f64(0.5))
-        };
+        let a_sigma =
+            self.rho * (S::one() + gamma * x - (gamma * self.rho * self.sigma_v * dt).mul_f64(0.5));
 
         QeTimeStepConstants {
             dt,
@@ -250,18 +246,7 @@ fn advance_smooth_qe_step<S: MlqmcScalar>(
 ) -> Result<SmoothQeStepResult<S>, MlqmcError> {
     let start = v * c.decay;
     let m = start + c.immigration;
-    if h.deterministic_vol || any_active_lane_le(m, 0.0, valid_lanes) {
-        if h.deterministic_vol {
-            let iv_total = c.c0_iv + c.gamma * c.dt * (v + m);
-            let iv_perp = h.one_minus_rho2 * iv_total;
-            return Ok(SmoothQeStepResult {
-                next_v: m.max_val(S::zero()),
-                excess_log_return: S::zero(),
-                orthogonal_integrated_var: iv_perp.max_val(S::zero()),
-                psi: S::zero(),
-                blend_weight: S::zero(),
-            });
-        }
+    if any_active_lane_le(m, 0.0, valid_lanes) {
         return Err(MlqmcError::Numerical(
             "Heston conditional mean variance reached zero",
         ));
@@ -316,15 +301,18 @@ fn advance_smooth_qe_step<S: MlqmcScalar>(
         (beta_q * (z_v - beta_q / den_q)).mul_f64(2.0) + h_q * z_v * z_v + den_q.ln().mul_f64(0.5);
 
     // --- Exponential + point-mass branch (exact for psi >= 1.8, smooth on psi >= 1.2) ---
-    let psi_e = psi.max_val(S::from_f64(QE_PSI_EXP_CLAMP));
-    let scale = (m * (psi_e + S::one())).mul_f64(0.5);
-    let q_prob = S::from_f64(2.0) / (psi_e + S::one());
-    let log_tail = smooth_log_right_tail(z_v, valid_lanes);
-    let draw_e = (q_prob.ln() - log_tail).max_val(S::zero());
-    let v_exp = scale * draw_e;
-    let rel_e = (c.a_sigma / h.sigma_v) * scale;
-    let den_e_raw = S::one() - rel_e;
-    if any_exp_active {
+    // Guard `/ h.sigma_v` behind `any_exp_active` so `sigma_v -> 0+` and `sigma_v == 0.0`
+    // flow smoothly through the cancellation-free quadratic branch without division by zero.
+    let (next_v, excess) = if any_exp_active {
+        let psi_e = psi.max_val(S::from_f64(QE_PSI_EXP_CLAMP));
+        let scale = (m * (psi_e + S::one())).mul_f64(0.5);
+        let q_prob = S::from_f64(2.0) / (psi_e + S::one());
+        let log_tail = smooth_log_right_tail(z_v, valid_lanes);
+        let draw_e = (q_prob.ln() - log_tail).max_val(S::zero());
+        let v_exp = scale * draw_e;
+        let sigma_safe = h.sigma_v.max_val(S::from_f64(1e-30));
+        let rel_e = (c.a_sigma / sigma_safe) * scale;
+        let den_e_raw = S::one() - rel_e;
         let den_arr = den_e_raw.primal_lanes();
         for lane in 0..lanes {
             if psi_arr[lane] > QE_PSI_MID - QE_PSI_HALF_WIDTH
@@ -335,14 +323,18 @@ fn advance_smooth_qe_step<S: MlqmcScalar>(
                 ));
             }
         }
-    }
-    let den_e = den_e_raw.max_val(S::from_f64(1e-6));
-    let log_mgf_e = (q_prob * (rel_e / den_e)).ln_1p();
-    let excess_exp = rel_e * draw_e - log_mgf_e;
+        let den_e = den_e_raw.max_val(S::from_f64(1e-6));
+        let log_mgf_e = (q_prob * (rel_e / den_e)).ln_1p();
+        let excess_exp = rel_e * draw_e - log_mgf_e;
 
-    // C^2 quintic convex combination (guarantees next_v >= 0 everywhere).
-    let next_v = one_m_w * v_quad + w * v_exp;
-    let excess = one_m_w * excess_quad + w * excess_exp;
+        // C^2 quintic convex combination (guarantees next_v >= 0 everywhere).
+        (
+            one_m_w * v_quad + w * v_exp,
+            one_m_w * excess_quad + w * excess_exp,
+        )
+    } else {
+        (v_quad, excess_quad)
+    };
 
     // Integrated orthogonal variance over [t, t + dt].
     let iv_total = c.c0_iv + c.gamma * c.dt * (v + next_v);
@@ -657,7 +649,6 @@ pub(crate) fn prepare_heston_generic<S: MlqmcScalar>(
             "Heston correlation rho must be finite and in [-1, 1]",
         ));
     }
-    let deterministic_vol = sigma_v.primal_lanes()[0] <= 1e-15;
     let one_minus_rho2 = (S::one() - rho) * (S::one() + rho);
     Ok(PreparedHeston {
         spot,
@@ -676,7 +667,6 @@ pub(crate) fn prepare_heston_generic<S: MlqmcScalar>(
         rule,
         use_cond_pre,
         antithetic_fine_pair,
-        deterministic_vol,
     })
 }
 
@@ -715,38 +705,37 @@ pub(crate) fn validate_heston_payoff_generic<S: MlqmcScalar>(
     }
 }
 
-pub(crate) fn map_heston_payoff_real<T: Real>(
-    p: &HestonMlqmcPayoff<T>,
-) -> HestonMlqmcPayoff<RealScalar<T>> {
+pub(crate) fn map_heston_payoff<A: Copy, B>(
+    p: &HestonMlqmcPayoff<A>,
+    mut f: impl FnMut(A) -> B,
+) -> HestonMlqmcPayoff<B> {
     match p {
-        HestonMlqmcPayoff::EuropeanCall { strike } => HestonMlqmcPayoff::EuropeanCall {
-            strike: RealScalar(*strike),
-        },
-        HestonMlqmcPayoff::EuropeanPut { strike } => HestonMlqmcPayoff::EuropeanPut {
-            strike: RealScalar(*strike),
-        },
+        HestonMlqmcPayoff::EuropeanCall { strike } => {
+            HestonMlqmcPayoff::EuropeanCall { strike: f(*strike) }
+        }
+        HestonMlqmcPayoff::EuropeanPut { strike } => {
+            HestonMlqmcPayoff::EuropeanPut { strike: f(*strike) }
+        }
         HestonMlqmcPayoff::DigitalCall { strike, payout } => HestonMlqmcPayoff::DigitalCall {
-            strike: RealScalar(*strike),
-            payout: RealScalar(*payout),
+            strike: f(*strike),
+            payout: f(*payout),
         },
         HestonMlqmcPayoff::DigitalPut { strike, payout } => HestonMlqmcPayoff::DigitalPut {
-            strike: RealScalar(*strike),
-            payout: RealScalar(*payout),
+            strike: f(*strike),
+            payout: f(*payout),
         },
         HestonMlqmcPayoff::ArithmeticAsianCall { strike } => {
-            HestonMlqmcPayoff::ArithmeticAsianCall {
-                strike: RealScalar(*strike),
-            }
+            HestonMlqmcPayoff::ArithmeticAsianCall { strike: f(*strike) }
         }
         HestonMlqmcPayoff::DownAndOutCall { strike, barrier } => {
             HestonMlqmcPayoff::DownAndOutCall {
-                strike: RealScalar(*strike),
-                barrier: RealScalar(*barrier),
+                strike: f(*strike),
+                barrier: f(*barrier),
             }
         }
         HestonMlqmcPayoff::UpAndOutCall { strike, barrier } => HestonMlqmcPayoff::UpAndOutCall {
-            strike: RealScalar(*strike),
-            barrier: RealScalar(*barrier),
+            strike: f(*strike),
+            barrier: f(*barrier),
         },
     }
 }
@@ -801,7 +790,7 @@ impl HestonMlqmcEvaluator {
             spec.antithetic_fine_pair,
             1,
         )?;
-        let payoff_s = map_heston_payoff_real(payoff);
+        let payoff_s = map_heston_payoff(payoff, RealScalar);
         validate_heston_payoff_generic(&payoff_s, 1)?;
         let factors = if heston_uses_1factor(&heston, &payoff_s) {
             1
@@ -830,7 +819,7 @@ impl HestonMlqmcEvaluator {
             self.trees.resize_with(level + 1, Vec::new);
         }
         let dirs = if let Some(existing) = &self.directions[level] {
-            Arc::clone(existing)
+            Some(Arc::clone(existing))
         } else {
             let built = shared_sobol_directions(
                 dim,
@@ -838,7 +827,9 @@ impl HestonMlqmcEvaluator {
                 self.cfg.direction_seed,
                 self.cfg.scramble_mode,
             )?;
-            self.directions[level] = Some(Arc::clone(&built));
+            if let Some(arc) = &built {
+                self.directions[level] = Some(Arc::clone(arc));
+            }
             built
         };
         if self.trees[level].len() <= replicate {
@@ -846,6 +837,7 @@ impl HestonMlqmcEvaluator {
         }
         if self.trees[level][replicate].is_none() {
             let stream = HierarchicalSobolStream::from_shared_directions(
+                dim,
                 dirs,
                 self.cfg.sobol_family,
                 self.cfg.direction_seed,
@@ -940,7 +932,7 @@ pub fn try_price_heston_mlqmc_real<T: Real>(
             spec.antithetic_fine_pair,
             1,
         )?;
-        let payoff_s = map_heston_payoff_real(payoff);
+        let payoff_s = map_heston_payoff(payoff, RealScalar);
         validate_heston_payoff_generic(&payoff_s, 1)?;
         let factors = if heston_uses_1factor(&heston, &payoff_s) {
             1
@@ -962,7 +954,8 @@ pub fn try_price_heston_mlqmc_real<T: Real>(
             for r in 0..alloc.replicates {
                 let scramble_seed = derive_mlqmc_scramble_seed(alloc.seed, level, r);
                 let stream = HierarchicalSobolStream::from_shared_directions(
-                    Arc::clone(&dirs),
+                    dim,
+                    dirs.clone(),
                     alloc.sobol_family,
                     alloc.direction_seed,
                     scramble_seed,

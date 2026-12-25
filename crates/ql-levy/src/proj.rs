@@ -21,7 +21,7 @@ use ql_ad::Real;
 use ql_instruments::OptionType;
 
 /// 5-point Gauss-Legendre nodes mapped onto $[0, 1]$.
-const GL5_UNIT_NODES: [f64; 5] = [
+pub(crate) const GL5_UNIT_NODES: [f64; 5] = [
     0.046_910_077_030_668_004,
     0.230_765_344_947_158_45,
     0.5,
@@ -30,7 +30,7 @@ const GL5_UNIT_NODES: [f64; 5] = [
 ];
 
 /// 5-point Gauss-Legendre weights mapped onto $[0, 1]$ (summing to $1$).
-const GL5_UNIT_WEIGHTS: [f64; 5] = [
+pub(crate) const GL5_UNIT_WEIGHTS: [f64; 5] = [
     0.118_463_442_528_094_54,
     0.239_314_335_249_683_24,
     0.284_444_444_444_444_44,
@@ -537,7 +537,7 @@ fn cplx_solve_multi_rhs<T: Real>(
 }
 
 /// Scaling-and-squaring diagonal `[6/6]` Padé matrix exponential $\exp(A)$ over `(T, T)`.
-fn cplx_mat_exp<T: Real>(a: &[(T, T)], m: usize) -> Result<Vec<(T, T)>, LevyProjError> {
+pub(crate) fn cplx_mat_exp<T: Real>(a: &[(T, T)], m: usize) -> Result<Vec<(T, T)>, LevyProjError> {
     let mut norm1 = 0.0_f64;
     for j in 0..m {
         let mut col_sum = 0.0_f64;
@@ -653,7 +653,7 @@ fn sinhc_smooth<T: Real>(u: T) -> T {
 
 /// Overflow- and cancellation-safe $\ln(1 + e^z)$ preserving all `Dual2` jets.
 #[inline]
-fn softplus<T: Real>(z: T) -> T {
+pub(crate) fn softplus<T: Real>(z: T) -> T {
     if z.val() > 0.0 {
         z + (-z).exp().ln_1p()
     } else {
@@ -663,7 +663,7 @@ fn softplus<T: Real>(z: T) -> T {
 
 /// Cancellation-safe $\operatorname{asinh}(x) = \ln(x + \sqrt{x^2 + 1})$.
 #[inline]
-fn asinh_smooth<T: Real>(x: T) -> T {
+pub(crate) fn asinh_smooth<T: Real>(x: T) -> T {
     let root = (x * x + T::one()).sqrt();
     if x.val() >= 0.0 {
         (x + root).ln()
@@ -674,7 +674,7 @@ fn asinh_smooth<T: Real>(x: T) -> T {
 
 /// Evaluate centered primal B-spline $\varphi^{(p)}(y)$ at $y$.
 #[inline]
-fn eval_primal_bspline<T: Real>(y: T, order: ProjSplineOrder) -> T {
+pub(crate) fn eval_primal_bspline<T: Real>(y: T, order: ProjSplineOrder) -> T {
     let ay = if y.val() >= 0.0 { y } else { -y };
     match order {
         ProjSplineOrder::Linear => {
@@ -701,7 +701,7 @@ fn eval_primal_bspline<T: Real>(y: T, order: ProjSplineOrder) -> T {
 /// B-spline generator at dimensionless frequency $\xi = \omega / a = \omega \Delta x$, normalized
 /// so $\zeta_p(0) = 1$, with an explicit Taylor guard for $|\omega / a| < 10^{-4}$.
 #[inline]
-fn dual_bspline_symbol<T: Real>(xi: T, order: ProjSplineOrder) -> T {
+pub(crate) fn dual_bspline_symbol<T: Real>(xi: T, order: ProjSplineOrder) -> T {
     if xi.val().abs() < 1e-4 {
         let xi2 = xi * xi;
         let xi4 = xi2 * xi2;
@@ -738,7 +738,7 @@ fn dual_bspline_symbol<T: Real>(xi: T, order: ProjSplineOrder) -> T {
 
 /// Exact exponential moment $\Upsilon_p(\Delta x) = \int_{-\infty}^\infty e^{u\Delta x} \varphi^{(p)}(u)\,du$.
 #[inline]
-fn bspline_exp_moment<T: Real>(dx: T, order: ProjSplineOrder) -> T {
+pub(crate) fn bspline_exp_moment<T: Real>(dx: T, order: ProjSplineOrder) -> T {
     let sh = sinhc_smooth(dx * 0.5);
     let sh2 = sh * sh;
     match order {
@@ -773,7 +773,7 @@ fn validate_levy_model<T: Real, M: LevyModel<T>>(model: &M) -> Result<T, LevyPro
     Ok(comp)
 }
 
-fn cumulant_half_width<T: Real>(c1: T, c2: T, c4: T) -> Result<T, LevyProjError> {
+pub(crate) fn cumulant_half_width<T: Real>(c1: T, c2: T, c4: T) -> Result<T, LevyProjError> {
     if !c1.all_lanes_finite() || !c2.all_lanes_finite() || !c4.all_lanes_finite() || c2.val() < 0.0
     {
         return Err(LevyProjError::InvalidModel("invalid Levy cumulants"));
@@ -806,7 +806,7 @@ fn cumulant_half_width_f64(c1: f64, c2: f64, c4: f64) -> Result<f64, LevyProjErr
 
 /// Project characteristic-function samples $\phi_X(\omega_k)$ ($k = 0, \dots, 2K-1$) onto $K$ B-spline
 /// knots $x_j = x_{\min} + j \Delta x$.
-fn project_from_cf_samples<T: Real>(
+pub(crate) fn project_from_cf_samples<T: Real>(
     cf_samples: &[(T, T)],
     x_min: T,
     dx: T,
@@ -932,7 +932,7 @@ pub fn project_levy_transition_density<T: Real, M: LevyModel<T>>(
 /// Integrate $(A e^{x_j + u\Delta x} - K_{\text{eff}})_+$ (or Put) against $\varphi^{(p)}(u)$
 /// restricted to $u \in [u_{\text{clip\_lo}}, u_{\text{clip\_hi}}]$.
 #[allow(clippy::too_many_arguments)]
-fn bspline_clipped_vanilla_inner_product<T: Real>(
+pub(crate) fn bspline_clipped_vanilla_inner_product<T: Real>(
     spot_scale: T,
     strike_eff: T,
     x_j: T,
@@ -1025,7 +1025,7 @@ fn cubic_cell_quadrature_table<const M: usize>(shift: isize) -> [[f64; M]; 4] {
 
 /// Compute one-sided B-spline inner products $\theta_j = \frac{1}{\Delta x}\int_{x_{r_{\min}}}^{x_{r_{\max}}} V(y)\varphi^{(p)}((y-x_j)/\Delta x)\,dy$
 /// using strictly interior/one-sided stencils within `values[0..=(r_max - r_min)]` so jumps at `r_min` or `r_max` are never crossed.
-fn accumulate_onesided_continuation_quadrature<T: Real>(
+pub(crate) fn accumulate_onesided_continuation_quadrature<T: Real>(
     region_values: &[T],
     r_min: usize,
     k_basis: usize,
@@ -1593,7 +1593,7 @@ fn price_proj_occupation_impl<T: Real, M: LevyModel<T>>(
 
 /// Precomputed $5 \times 4$ cubic B-spline evaluations $\varphi^{(3)}(s_q - r)$ at `GL5_UNIT_NODES`
 /// for local basis offsets $r \in \{-1, 0, 1, 2\}$.
-fn gl5_cubic_basis_weights() -> [[f64; 4]; 5] {
+pub(crate) fn gl5_cubic_basis_weights() -> [[f64; 4]; 5] {
     let mut out = [[0.0_f64; 4]; 5];
     let r_vals = [-1.0_f64, 0.0, 1.0, 2.0];
     for q in 0..5 {
@@ -2152,7 +2152,7 @@ fn build_cir_sinh_ctmc_generator<T: Real>(
     let reg_gap = (dv * dv + v_mid * v_mid).sqrt();
     let v_hi_ref = v_mid + reg_gap * 0.25;
     let spread = sv.xi * (v_hi_ref * expiry).sqrt() + reg_gap * 0.5;
-    let floor_v = v_mid * 0.02;
+    let floor_v = (sv.v0 * sv.theta / v_mid) * 0.02;
     let cand_min = v_mid - spread * 3.0;
     let min_diff = cand_min - floor_v;
     let v_min = (cand_min + floor_v + (min_diff * min_diff + floor_v * floor_v).sqrt()) * 0.5;

@@ -13,16 +13,15 @@ use super::bridge::{
     shared_sobol_directions,
 };
 use super::gbm_local_vol::{
-    GbmLocalVolMlqmcSpec, GbmWorkspace, MlqmcPayoff, TwoAssetBarrierPayoff,
-    eval_gbm_coupled_sample, prepare_gbm_market_generic, prepare_payoff_generic,
+    GbmLocalVolMlqmcSpec, GbmWorkspace, MlqmcPayoff, eval_gbm_coupled_sample, map_gbm_payoff,
+    prepare_gbm_market_generic, prepare_payoff_generic,
 };
 use super::heston_qe::{
-    HestonMlqmcPayoff, HestonMlqmcSpec, eval_heston_coupled_sample, prepare_heston_generic,
-    validate_heston_payoff_generic,
+    HestonMlqmcPayoff, HestonMlqmcSpec, eval_heston_coupled_sample, map_heston_payoff,
+    prepare_heston_generic, validate_heston_payoff_generic,
 };
-use super::{MlqmcConfig, MlqmcError, MlqmcFixedAllocation, MlqmcScalar};
+use super::{MlqmcConfig, MlqmcError, MlqmcFixedAllocation, MlqmcScalar, rqmc_mean_and_variance};
 use ql_ad::{F64x8, SimdAdjointAccumulator, SimdTapeScope, TapeVar8};
-use std::sync::Arc;
 
 const SIMD_LANES: usize = 8;
 
@@ -77,135 +76,6 @@ pub struct MlqmcHestonSimdAadReport {
     pub chunks_processed: usize,
 }
 
-fn map_payoff_to_tape8(payoff: &MlqmcPayoff<f64>) -> MlqmcPayoff<TapeVar8> {
-    let c = TapeVar8::from_f64;
-    match payoff {
-        MlqmcPayoff::EuropeanCall { strike } => MlqmcPayoff::EuropeanCall { strike: c(*strike) },
-        MlqmcPayoff::EuropeanPut { strike } => MlqmcPayoff::EuropeanPut { strike: c(*strike) },
-        MlqmcPayoff::BasketCall { strike } => MlqmcPayoff::BasketCall { strike: c(*strike) },
-        MlqmcPayoff::BasketPut { strike } => MlqmcPayoff::BasketPut { strike: c(*strike) },
-        MlqmcPayoff::MargrabeExchange => MlqmcPayoff::MargrabeExchange,
-        MlqmcPayoff::ArithmeticAsianCall { strike } => {
-            MlqmcPayoff::ArithmeticAsianCall { strike: c(*strike) }
-        }
-        MlqmcPayoff::ArithmeticAsianPut { strike } => {
-            MlqmcPayoff::ArithmeticAsianPut { strike: c(*strike) }
-        }
-        MlqmcPayoff::BasketDigitalCall { strike, payout } => MlqmcPayoff::BasketDigitalCall {
-            strike: c(*strike),
-            payout: c(*payout),
-        },
-        MlqmcPayoff::BasketDigitalPut { strike, payout } => MlqmcPayoff::BasketDigitalPut {
-            strike: c(*strike),
-            payout: c(*payout),
-        },
-        MlqmcPayoff::WorstOfDigitalCall { strikes, payout } => MlqmcPayoff::WorstOfDigitalCall {
-            strikes: strikes.iter().map(|&k| c(k)).collect(),
-            payout: c(*payout),
-        },
-        MlqmcPayoff::WorstOfDigitalPut { strikes, payout } => MlqmcPayoff::WorstOfDigitalPut {
-            strikes: strikes.iter().map(|&k| c(k)).collect(),
-            payout: c(*payout),
-        },
-        MlqmcPayoff::DownAndOutCall { strike, barrier } => MlqmcPayoff::DownAndOutCall {
-            strike: c(*strike),
-            barrier: c(*barrier),
-        },
-        MlqmcPayoff::UpAndOutCall { strike, barrier } => MlqmcPayoff::UpAndOutCall {
-            strike: c(*strike),
-            barrier: c(*barrier),
-        },
-        MlqmcPayoff::DownAndOutPut { strike, barrier } => MlqmcPayoff::DownAndOutPut {
-            strike: c(*strike),
-            barrier: c(*barrier),
-        },
-        MlqmcPayoff::UpAndOutPut { strike, barrier } => MlqmcPayoff::UpAndOutPut {
-            strike: c(*strike),
-            barrier: c(*barrier),
-        },
-        MlqmcPayoff::OutsideBarrierCall {
-            strike,
-            barrier,
-            is_down,
-        } => MlqmcPayoff::OutsideBarrierCall {
-            strike: c(*strike),
-            barrier: c(*barrier),
-            is_down: *is_down,
-        },
-        MlqmcPayoff::TwoAssetContinuousBarrier {
-            barriers,
-            is_down,
-            payoff: sub,
-        } => MlqmcPayoff::TwoAssetContinuousBarrier {
-            barriers: [c(barriers[0]), c(barriers[1])],
-            is_down: *is_down,
-            payoff: match sub {
-                TwoAssetBarrierPayoff::NoTouchDigital { payout } => {
-                    TwoAssetBarrierPayoff::NoTouchDigital { payout: c(*payout) }
-                }
-                TwoAssetBarrierPayoff::Asset0Call { strike } => {
-                    TwoAssetBarrierPayoff::Asset0Call { strike: c(*strike) }
-                }
-                TwoAssetBarrierPayoff::BasketCall { strike } => {
-                    TwoAssetBarrierPayoff::BasketCall { strike: c(*strike) }
-                }
-                TwoAssetBarrierPayoff::WorstOfCall { strike } => {
-                    TwoAssetBarrierPayoff::WorstOfCall { strike: c(*strike) }
-                }
-            },
-        },
-    }
-}
-
-fn map_heston_payoff_to_tape8(payoff: &HestonMlqmcPayoff<f64>) -> HestonMlqmcPayoff<TapeVar8> {
-    let c = TapeVar8::from_f64;
-    match payoff {
-        HestonMlqmcPayoff::EuropeanCall { strike } => {
-            HestonMlqmcPayoff::EuropeanCall { strike: c(*strike) }
-        }
-        HestonMlqmcPayoff::EuropeanPut { strike } => {
-            HestonMlqmcPayoff::EuropeanPut { strike: c(*strike) }
-        }
-        HestonMlqmcPayoff::DigitalCall { strike, payout } => HestonMlqmcPayoff::DigitalCall {
-            strike: c(*strike),
-            payout: c(*payout),
-        },
-        HestonMlqmcPayoff::DigitalPut { strike, payout } => HestonMlqmcPayoff::DigitalPut {
-            strike: c(*strike),
-            payout: c(*payout),
-        },
-        HestonMlqmcPayoff::ArithmeticAsianCall { strike } => {
-            HestonMlqmcPayoff::ArithmeticAsianCall { strike: c(*strike) }
-        }
-        HestonMlqmcPayoff::DownAndOutCall { strike, barrier } => {
-            HestonMlqmcPayoff::DownAndOutCall {
-                strike: c(*strike),
-                barrier: c(*barrier),
-            }
-        }
-        HestonMlqmcPayoff::UpAndOutCall { strike, barrier } => HestonMlqmcPayoff::UpAndOutCall {
-            strike: c(*strike),
-            barrier: c(*barrier),
-        },
-    }
-}
-
-fn replicate_rqmc_variance(rep_means: &[f64]) -> (f64, f64) {
-    let r = rep_means.len();
-    let rf = r as f64;
-    let mean = rep_means.iter().sum::<f64>() / rf;
-    let var = if r >= 2 {
-        rep_means
-            .iter()
-            .map(|&m| (m - mean) * (m - mean))
-            .sum::<f64>()
-            / (rf * (rf - 1.0))
-    } else {
-        0.0
-    };
-    (mean, var)
-}
-
 /// Prefix-checkpointed 8-lane SIMD reverse-mode AAD pricer for multi-asset
 /// correlated GBM / local-volatility MLQMC.
 ///
@@ -221,16 +91,16 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
     if d == 0 {
         return Err(MlqmcError::InvalidInput("spots must be non-empty"));
     }
+    // Pre-check all level dimensions before computing `d * d` or opening the SIMD tape.
+    for level in 0..alloc.log2_points_per_level.len() {
+        let _ = MlqmcConfig::check_dimension(d, spec.base_steps, level)?;
+    }
     if spec.corr.len() != d * d {
         return Err(MlqmcError::DimensionMismatch {
             expected: d * d,
             actual: spec.corr.len(),
             context: "correlation matrix",
         });
-    }
-    // Pre-check all level dimensions before opening the SIMD tape.
-    for level in 0..alloc.log2_points_per_level.len() {
-        let _ = MlqmcConfig::check_dimension(d, spec.base_steps, level)?;
     }
 
     let _guard = SimdTapeScope::guard();
@@ -292,7 +162,7 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
         spec.pre_integrate,
         SIMD_LANES,
     )?;
-    let payoff_v = map_payoff_to_tape8(payoff);
+    let payoff_v = map_gbm_payoff(payoff, TapeVar8::from_f64);
     let prepared_payoff = prepare_payoff_generic(&market, &payoff_v, SIMD_LANES)?;
 
     SimdTapeScope::set_mark();
@@ -328,7 +198,8 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
         for r in 0..alloc.replicates {
             let scramble_seed = derive_mlqmc_scramble_seed(alloc.seed, level, r);
             let stream = HierarchicalSobolStream::from_shared_directions(
-                Arc::clone(&dirs),
+                dim,
+                dirs.clone(),
                 alloc.sobol_family,
                 alloc.direction_seed,
                 scramble_seed,
@@ -356,7 +227,6 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
                     &fine_buf,
                     coarse_buf.as_deref(),
                     &level0_buf,
-                    valid,
                     &mut ws,
                 );
                 if !MlqmcScalar::all_lanes_finite(out, valid) {
@@ -384,7 +254,7 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
             }
             rep_means.push(rep_sum / (n_points as f64));
         }
-        let (lvl_mean, lvl_var) = replicate_rqmc_variance(&rep_means);
+        let (lvl_mean, lvl_var) = rqmc_mean_and_variance(&rep_means);
         total_price += lvl_mean;
         total_var += lvl_var;
     }
@@ -485,7 +355,7 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
         spec.antithetic_fine_pair,
         SIMD_LANES,
     )?;
-    let payoff_v = map_heston_payoff_to_tape8(payoff);
+    let payoff_v = map_heston_payoff(payoff, TapeVar8::from_f64);
     validate_heston_payoff_generic(&payoff_v, SIMD_LANES)?;
 
     SimdTapeScope::set_mark();
@@ -520,7 +390,8 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
         for r in 0..alloc.replicates {
             let scramble_seed = derive_mlqmc_scramble_seed(alloc.seed, level, r);
             let stream = HierarchicalSobolStream::from_shared_directions(
-                Arc::clone(&dirs),
+                dim,
+                dirs.clone(),
                 alloc.sobol_family,
                 alloc.direction_seed,
                 scramble_seed,
@@ -574,7 +445,7 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
             }
             rep_means.push(rep_sum / (n_points as f64));
         }
-        let (lvl_mean, lvl_var) = replicate_rqmc_variance(&rep_means);
+        let (lvl_mean, lvl_var) = rqmc_mean_and_variance(&rep_means);
         total_price += lvl_mean;
         total_var += lvl_var;
     }

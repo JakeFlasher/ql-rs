@@ -91,18 +91,30 @@ pub fn evaluate_bergomi_forward_start_and_var_strip<T: Real>(
         e_k1[i] = (-s.params.k1 * u_minus_t1).exp();
         e_k2[i] = (-s.params.k2 * u_minus_t1).exp();
     }
+    let w1_sq_s11 = w1 * w1 * sig11;
+    let w2_sq_s22 = w2 * w2 * sig22;
+    let w12_s12 = w1 * w2 * sig12;
     let mut m2 = T::zero();
-    let mut m1_q2 = T::zero();
+    let mut m1_q = T::zero();
     for a in 0..8 {
-        for b in 0..8 {
-            let cy = w1 * w1 * e_k1[a] * e_k1[b] * sig11
-                + w2 * w2 * e_k2[a] * e_k2[b] * sig22
-                + w1 * w2 * (e_k1[a] * e_k2[b] + e_k1[b] * e_k2[a]) * sig12;
-            let w_ab = T::from_f64(GL8_WEIGHTS[a] * GL8_WEIGHTS[b] * 0.25);
-            m1_q2 += xu_arr[a] * xu_arr[b] * w_ab;
-            m2 += xu_arr[a] * xu_arr[b] * cy.exp() * w_ab;
+        let xa = xu_arr[a];
+        let wa = GL8_WEIGHTS[a] * 0.5;
+        m1_q += xa * wa;
+        let e1a = e_k1[a];
+        let e2a = e_k2[a];
+        // Diagonal (a == b)
+        let cy_aa = w1_sq_s11 * (e1a * e1a) + w2_sq_s22 * (e2a * e2a) + w12_s12 * (e1a * e2a * 2.0);
+        m2 += xa * xa * cy_aa.exp() * (wa * wa);
+        // Symmetric off-diagonal (b > a)
+        for b in (a + 1)..8 {
+            let cy = w1_sq_s11 * (e1a * e_k1[b])
+                + w2_sq_s22 * (e2a * e_k2[b])
+                + w12_s12 * (e1a * e_k2[b] + e_k1[b] * e2a);
+            let w_ab = wa * GL8_WEIGHTS[b];
+            m2 += xa * xu_arr[b] * cy.exp() * w_ab;
         }
     }
+    let m1_q2 = m1_q * m1_q;
     let nu = (m2 / m1_q2.max_val(T::from_f64(1e-16)))
         .max_val(T::one())
         .ln();
@@ -183,21 +195,56 @@ fn bg_i2<T: Real>(a: T, t: T) -> T {
         t * t * (x + (-x).exp_m1()) / (x * x)
     }
 }
-fn bg_k<T: Real>(a: T, b: T, t: T) -> T {
-    let mut z = T::zero();
-    for (&x, &w) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
-        let s = t * (x + 1.0) * 0.5;
-        z += bg_j(a, s) * bg_j(b, s) * (t * 0.5 * w);
+
+/// Computes the 8 strike-independent Bergomi-Guyon temporal kernel integrals
+/// `(i2_1, i2_2, k11, k22, k12, cross11, cross22, cross12)` using GL8 symmetry
+/// `t - s_i == s_{7 - i}` (16 `bg_j` evaluations instead of 112), evaluating in pure
+/// `f64` whenever `(k1, k2, expiry)` carry no active derivative lanes.
+#[inline]
+fn bg_kernel_integrals_generic<T: Real>(k1: T, k2: T, expiry: T) -> [T; 8] {
+    let i2_1 = bg_i2(k1, expiry);
+    let i2_2 = bg_i2(k2, expiry);
+    let mut j1 = [T::zero(); 8];
+    let mut j2 = [T::zero(); 8];
+    for i in 0..8 {
+        let s = expiry * ((GL8_NODES[i] + 1.0) * 0.5);
+        j1[i] = bg_j(k1, s);
+        j2[i] = bg_j(k2, s);
     }
-    z
+    let mut k11 = T::zero();
+    let mut k22 = T::zero();
+    let mut k12 = T::zero();
+    let mut cross11 = T::zero();
+    let mut cross22 = T::zero();
+    let mut cross12 = T::zero();
+    let half_t = expiry * 0.5;
+    for i in 0..8 {
+        let wt = half_t * GL8_WEIGHTS[i];
+        let a1 = j1[i];
+        let a2 = j2[i];
+        let b1 = j1[7 - i];
+        let b2 = j2[7 - i];
+        k11 += a1 * a1 * wt;
+        k22 += a2 * a2 * wt;
+        k12 += a1 * a2 * wt;
+        cross11 += b1 * a1 * wt;
+        cross22 += b2 * a2 * wt;
+        cross12 += b2 * a1 * wt;
+    }
+    [i2_1, i2_2, k11, k22, k12, cross11, cross22, cross12]
 }
-fn bg_cross<T: Real>(a: T, b: T, t: T) -> T {
-    let mut z = T::zero();
-    for (&x, &w) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
-        let s = t * (x + 1.0) * 0.5;
-        z += bg_j(b, t - s) * bg_j(a, s) * (t * 0.5 * w);
+
+#[inline]
+fn bg_kernel_integrals<T: Real>(k1: T, k2: T, expiry: T) -> [T; 8] {
+    if !k1.has_nonzero_derivative_lanes()
+        && !k2.has_nonzero_derivative_lanes()
+        && !expiry.has_nonzero_derivative_lanes()
+    {
+        let vals = bg_kernel_integrals_generic(k1.val(), k2.val(), expiry.val());
+        vals.map(T::from_f64)
+    } else {
+        bg_kernel_integrals_generic(k1, k2, expiry)
     }
-    z
 }
 
 pub fn bergomi_2f_smile_moments_bg<T: Real>(p: &Bergomi2FParams<T>, expiry: T) -> (T, T, T) {
@@ -207,35 +254,35 @@ pub fn bergomi_2f_smile_moments_bg<T: Real>(p: &Bergomi2FParams<T>, expiry: T) -
     if w0.val() <= 1e-14 {
         return (s0, T::zero(), T::zero());
     }
-    let cxi = p.omega
-        * p.xi0.powf(1.5)
-        * (w1 * p.rho_s1 * bg_i2(p.k1, expiry) + w2 * p.rho_s2 * bg_i2(p.k2, expiry));
-    let k11 = bg_k(p.k1, p.k1, expiry);
-    let k22 = bg_k(p.k2, p.k2, expiry);
-    let k12 = bg_k(p.k1, p.k2, expiry);
-    let cxx = p.omega
-        * p.omega
-        * p.xi0
-        * p.xi0
-        * (w1 * w1 * k11 + w2 * w2 * k22 + w1 * w2 * p.rho12 * k12 * 2.0);
-    let cmu = p.omega
-        * p.omega
-        * p.xi0
-        * p.xi0
-        * (w1 * w1 * p.rho_s1 * (bg_cross(p.k1, p.k1, expiry) + p.rho_s1 * k11 * 0.5)
-            + w2 * w2 * p.rho_s2 * (bg_cross(p.k2, p.k2, expiry) + p.rho_s2 * k22 * 0.5)
-            + w1 * w2
-                * (p.rho_s1 * p.rho12 * bg_cross(p.k1, p.k2, expiry)
-                    + p.rho_s2 * p.rho12 * bg_cross(p.k2, p.k1, expiry)
-                    + (p.rho_s1 * p.rho_s2) * k12));
+    let [i2_1, i2_2, k11, k22, k12, cross11, cross22, cross12] =
+        bg_kernel_integrals(p.k1, p.k2, expiry);
+    let xi0_32 = if p.xi0.val() > 1e-14 {
+        p.xi0 * s0
+    } else {
+        p.xi0.powf(1.5)
+    };
+    let cxi = p.omega * xi0_32 * (w1 * p.rho_s1 * i2_1 + w2 * p.rho_s2 * i2_2);
+    let om_xi = p.omega * p.xi0;
+    let om2_xi2 = om_xi * om_xi;
+    let w1_sq = w1 * w1;
+    let w2_sq = w2 * w2;
+    let w12 = w1 * w2;
+    let cxx = om2_xi2 * (w1_sq * k11 + w2_sq * k22 + w12 * p.rho12 * k12 * 2.0);
+    // By GL8 symmetry int_0^T J(k2, T-s) J(k1, s) ds == int_0^T J(k1, T-s) J(k2, s) ds == cross12.
+    let cmu = om2_xi2
+        * (w1_sq * p.rho_s1 * (cross11 + p.rho_s1 * k11 * 0.5)
+            + w2_sq * p.rho_s2 * (cross22 + p.rho_s2 * k22 * 0.5)
+            + w12 * ((p.rho_s1 + p.rho_s2) * p.rho12 * cross12 + (p.rho_s1 * p.rho_s2) * k12));
+    let w0_sq = w0 * w0;
+    let w0_cu = w0_sq * w0;
+    let cxi_sq = cxi * cxi;
     let atm = s0
         * (T::one()
             + cxi / (w0 * 4.0)
-            + (cxi * cxi * 12.0 - w0 * (w0 + 4.0) * cxx + w0 * (w0 - 4.0) * cmu * 4.0)
-                / (w0 * w0 * w0 * 32.0));
-    let skew =
-        s0 * (cxi / (w0 * w0 * 2.0) + (w0 * cmu * 4.0 - cxi * cxi * 3.0) / (w0 * w0 * w0 * 8.0));
-    let curv = s0 * (w0 * cmu * 4.0 + w0 * cxx - cxi * cxi * 6.0) / (w0 * w0 * w0 * w0 * 4.0);
+            + (cxi_sq * 12.0 - w0 * (w0 + 4.0) * cxx + w0 * (w0 - 4.0) * cmu * 4.0)
+                / (w0_cu * 32.0));
+    let skew = s0 * (cxi / (w0_sq * 2.0) + (w0 * cmu * 4.0 - cxi_sq * 3.0) / (w0_cu * 8.0));
+    let curv = s0 * (w0 * cmu * 4.0 + w0 * cxx - cxi_sq * 6.0) / (w0_sq * w0_sq * 4.0);
     (atm, skew, curv)
 }
 pub fn bergomi_2f_implied_vol_bg<T: Real>(
@@ -247,6 +294,29 @@ pub fn bergomi_2f_implied_vol_bg<T: Real>(
     let (a, s, c) = bergomi_2f_smile_moments_bg(p, expiry);
     let k = (strike / forward).ln();
     (a + s * k + c * k * k * 0.5).max_val(T::from_f64(1e-8))
+}
+
+/// Evaluates the Bergomi-Guyon 2-factor implied volatility expansion across a strip of
+/// strikes at a shared `forward` and `expiry`, hoisting the strike-independent smile
+/// moments `(atm, skew, curvature)` once for all strikes.
+pub fn bergomi_2f_implied_vol_strip_bg<T: Real>(
+    p: &Bergomi2FParams<T>,
+    forward: T,
+    strikes: &[T],
+    expiry: T,
+) -> Vec<T> {
+    if strikes.is_empty() {
+        return Vec::new();
+    }
+    let (a, s, c) = bergomi_2f_smile_moments_bg(p, expiry);
+    let floor = T::from_f64(1e-8);
+    strikes
+        .iter()
+        .map(|&strike| {
+            let k = (strike / forward).ln();
+            (a + s * k + c * k * k * 0.5).max_val(floor)
+        })
+        .collect()
 }
 #[allow(clippy::too_many_arguments)]
 pub fn bergomi_2f_mc_price<T: Real>(

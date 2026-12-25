@@ -30,9 +30,10 @@ pub use nig_and_sato::*;
 pub use tclp_cir::*;
 
 use crate::fft::radix2_fft_in_place;
+pub(crate) use crate::proj::{GL5_UNIT_NODES, GL5_UNIT_WEIGHTS, asinh_smooth, softplus};
 use crate::{
     BlackScholesLevy, CgmyProcess, KouJumpDiffusion, LevyComponent, LevyModel, LevyProjError,
-    MertonJumpDiffusion, QlError, VarianceGamma,
+    MertonJumpDiffusion, ProjSplineOrder, QlError, VarianceGamma,
 };
 use core::simd::Select;
 use core::simd::Simd;
@@ -41,24 +42,6 @@ use ql_ad::{F64x8, Real, SimdReal};
 use ql_instruments::OptionType;
 use ql_vol::gamma_real;
 use std::simd::StdFloat;
-
-/// 5-point Gauss–Legendre nodes mapped onto $[0, 1]$.
-pub(crate) const GL5_UNIT_NODES: [f64; 5] = [
-    0.046_910_077_030_668_004,
-    0.230_765_344_947_158_45,
-    0.5,
-    0.769_234_655_052_841_5,
-    0.953_089_922_969_332,
-];
-
-/// 5-point Gauss–Legendre weights mapped onto $[0, 1]$.
-pub(crate) const GL5_UNIT_WEIGHTS: [f64; 5] = [
-    0.118_463_442_528_094_54,
-    0.239_314_335_249_683_24,
-    0.284_444_444_444_444_44,
-    0.239_314_335_249_683_24,
-    0.118_463_442_528_094_54,
-];
 
 /// Typed error enum for NIG, Sato, TCLP, moment-certified COS, IFT surface calibration,
 /// and multi-period `PROJ` / `CTMC-BPROJ` exotic valuation.
@@ -312,6 +295,21 @@ impl<T: Real> Cx<T> {
             let num = self.neg().exp().sub(Self::one()).add(self);
             num.div(self.mul(self))
         }
+    }
+}
+
+/// Smooth real $\phi_1(x) = (1 - e^{-x})/x$ with a 16-term Horner guard near $x = 0$.
+#[inline]
+pub(crate) fn real_phi1<T: Real>(x: T) -> T {
+    if x.val().abs() < 0.05 {
+        let neg = -x;
+        let mut sum = T::from_f64(1.0 / 17.0);
+        for m in (1..=16).rev() {
+            sum = (T::one() + neg * sum) / m as f64;
+        }
+        sum
+    } else {
+        -(-x).exp_m1() / x
     }
 }
 
@@ -1094,167 +1092,16 @@ pub(crate) fn lu_solve_transpose_vec(lu: &[f64], piv: &[usize], b: &[f64], n: us
     x
 }
 
-fn cplx_mat_mul<T: Real>(a: &[Cx<T>], b: &[Cx<T>], m: usize) -> Vec<Cx<T>> {
-    let mut out = vec![Cx::zero(); m * m];
-    for i in 0..m {
-        let row_i = i * m;
-        for k in 0..m {
-            let aik = a[row_i + k];
-            if aik.re.val() == 0.0
-                && aik.im.val() == 0.0
-                && !aik.re.has_nonzero_derivative_lanes()
-                && !aik.im.has_nonzero_derivative_lanes()
-            {
-                continue;
-            }
-            let row_k = k * m;
-            for j in 0..m {
-                out[row_i + j] = out[row_i + j].add(aik.mul(b[row_k + j]));
-            }
-        }
-    }
-    out
-}
-
-fn cplx_solve_multi_rhs<T: Real>(
-    q_in: &[Cx<T>],
-    p_in: &[Cx<T>],
-    m: usize,
-) -> Result<Vec<Cx<T>>, TimeChangedSatoError> {
-    let mut a = q_in.to_vec();
-    let mut x = p_in.to_vec();
-    for col in 0..m {
-        let mut pivot_row = col;
-        let mut best_mag = a[col * m + col].abs_val();
-        for r in (col + 1)..m {
-            let mag = a[r * m + col].abs_val();
-            if mag > best_mag {
-                best_mag = mag;
-                pivot_row = r;
-            }
-        }
-        if !best_mag.is_finite() || best_mag < 1e-14 {
-            return Err(TimeChangedSatoError::NumericalFailure(
-                "singular matrix in Pade complex LU solve",
-            ));
-        }
-        if pivot_row != col {
-            for j in 0..m {
-                a.swap(col * m + j, pivot_row * m + j);
-                x.swap(col * m + j, pivot_row * m + j);
-            }
-        }
-        let piv = a[col * m + col];
-        for r in (col + 1)..m {
-            let factor = a[r * m + col].div(piv);
-            a[r * m + col] = Cx::zero();
-            if factor.re.val() == 0.0
-                && factor.im.val() == 0.0
-                && !factor.re.has_nonzero_derivative_lanes()
-                && !factor.im.has_nonzero_derivative_lanes()
-            {
-                continue;
-            }
-            for j in (col + 1)..m {
-                a[r * m + j] = a[r * m + j].sub(factor.mul(a[col * m + j]));
-            }
-            for j in 0..m {
-                x[r * m + j] = x[r * m + j].sub(factor.mul(x[col * m + j]));
-            }
-        }
-    }
-    for col in (0..m).rev() {
-        let piv = a[col * m + col];
-        for k in (col + 1)..m {
-            let aik = a[col * m + k];
-            if aik.re.val() == 0.0
-                && aik.im.val() == 0.0
-                && !aik.re.has_nonzero_derivative_lanes()
-                && !aik.im.has_nonzero_derivative_lanes()
-            {
-                continue;
-            }
-            for j in 0..m {
-                x[col * m + j] = x[col * m + j].sub(aik.mul(x[k * m + j]));
-            }
-        }
-        for j in 0..m {
-            x[col * m + j] = x[col * m + j].div(piv);
-        }
-    }
-    Ok(x)
-}
-
 pub(crate) fn cplx_mat_exp<T: Real>(
     a: &[Cx<T>],
     m: usize,
 ) -> Result<Vec<Cx<T>>, TimeChangedSatoError> {
-    let mut norm1 = 0.0_f64;
-    for j in 0..m {
-        let mut col_sum = 0.0_f64;
-        for i in 0..m {
-            let entry = a[i * m + j];
-            if !entry.all_lanes_finite() {
-                return Err(TimeChangedSatoError::NumericalFailure(
-                    "non-finite entry in CTMC matrix exponential",
-                ));
-            }
-            col_sum += entry.abs_val();
-        }
-        norm1 = norm1.max(col_sum);
-    }
-    let s = if norm1 <= 0.5 {
-        0usize
-    } else {
-        (norm1 / 0.5).log2().ceil().max(0.0) as usize
-    };
-    if s > 64 {
-        return Err(TimeChangedSatoError::NumericalFailure(
-            "excessive matrix norm in CTMC matrix exponential",
-        ));
-    }
-    let scale = T::from_f64(0.5_f64.powi(s as i32));
-    let c: Vec<Cx<T>> = a.iter().map(|z| z.scale(scale)).collect();
-    let c2 = cplx_mat_mul(&c, &c, m);
-    let c4 = cplx_mat_mul(&c2, &c2, m);
-    let c6 = cplx_mat_mul(&c4, &c2, m);
-
-    const B: [f64; 7] = [
-        1.0,
-        0.5,
-        5.0 / 44.0,
-        1.0 / 66.0,
-        1.0 / 792.0,
-        1.0 / 15_840.0,
-        1.0 / 665_280.0,
-    ];
-    let mut u_even = vec![Cx::zero(); m * m];
-    let mut inner_odd = vec![Cx::zero(); m * m];
-    for idx in 0..(m * m) {
-        u_even[idx] = c2[idx]
-            .scale(T::from_f64(B[2]))
-            .add(c4[idx].scale(T::from_f64(B[4])))
-            .add(c6[idx].scale(T::from_f64(B[6])));
-        inner_odd[idx] = c2[idx]
-            .scale(T::from_f64(B[3]))
-            .add(c4[idx].scale(T::from_f64(B[5])));
-    }
-    for d in 0..m {
-        u_even[d * m + d].re += T::from_f64(B[0]);
-        inner_odd[d * m + d].re += T::from_f64(B[1]);
-    }
-    let u_odd = cplx_mat_mul(&c, &inner_odd, m);
-    let mut p6 = vec![Cx::zero(); m * m];
-    let mut q6 = vec![Cx::zero(); m * m];
-    for idx in 0..(m * m) {
-        p6[idx] = u_even[idx].add(u_odd[idx]);
-        q6[idx] = u_even[idx].sub(u_odd[idx]);
-    }
-    let mut r = cplx_solve_multi_rhs(&q6, &p6, m)?;
-    for _ in 0..s {
-        r = cplx_mat_mul(&r, &r, m);
-    }
-    Ok(r)
+    let pairs: Vec<(T, T)> = a.iter().map(|z| (z.re, z.im)).collect();
+    let exp_pairs = crate::proj::cplx_mat_exp(&pairs, m)?;
+    Ok(exp_pairs
+        .into_iter()
+        .map(|(re, im)| Cx::new(re, im))
+        .collect())
 }
 
 // ============================================================================
@@ -1262,65 +1109,18 @@ pub(crate) fn cplx_mat_exp<T: Real>(
 // ============================================================================
 
 #[inline]
-pub(crate) fn softplus<T: Real>(z: T) -> T {
-    if z.val() > 0.0 {
-        z + (-z).exp().ln_1p()
-    } else {
-        z.exp().ln_1p()
-    }
-}
-
-#[inline]
 pub(crate) fn eval_cubic_bspline<T: Real>(y: T) -> T {
-    let ay = if y.val() >= 0.0 { y } else { -y };
-    if ay.val() >= 2.0 {
-        T::zero()
-    } else if ay.val() >= 1.0 {
-        let d = T::from_f64(2.0) - ay;
-        d * d * d * (1.0 / 6.0)
-    } else {
-        T::from_f64(2.0 / 3.0) - ay * ay + ay * ay * ay * 0.5
-    }
+    crate::proj::eval_primal_bspline(y, ProjSplineOrder::Cubic)
 }
 
 #[inline]
 pub(crate) fn dual_cubic_symbol<T: Real>(xi: T) -> T {
-    if xi.val().abs() < 1e-4 {
-        let xi2 = xi * xi;
-        let xi4 = xi2 * xi2;
-        return T::one() + xi2 * (1.0 / 6.0) + xi4 * (1.0 / 72.0) + xi4 * xi2 * (13.0 / 15_120.0);
-    }
-    let half = xi * 0.5;
-    let s = if half.val().abs() < 1e-2 {
-        let u2 = half * half;
-        let u4 = u2 * u2;
-        T::one() - u2 * (1.0 / 6.0) + u4 * (1.0 / 120.0) - u4 * u2 * (1.0 / 5_040.0)
-            + u4 * u4 * (1.0 / 362_880.0)
-    } else {
-        half.sin() / half
-    };
-    let s2 = s * s;
-    let denom =
-        T::from_f64(1208.0) + xi.cos() * 1191.0 + (xi * 2.0).cos() * 120.0 + (xi * 3.0).cos();
-    (s2 * s2 * 2520.0) / denom
+    crate::proj::dual_bspline_symbol(xi, ProjSplineOrder::Cubic)
 }
 
 #[inline]
 pub(crate) fn cubic_bspline_exp_moment<T: Real>(dx: T) -> T {
-    let u = dx * 0.5;
-    let sh = if u.val().abs() < 1e-2 {
-        let u2 = u * u;
-        let u4 = u2 * u2;
-        T::one()
-            + u2 * (1.0 / 6.0)
-            + u4 * (1.0 / 120.0)
-            + u4 * u2 * (1.0 / 5_040.0)
-            + u4 * u4 * (1.0 / 362_880.0)
-    } else {
-        u.sinh() / u
-    };
-    let sh2 = sh * sh;
-    sh2 * sh2
+    crate::proj::bspline_exp_moment(dx, ProjSplineOrder::Cubic)
 }
 
 pub(crate) fn proj_cumulant_half_width<T: Real>(
@@ -1328,32 +1128,7 @@ pub(crate) fn proj_cumulant_half_width<T: Real>(
     c2: T,
     c4: T,
 ) -> Result<T, TimeChangedSatoError> {
-    if ![c1, c2, c4].iter().all(|x| x.all_lanes_finite()) || c2.val() < 0.0 {
-        return Err(TimeChangedSatoError::InvalidModel("invalid PROJ cumulants"));
-    }
-    let abs_c4 = if c4.val() >= 0.0 { c4 } else { -c4 };
-    let sqrt_abs_c4 = if abs_c4.val() > 1e-20 {
-        abs_c4.sqrt()
-    } else {
-        T::zero()
-    };
-    let gauss_kurt = (c2 + sqrt_abs_c4).sqrt() * 14.0;
-    let ell_j = if c2.val() > 1e-16 && abs_c4.val() > 1e-20 {
-        (abs_c4 / c2).sqrt()
-    } else {
-        T::zero()
-    };
-    let semi_heavy = c2.sqrt() * 11.0 + ell_j * 22.0;
-    let best = if gauss_kurt.val() >= semi_heavy.val() {
-        gauss_kurt
-    } else {
-        semi_heavy
-    };
-    Ok(if best.val() >= 1e-3 {
-        best
-    } else {
-        T::from_f64(1e-3)
-    })
+    Ok(crate::proj::cumulant_half_width(c1, c2, c4)?)
 }
 
 pub(crate) fn project_cubic_from_cf<T: Real>(
@@ -1362,45 +1137,17 @@ pub(crate) fn project_cubic_from_cf<T: Real>(
     dx: T,
     expected_exp_x: T,
 ) -> Result<(Vec<T>, T, T), TimeChangedSatoError> {
-    let n = cf_samples.len();
-    let k_basis = n / 2;
-    let d_omega = T::from_f64(std::f64::consts::TAU / n as f64) / dx;
-    let mut fft_buf = vec![(T::zero(), T::zero()); n];
-    for (idx, &(phi_re, phi_im)) in cf_samples.iter().enumerate() {
-        let omega = d_omega * idx as f64;
-        let zeta = dual_cubic_symbol(omega * dx);
-        let trap_w = if idx == 0 { 0.5 } else { 1.0 };
-        let phase = -x_min * omega;
-        let (c, s) = (phase.cos(), phase.sin());
-        let sr = phi_re * c - phi_im * s;
-        let si = phi_re * s + phi_im * c;
-        let scale = zeta * trap_w;
-        fft_buf[idx] = (sr * scale, si * scale);
-    }
-    radix2_fft_in_place(&mut fft_buf, false);
-    let c_prefactor = T::one() / (dx * k_basis as f64);
-    let mut betas = Vec::with_capacity(k_basis);
-    let mut mass_sum = T::zero();
-    let mut exp_sum = T::zero();
-    for (j, &(re, _)) in fft_buf.iter().take(k_basis).enumerate() {
-        let beta_j = re * c_prefactor;
-        if !beta_j.all_lanes_finite() {
-            return Err(TimeChangedSatoError::NumericalFailure(
-                "non-finite dual cubic B-spline coefficient",
-            ));
-        }
-        let x_j = x_min + dx * j as f64;
-        mass_sum += beta_j;
-        if x_j.val() <= 680.0 {
-            exp_sum += beta_j * x_j.exp();
-        }
-        betas.push(beta_j);
-    }
-    let mass_err = (dx * mass_sum - T::one()).abs();
-    let exp_err = (dx * cubic_bspline_exp_moment(dx) * exp_sum / expected_exp_x - T::one()).abs();
-    Ok((betas, mass_err, exp_err))
+    let (betas, diag) = crate::proj::project_from_cf_samples(
+        cf_samples,
+        x_min,
+        dx,
+        ProjSplineOrder::Cubic,
+        expected_exp_x,
+    )?;
+    Ok((betas, diag.prob_mass_error, diag.martingale_mean_error))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cubic_clipped_vanilla_inner_product<T: Real>(
     spot_scale: T,
     strike_eff: T,
@@ -1410,75 +1157,16 @@ pub(crate) fn cubic_clipped_vanilla_inner_product<T: Real>(
     u_clip_lo: T,
     u_clip_hi: T,
 ) -> T {
-    const SUPPORT: [(f64, f64); 4] = [(-2.0, -1.0), (-1.0, 0.0), (0.0, 1.0), (1.0, 2.0)];
-    let u_k = ((strike_eff / spot_scale).ln() - x_j) / dx;
-    let (itm_lo, itm_hi) = if option_type.is_call() {
-        (u_k, T::from_f64(4.0))
-    } else {
-        (T::from_f64(-4.0), u_k)
-    };
-    let lo_bound = if u_clip_lo.val() >= itm_lo.val() {
-        u_clip_lo
-    } else {
-        itm_lo
-    };
-    let hi_bound = if u_clip_hi.val() <= itm_hi.val() {
-        u_clip_hi
-    } else {
-        itm_hi
-    };
-    if hi_bound.val() <= lo_bound.val() {
-        return T::zero();
-    }
-    let sign = if option_type.is_call() { 1.0 } else { -1.0 };
-    let exp_xj = x_j.exp();
-    let mut total = T::zero();
-    for &(seg_a, seg_b) in &SUPPORT {
-        let a = if lo_bound.val() >= seg_a {
-            lo_bound
-        } else {
-            T::from_f64(seg_a)
-        };
-        let b = if hi_bound.val() <= seg_b {
-            hi_bound
-        } else {
-            T::from_f64(seg_b)
-        };
-        if b.val() <= a.val() {
-            continue;
-        }
-        let span = b - a;
-        let mut cell_sum = T::zero();
-        for q in 0..5 {
-            let u = a + span * GL5_UNIT_NODES[q];
-            let payoff = (spot_scale * exp_xj * (u * dx).exp() - strike_eff) * sign;
-            cell_sum += payoff * eval_cubic_bspline(u) * GL5_UNIT_WEIGHTS[q];
-        }
-        total += span * cell_sum;
-    }
-    total
-}
-
-fn cubic_cell_quadrature_table<const M: usize>(shift: isize) -> [[f64; M]; 4] {
-    let nodes: [f64; M] = core::array::from_fn(|r| (shift + r as isize) as f64);
-    let mut table = [[0.0_f64; M]; 4];
-    for (d_idx, &d) in [-2isize, -1, 0, 1].iter().enumerate() {
-        for r in 0..M {
-            let mut integral = 0.0_f64;
-            for q in 0..5 {
-                let s = GL5_UNIT_NODES[q];
-                let mut lag = 1.0_f64;
-                for m in 0..M {
-                    if m != r {
-                        lag *= (s - nodes[m]) / (nodes[r] - nodes[m]);
-                    }
-                }
-                integral += GL5_UNIT_WEIGHTS[q] * eval_cubic_bspline::<f64>(d as f64 + s) * lag;
-            }
-            table[d_idx][r] = integral;
-        }
-    }
-    table
+    crate::proj::bspline_clipped_vanilla_inner_product(
+        spot_scale,
+        strike_eff,
+        x_j,
+        dx,
+        option_type,
+        u_clip_lo,
+        u_clip_hi,
+        ProjSplineOrder::Cubic,
+    )
 }
 
 pub(crate) fn accumulate_onesided_cubic_quadrature<T: Real>(
@@ -1487,86 +1175,13 @@ pub(crate) fn accumulate_onesided_cubic_quadrature<T: Real>(
     k_basis: usize,
     theta_out: &mut [T],
 ) {
-    let n_nodes = region_values.len();
-    if n_nodes < 2 {
-        return;
-    }
-    let n_cells = n_nodes - 1;
-    let d_vals = [-2isize, -1, 0, 1];
-    if n_nodes < 4 {
-        for c in 0..n_cells {
-            let k = r_min + c;
-            let (v0, v1) = (region_values[c], region_values[c + 1]);
-            if k < k_basis {
-                theta_out[k] += v0 * (1.0 / 3.0) + v1 * (1.0 / 6.0);
-            }
-            if k + 1 < k_basis {
-                theta_out[k + 1] += v0 * (1.0 / 6.0) + v1 * (1.0 / 3.0);
-            }
-        }
-        return;
-    }
-    if n_nodes < 6 {
-        let w = [
-            cubic_cell_quadrature_table::<4>(0),
-            cubic_cell_quadrature_table::<4>(-1),
-            cubic_cell_quadrature_table::<4>(-2),
-        ];
-        for c in 0..n_cells {
-            let (m0_loc, wt) = if c == 0 {
-                (0, &w[0])
-            } else if c + 1 == n_cells {
-                (n_nodes - 4, &w[2])
-            } else {
-                (c - 1, &w[1])
-            };
-            let v = &region_values[m0_loc..(m0_loc + 4)];
-            let k = (r_min + c) as isize;
-            for (d_idx, &d) in d_vals.iter().enumerate() {
-                let js = k - d;
-                if js >= 0 && (js as usize) < k_basis {
-                    let row = &wt[d_idx];
-                    theta_out[js as usize] +=
-                        v[0] * row[0] + v[1] * row[1] + v[2] * row[2] + v[3] * row[3];
-                }
-            }
-        }
-        return;
-    }
-    let w = [
-        cubic_cell_quadrature_table::<6>(0),
-        cubic_cell_quadrature_table::<6>(-1),
-        cubic_cell_quadrature_table::<6>(-2),
-        cubic_cell_quadrature_table::<6>(-3),
-        cubic_cell_quadrature_table::<6>(-4),
-    ];
-    for c in 0..n_cells {
-        let (m0_loc, wt) = if c == 0 {
-            (0, &w[0])
-        } else if c == 1 {
-            (0, &w[1])
-        } else if c + 1 == n_cells {
-            (n_nodes - 6, &w[4])
-        } else if c + 2 == n_cells {
-            (n_nodes - 6, &w[3])
-        } else {
-            (c - 2, &w[2])
-        };
-        let v = &region_values[m0_loc..(m0_loc + 6)];
-        let k = (r_min + c) as isize;
-        for (d_idx, &d) in d_vals.iter().enumerate() {
-            let js = k - d;
-            if js >= 0 && (js as usize) < k_basis {
-                let row = &wt[d_idx];
-                theta_out[js as usize] += v[0] * row[0]
-                    + v[1] * row[1]
-                    + v[2] * row[2]
-                    + v[3] * row[3]
-                    + v[4] * row[4]
-                    + v[5] * row[5];
-            }
-        }
-    }
+    crate::proj::accumulate_onesided_continuation_quadrature(
+        region_values,
+        r_min,
+        k_basis,
+        ProjSplineOrder::Cubic,
+        theta_out,
+    );
 }
 
 /// Exact $O(K \log K)$ Greengard–Lee Type-1 Fast Gaussian Gridding NUFFT evaluating
@@ -1633,13 +1248,7 @@ pub(crate) fn build_gl5_cubic_quadrature_nodes_and_masses<T: Real>(
     betas: &[T],
 ) -> (Vec<T>, Vec<T>) {
     let k_basis = betas.len();
-    let mut gl_phi = [[0.0_f64; 4]; 5];
-    for q in 0..5 {
-        let s = GL5_UNIT_NODES[q];
-        for (r_i, &r) in [-1.0_f64, 0.0, 1.0, 2.0].iter().enumerate() {
-            gl_phi[q][r_i] = GL5_UNIT_WEIGHTS[q] * eval_cubic_bspline::<f64>(s - r);
-        }
-    }
+    let gl_phi = crate::proj::gl5_cubic_basis_weights();
     let n_cells = k_basis + 3;
     let mut z_pts = Vec::with_capacity(5 * n_cells);
     let mut masses = Vec::with_capacity(5 * n_cells);

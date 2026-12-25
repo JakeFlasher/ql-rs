@@ -449,6 +449,17 @@ impl<V: LscAdNum> AdPchipSlice<V> {
                 }
             }
         }
+        for i in 0..n - 1 {
+            let s = sec[i];
+            if s.val_lanes()[0].abs() > 1e-30 {
+                let sum_alpha = (slopes[i] + slopes[i + 1]) / s;
+                if sum_alpha.val_lanes()[0] > 2.4 {
+                    let scale = V::from_f64(2.4) / sum_alpha;
+                    slopes[i] *= scale;
+                    slopes[i + 1] *= scale;
+                }
+            }
+        }
         let mut curvatures = vec![V::zero(); n];
         for i in 1..n - 1 {
             if sec[i - 1].val_lanes()[0] * sec[i].val_lanes()[0] > 0.0 {
@@ -457,7 +468,10 @@ impl<V: LscAdNum> AdPchipSlice<V> {
                 let raw_c =
                     (d_l.mul_f64(h[i]) + d_r.mul_f64(h[i - 1])).mul_f64(1.0 / (h[i - 1] + h[i]));
                 let abs_s_min = sec[i - 1].abs().min_val(sec[i].abs());
-                let c_cap = abs_s_min.mul_f64(0.4 / h[i - 1].max(h[i]));
+                let c_cap = abs_s_min
+                    .mul_f64(0.4)
+                    .min_val(slopes[i].abs().mul_f64(4.0))
+                    .mul_f64(1.0 / h[i - 1].max(h[i]));
                 curvatures[i] = raw_c.max_val(-c_cap).min_val(c_cap);
             }
         }
@@ -593,7 +607,6 @@ enum AdSmileSurface<V: LscAdNum> {
     },
     QuotedGrid {
         expiries: Vec<f64>,
-        vol0_slice: AdPchipSlice<V>,
         var_slices: Vec<AdPchipSlice<V>>,
     },
 }
@@ -614,8 +627,6 @@ impl<V: LscAdNum> AdSmileSurface<V> {
                 ..
             } => {
                 let g_len = log_moneyness.len();
-                let vol0_slice =
-                    AdPchipSlice::from_prefix(log_moneyness.clone(), quotes[0..g_len].to_vec());
                 let var_slices = expiries
                     .iter()
                     .enumerate()
@@ -629,7 +640,6 @@ impl<V: LscAdNum> AdSmileSurface<V> {
                     .collect();
                 Self::QuotedGrid {
                     expiries: expiries.clone(),
-                    vol0_slice,
                     var_slices,
                 }
             }
@@ -659,19 +669,26 @@ impl<V: LscAdNum> AdSmileSurface<V> {
             }
             Self::QuotedGrid {
                 expiries,
-                vol0_slice,
                 var_slices,
             } => {
                 let y = (spot / fwd).ln();
-                if t <= 1e-8 || t <= expiries[0] {
-                    let (sig, sig_y, sig_yy) = vol0_slice.eval_jet(y);
-                    return dupire_from_sigma_jet(
-                        t,
-                        y,
-                        sig.max_val(V::from_f64(MIN_VOL_FLOOR)),
-                        sig_y,
-                        sig_yy,
-                    );
+                if t <= expiries[0] {
+                    let inv_t0 = 1.0 / expiries[0];
+                    let (w0, w0_y, w0_yy) = var_slices[0].eval_jet(y);
+                    let v0 = w0
+                        .mul_f64(inv_t0)
+                        .max_val(V::from_f64(MIN_VOL_FLOOR * MIN_VOL_FLOOR));
+                    let v0_y = w0_y.mul_f64(inv_t0);
+                    let v0_yy = w0_yy.mul_f64(inv_t0);
+                    let one_m = V::one() - (y * v0_y) / v0.mul_f64(2.0);
+                    let v0_y2 = v0_y * v0_y;
+                    let g = one_m * one_m
+                        + (v0_yy.mul_f64(0.5) - v0_y2 / v0.mul_f64(4.0)).mul_f64(t)
+                        - v0_y2.mul_f64(0.0625 * t * t);
+                    return (v0 / g.max_val(V::from_f64(MIN_DUPIRE_DENOM)))
+                        .sqrt()
+                        .max_val(V::from_f64(MIN_VOL_FLOOR))
+                        .min_val(V::from_f64(MAX_VOL_CAP));
                 }
                 let m_len = expiries.len();
                 let (w, w_t, w_y, w_yy) = if m_len == 1 || t >= expiries[m_len - 1] {
@@ -1181,7 +1198,9 @@ impl<V: LscAdNum> LscTapePrefix<V> {
         let sqrt_1m_eta2 = (V::one() - eta_rho_index * eta_rho_index).sqrt();
         let stoch_active = model_f64.market.jacobi.is_stochastic_active()
             || xi_rho.val_lanes()[0] > 0.0
-            || coupling_scale.val_lanes()[0] > 0.0;
+            || coupling_scale.val_lanes()[0] > 0.0
+            || alpha_0.val_lanes()[0].abs() > 0.0
+            || alpha_bar.val_lanes()[0].abs() > 0.0;
 
         let n_steps = sched.dts.len();
         let mut step_rates = Vec::with_capacity(n_steps);
@@ -1953,9 +1972,7 @@ fn stream_mc_chunks<V: LscAdNum>(
     let mut shocks_by_step = vec![V::shock_from_lanes([0.0; LSC_SIMD_LANES]); n_steps * n_factors];
     let mut scratch = ChunkScratch::<V>::new(d);
 
-    let odd_or_iid = !antithetic || !n_paths.is_multiple_of(2);
-    let mut stats = AntitheticStats::new(odd_or_iid);
-    let mut pair_pending: Option<f64> = None;
+    let mut stats = AntitheticStats::new(antithetic);
     let (mut sum_ac, mut sum_ki, mut sum_metric) = (0.0, 0.0, 0.0);
     let (mut has_ac, mut has_metric) = (false, false);
     let mut peak_tape_len = prefix_tape_len;
@@ -1976,17 +1993,9 @@ fn stream_mc_chunks<V: LscAdNum>(
                     "non-finite path present value".into(),
                 ));
             }
-            if odd_or_iid {
-                stats
-                    .push(v)
-                    .map_err(|e| LscExoticError::Numerical(e.to_string()))?;
-            } else if let Some(prev) = pair_pending.take() {
-                stats
-                    .push(prev.midpoint(v))
-                    .map_err(|e| LscExoticError::Numerical(e.to_string()))?;
-            } else {
-                pair_pending = Some(v);
-            }
+            stats
+                .push(v)
+                .map_err(|e| LscExoticError::Numerical(e.to_string()))?;
             if aux.has_autocall {
                 sum_ac += aux.autocall_prob[l];
                 sum_ki += aux.ki_prob[l];
@@ -2020,8 +2029,7 @@ fn run_reverse_aad_engine<B: LscReverseBackend>(
     payoff: &LscExoticPayoff,
     mc: &LscMcConfig,
 ) -> Result<LscPricingResult, LscExoticError> {
-    model.market.validate()?;
-    model.local_correlation.validate()?;
+    model.validate()?;
     let sched = validate_and_build_schedule(model.market.num_assets(), payoff, mc)?;
 
     let mut backend = B::new_active();
@@ -2070,9 +2078,7 @@ pub fn try_price_lsc_exotic_simd_aad(
 ) -> Result<LscPricingResult, LscExoticError> {
     SimdTapeScope::rollback_on_err(|| {
         let _guard = SimdTapeScope::guard();
-        SimdTapeScope::rollback_on_err(|| {
-            run_reverse_aad_engine::<SimdLscBackend>(model, payoff, mc)
-        })
+        run_reverse_aad_engine::<SimdLscBackend>(model, payoff, mc)
     })
 }
 
@@ -2088,7 +2094,7 @@ pub fn try_price_lsc_exotic_scalar_aad(
 ) -> Result<LscPricingResult, LscExoticError> {
     TapeScope::rollback_on_err(|| {
         let _guard = TapeScope::guard();
-        TapeScope::rollback_on_err(|| run_reverse_aad_engine::<ScalarLscBackend>(model, payoff, mc))
+        run_reverse_aad_engine::<ScalarLscBackend>(model, payoff, mc)
     })
 }
 
@@ -2099,8 +2105,7 @@ pub fn try_price_lsc_exotic_primal_simd(
     payoff: &LscExoticPayoff,
     mc: &LscMcConfig,
 ) -> Result<(f64, f64, LscSimdDiagnostics), LscExoticError> {
-    model.market.validate()?;
-    model.local_correlation.validate()?;
+    model.validate()?;
     let sched = validate_and_build_schedule(model.market.num_assets(), payoff, mc)?;
     let vars = build_prefix_vars_f64(model, F64x8::splat);
     let prefix = LscTapePrefix::build(model, &sched, vars)?;
@@ -2115,8 +2120,7 @@ pub fn try_price_lsc_exotic_generic<T: Real>(
     mc: &LscMcConfig,
 ) -> Result<T, LscExoticError> {
     TapeScope::rollback_on_err(|| {
-        model.market.validate()?;
-        model.local_correlation.validate()?;
+        model.validate()?;
         let model_f64 = model.to_f64();
         let d = model.market.num_assets();
         let sched = validate_and_build_schedule(d, payoff, mc)?;
@@ -2160,7 +2164,14 @@ pub fn try_price_lsc_exotic_generic<T: Real>(
                 RealAd(m.jacobi.coupling_scale),
             ],
         };
-        let prefix = LscTapePrefix::build(&model_f64, &sched, vars)?;
+        let mut prefix = LscTapePrefix::build(&model_f64, &sched, vars)?;
+        if m.jacobi.coupling_scale.has_nonzero_derivative_lanes()
+            && (m.jacobi.alpha_0.has_nonzero_derivative_lanes()
+                || m.jacobi.alpha_bar.has_nonzero_derivative_lanes()
+                || m.jacobi.xi_rho.has_nonzero_derivative_lanes())
+        {
+            prefix.stoch_active = true;
+        }
 
         let n_steps = sched.dts.len();
         let n_factors = d + 2;

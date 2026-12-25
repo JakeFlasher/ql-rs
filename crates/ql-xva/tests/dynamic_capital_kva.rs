@@ -3,19 +3,20 @@ use ql_curves::{DiscountedIrsMultiHelper, IrsSwapInstrument, MultiCurveSystem};
 use ql_time::{Date, DayCounter, Frequency};
 use ql_xva::{
     BermudanSettlement, CamAmcBasisKind, CamBermudanSwaption, CamConstNotionalXccyFixedFloat,
-    CamFxForward, CamFxOption, CamSingleNameCds, CamVanillaSwap, CgXvaConfig,
-    CgXvaCreditFactorSpec, CgXvaCsaSpec, CgXvaEnhancedOptions, CgXvaHazardCurveSpec, CgXvaKvaSpec,
+    CamFxForward, CamFxOption, CamFxResetSwap, CamSingleNameCds, CamVanillaSwap,
+    CamZeroCouponInflationSwap, CgXvaConfig, CgXvaCreditFactorSpec, CgXvaCsaSpec,
+    CgXvaEnhancedOptions, CgXvaHazardCurveSpec, CgXvaInflationFactorSpec, CgXvaKvaSpec,
     CgXvaMarketExtensions, CgXvaMarketInputs, CgXvaParPullback, CgXvaTradeSpec, CgXvaWwrSpec,
     CgXvaZeroCurveSpec, DifferentialSurrogateConfig, DynamicCapitalKvaError,
-    DynamicCapitalKvaOptions, DynamicCapitalKvaSpec, DynamicCvaHedgeSpec, DynamicInfJyOverlay,
-    DynamicInfJyZciisTrade, DynamicInternalModelRwaSpec, MvaDimMode, SaCvaHedgeKindV16,
-    SaCvaHedgeRecognitionV16, SaCvaHedgeV16, SaCvaInputV16, SaCvaRiskClassV16, SaCvaSpecV16,
-    SaCvaTenorV16, SaCvaWorkspaceV16, SmoothClampMode, SurrogateAdjointMode, XccyLegKind,
-    build_t0_ba_cva_spec, build_t0_sa_ccr_netting_set, prepare_sa_cva_v16,
-    try_compute_ba_cva_capital_with_hedge_rw, try_compute_cg_xva_enhanced_simd_aad_greeks,
-    try_compute_dynamic_capital_kva_simd_aad, try_compute_sa_ccr_ead, try_evaluate_basel_endgame,
-    try_evaluate_cg_xva_enhanced, try_evaluate_dynamic_capital_kva, try_evaluate_sa_cva_v16,
-    try_fit_differential_cva_surrogate,
+    DynamicCapitalKvaOptions, DynamicCapitalKvaSpec, DynamicCvaCapitalMethod, DynamicCvaHedgeSpec,
+    DynamicInfJyOverlay, DynamicInfJyZciisTrade, DynamicInternalModelRwaSpec,
+    DynamicLeverageExposureMode, MvaDimMode, SaCvaHedgeKindV16, SaCvaHedgeRecognitionV16,
+    SaCvaHedgeV16, SaCvaInputV16, SaCvaRiskClassV16, SaCvaSpecV16, SaCvaTenorV16,
+    SaCvaWorkspaceV16, SmoothClampMode, SurrogateAdjointMode, XccyLegKind, build_t0_ba_cva_spec,
+    build_t0_sa_ccr_netting_set, prepare_sa_cva_v16, try_compute_ba_cva_capital_with_hedge_rw,
+    try_compute_cg_xva_enhanced_simd_aad_greeks, try_compute_dynamic_capital_kva_simd_aad,
+    try_compute_sa_ccr_ead, try_evaluate_basel_endgame, try_evaluate_cg_xva_enhanced,
+    try_evaluate_dynamic_capital_kva, try_evaluate_sa_cva_v16, try_fit_differential_cva_surrogate,
 };
 
 fn assert_close(actual: f64, expected: f64, rel_tol: f64, abs_tol: f64, label: &str) {
@@ -2226,4 +2227,1089 @@ fn error_contracts_and_zero_tape_leaks() {
         Err(DynamicCapitalKvaError::InvalidConfig(_))
     ));
     assert!(SimdTapeScope::try_with_active(|_| ()).is_none());
+}
+
+// ===========================================================================
+// Targeted Adversarial Audit Regression Tests
+// ===========================================================================
+
+#[test]
+fn inf_jy_joint_law_martingale_off_grid_saccr_and_euler_parity() {
+    let mut market = usd_eur_market();
+    market.ir_vols = vec![0.010, 0.008];
+    market.ir_reversions = vec![1e-6, 1e-6];
+    let ext = CgXvaMarketExtensions::default();
+    let cfg = CgXvaConfig::default()
+        .with_paths(2048)
+        .with_seed(0x5510_u64);
+    let times = vec![0.5, 1.0, 2.0, 3.0];
+
+    let mk_jy = |rho_nom_cpi: f64, maturity: f64, fixed_rate: f64, notional: f64| {
+        DynamicInfJyOverlay {
+            real_zero_curve: CgXvaZeroCurveSpec {
+                ccy: "USD".into(),
+                pillar_times: vec![0.5, 1.0, 2.0, 5.0],
+                zero_rates: vec![0.015, 0.014, 0.013, 0.012],
+            },
+            real_reversion: 1e-6,
+            real_vol: 0.007,
+            base_cpi: 100.0,
+            cpi_vol: 0.025, // strictly > ir_vol[0] = 0.010 (triggers pivoted Cholesky row swap)
+            rho_nom_real: 0.55,
+            rho_nom_cpi,
+            rho_real_cpi: -0.15,
+            trades: vec![DynamicInfJyZciisTrade {
+                notional,
+                fixed_rate,
+                maturity,
+                receive_inflation: true,
+            }],
+        }
+    };
+
+    // 1. Exact Q^{N_0} martingale conservation & variance scale for BOTH rho_nom_cpi = 0.0 and 0.15,
+    //    plus off-grid maturity cashflow capture at maturity = 1.75 inside (1.0, 2.0].
+    for rho_nc in [0.0, 0.15] {
+        let jy = mk_jy(rho_nc, 1.75, 0.005, 5_000_000.0);
+        let cap = DynamicCapitalKvaSpec::basel_endgame_default(0.10);
+        // Zero-collateral MPoR cashflow-gap CSA (huge threshold) exposes unpaid off-grid maturity CF at t=2.0.
+        let csa = CgXvaCsaSpec::zero_threshold(1)
+            .with_thresholds(1e12, 1e12)
+            .with_mpor_cashflow_gap(true);
+        let opt = DynamicCapitalKvaOptions::new(cap)
+            .with_csa(csa)
+            .with_inf_jy(jy.clone());
+        let val = try_evaluate_dynamic_capital_kva(&cfg, &market, &ext, &opt, &[], &times)
+            .expect("InfJy martingale evaluation");
+        assert!(
+            val.t0_mtm.abs() > 100_000.0,
+            "off-market ZCIIS should have large non-zero t0_mtm, got {}",
+            val.t0_mtm
+        );
+        // Pre-maturity dates t=0.5, 1.0: E[V(t)/N_0(t)] == discounted_epe - discounted_ene == t0_mtm.
+        for m in [0usize, 1] {
+            let mart = val.discounted_epe[m] - val.discounted_ene[m];
+            assert_close(
+                mart,
+                val.t0_mtm,
+                2.5e-2,
+                5_000.0,
+                &format!("InfJy rho_nc={rho_nc} martingale t={}", times[m]),
+            );
+        }
+        // Check L1 dispersion at t=1.0 is consistent with cpi_vol=0.025 (not inflated by 1/rho_nc!).
+        let l1_at_1 = val.discounted_epe[1] + val.discounted_ene[1];
+        assert!(
+            l1_at_1 < 350_000.0,
+            "InfJy rho_nc={rho_nc}: L1 dispersion {l1_at_1} exploded (pivoted Cholesky regression)"
+        );
+        // Post-maturity t=2.0 captures off-grid maturity=1.75 cashflow: E[cf(1.75)/N_0(1.75)] == t0_mtm!
+        let cf_mart = val.discounted_epe[2] - val.discounted_ene[2];
+        assert_close(
+            cf_mart,
+            val.t0_mtm,
+            2.5e-2,
+            5_000.0,
+            &format!("InfJy rho_nc={rho_nc} off-grid maturity=1.75 cashflow capture"),
+        );
+
+        // 2. Exact t=0 SA-CCR parity vs build_t0_sa_ccr_netting_set (< 1e-12).
+        let snap = val.t0_snapshot.as_ref().unwrap();
+        let ns_t0 = build_t0_sa_ccr_netting_set(&market, &ext, &opt, &[], cfg.mpor_years)
+            .expect("build_t0_sa_ccr_netting_set with InfJy");
+        let saccr_ref = try_compute_sa_ccr_ead(&ns_t0).expect("reference SA-CCR");
+        assert_close(
+            snap.sa_ccr.ead,
+            saccr_ref.ead,
+            1e-12,
+            1e-12,
+            &format!("InfJy rho_nc={rho_nc} t=0 SA-CCR EAD parity"),
+        );
+        assert_close(
+            snap.sa_ccr.add_on_ir,
+            saccr_ref.add_on_ir,
+            1e-12,
+            1e-12,
+            &format!("InfJy rho_nc={rho_nc} t=0 SA-CCR IR add-on parity"),
+        );
+    }
+
+    // 3. Dual<1> AD lanes preserved on InfJy tr.notional in BOTH SA-CCR and full valuation.
+    let cfg_s = CgXvaConfig::default().with_paths(64).with_seed(0x5511_u64);
+    let jy_f = mk_jy(0.15, 2.5, 0.020, 4_000_000.0);
+    let cap_f = DynamicCapitalKvaSpec::basel_endgame_default(0.10);
+    let m_d = lift_market::<1>(&market);
+    let e_d = lift_ext::<1>(&ext);
+    let jy_d = DynamicInfJyOverlay {
+        real_zero_curve: CgXvaZeroCurveSpec {
+            ccy: "USD".into(),
+            pillar_times: jy_f.real_zero_curve.pillar_times.clone(),
+            zero_rates: jy_f
+                .real_zero_curve
+                .zero_rates
+                .iter()
+                .map(|&r| Dual::<1>::from_value(r))
+                .collect(),
+        },
+        real_reversion: jy_f.real_reversion,
+        real_vol: jy_f.real_vol,
+        base_cpi: jy_f.base_cpi,
+        cpi_vol: jy_f.cpi_vol,
+        rho_nom_real: jy_f.rho_nom_real,
+        rho_nom_cpi: jy_f.rho_nom_cpi,
+        rho_real_cpi: jy_f.rho_real_cpi,
+        trades: vec![DynamicInfJyZciisTrade {
+            notional: Dual::variable(4_000_000.0, 0),
+            fixed_rate: Dual::from_value(0.020),
+            maturity: 2.5,
+            receive_inflation: true,
+        }],
+    };
+    let opt_d = DynamicCapitalKvaOptions::new(lift_cap::<1>(&cap_f)).with_inf_jy(jy_d);
+    let val_d = try_evaluate_dynamic_capital_kva(&cfg_s, &m_d, &e_d, &opt_d, &[], &times)
+        .expect("InfJy Dual<1> notional eval");
+    let ns_d = build_t0_sa_ccr_netting_set(&m_d, &e_d, &opt_d, &[], cfg_s.mpor_years).unwrap();
+    let ead_d = try_compute_sa_ccr_ead(&ns_d).unwrap().ead;
+
+    let dn = 10.0;
+    let opt_p = DynamicCapitalKvaOptions::new(cap_f.clone()).with_inf_jy(mk_jy(
+        0.15,
+        2.5,
+        0.020,
+        4_000_000.0 + dn,
+    ));
+    let opt_m = DynamicCapitalKvaOptions::new(cap_f.clone()).with_inf_jy(mk_jy(
+        0.15,
+        2.5,
+        0.020,
+        4_000_000.0 - dn,
+    ));
+    let vp = try_evaluate_dynamic_capital_kva(&cfg_s, &market, &ext, &opt_p, &[], &times).unwrap();
+    let vm = try_evaluate_dynamic_capital_kva(&cfg_s, &market, &ext, &opt_m, &[], &times).unwrap();
+    assert_close(
+        val_d.kva.d[0],
+        (vp.kva - vm.kva) / (2.0 * dn),
+        1e-7,
+        1e-9,
+        "InfJy Dual<1> dKVA/d(notional) vs central FD",
+    );
+    assert_close(
+        ead_d.d[0],
+        (vp.t0_snapshot.as_ref().unwrap().sa_ccr.ead - vm.t0_snapshot.as_ref().unwrap().sa_ccr.ead)
+            / (2.0 * dn),
+        1e-8,
+        1e-9,
+        "InfJy build_t0_sa_ccr_netting_set Dual<1> dEAD/d(notional) vs FD",
+    );
+
+    // 4. MAR50 INF_USD_Parallel annualized inflation-rate sensitivity parity vs -dCVA/d(r_real)
+    //    and Euler attribution isolating InfJy SA-CVA capital without smearing onto non-inf trades.
+    let mut cap_sacva = DynamicCapitalKvaSpec::basel_endgame_default(0.10);
+    cap_sacva.ccr_sa_risk_weight = 0.0;
+    cap_sacva.leverage_ratio_min = 0.0;
+    let zero_swap = usd_swap(0.0, 0.038, 3, true);
+    let opt_eu = DynamicCapitalKvaOptions::new(cap_sacva.clone())
+        .with_inf_jy(jy_f.clone())
+        .with_euler_allocation(true);
+    let v_eu =
+        try_evaluate_dynamic_capital_kva(&cfg_s, &market, &ext, &opt_eu, &[zero_swap], &times)
+            .unwrap();
+    let snap = v_eu.t0_snapshot.as_ref().unwrap();
+    let inf_pos = snap
+        .sa_cva_factors
+        .iter()
+        .position(|f| f.factor_id == "INF_USD_Parallel")
+        .expect("INF_USD_Parallel factor");
+    let dr = 1e-5;
+    let mut jy_rp = jy_f.clone();
+    let mut jy_rm = jy_f.clone();
+    for r in &mut jy_rp.real_zero_curve.zero_rates {
+        *r += dr;
+    }
+    for r in &mut jy_rm.real_zero_curve.zero_rates {
+        *r -= dr;
+    }
+    let vp_r = try_evaluate_dynamic_capital_kva(
+        &cfg_s,
+        &market,
+        &ext,
+        &DynamicCapitalKvaOptions::new(cap_sacva.clone()).with_inf_jy(jy_rp),
+        &[],
+        &times,
+    )
+    .unwrap();
+    let vm_r = try_evaluate_dynamic_capital_kva(
+        &cfg_s,
+        &market,
+        &ext,
+        &DynamicCapitalKvaOptions::new(cap_sacva).with_inf_jy(jy_rm),
+        &[],
+        &times,
+    )
+    .unwrap();
+    let fd_d_cva_d_inf = -(vp_r.cva - vm_r.cva) / (2.0 * dr);
+    assert_close(
+        snap.sa_cva_cva_sensis[inf_pos],
+        fd_d_cva_d_inf,
+        1e-4,
+        1e-2,
+        "MAR50 INF_USD_Parallel annualized inflation-rate sensitivity vs -dCVA/d(r_real)",
+    );
+    assert_eq!(v_eu.trade_allocations.len(), 2);
+    assert_close(
+        v_eu.trade_allocations[0].kva,
+        0.0,
+        1e-12,
+        1e-11,
+        "zero-notional non-inflation swap must receive 0 InfJy SA-CVA KVA (no smearing)",
+    );
+    assert_close(
+        v_eu.trade_allocations[1].kva,
+        v_eu.kva,
+        1e-11,
+        1e-11,
+        "InfJy ZCIIS receives 100% of inflation SA-CVA KVA",
+    );
+
+    // 5. Invalid real_zero_curve pillars must return typed InvalidConfig without panicking.
+    for bad_pillars in [vec![2.0, 1.0], vec![0.0, 1.0], vec![f64::NAN, 1.0]] {
+        let mut bad_jy = jy_f.clone();
+        bad_jy.real_zero_curve.pillar_times = bad_pillars;
+        bad_jy.real_zero_curve.zero_rates = vec![0.015, 0.014];
+        let bad_opt = DynamicCapitalKvaOptions::new(cap_f.clone()).with_inf_jy(bad_jy);
+        assert!(matches!(
+            try_evaluate_dynamic_capital_kva(&cfg_s, &market, &ext, &bad_opt, &[], &times),
+            Err(DynamicCapitalKvaError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            build_t0_sa_ccr_netting_set(&market, &ext, &bad_opt, &[], cfg_s.mpor_years),
+            Err(DynamicCapitalKvaError::InvalidConfig(_))
+        ));
+    }
+}
+
+#[test]
+fn bermudan_swaption_full_regression_vjp_simd_aad_vs_fd_and_dual() {
+    let market = usd_eur_market();
+    let ext = CgXvaMarketExtensions::default();
+    // Physical Bermudan swaption (ATM so paths diverge across exercise dates [1.0, 2.0, 3.0])
+    // paired with a VanillaSwap and MtmResetXccy so deterministic non-Bermudan resets AND
+    // path-dependent Bermudan post-exercise/pre-exercise gradients are all active together.
+    let trades = vec![
+        CgXvaTradeSpec::BermudanSwaption(
+            CamBermudanSwaption::new(
+                0,
+                5_000_000.0,
+                0.0375,
+                vec![1.0, 2.0, 3.0],
+                vec![2.0, 3.0, 4.0],
+                vec![1.0, 1.0, 1.0],
+                true,
+                BermudanSettlement::Physical,
+            )
+            .with_regression(CamAmcBasisKind::Chebyshev, 2, 1e-8),
+        ),
+        usd_swap(3_000_000.0, 0.037, 4, false),
+        CgXvaTradeSpec::MtmResetXccy(CamFxResetSwap {
+            foreign_ccy_idx: 1,
+            foreign_notional: 2_000_000.0,
+            start_time: 0.0,
+            payment_times: vec![1.0, 2.0, 3.0],
+            accruals: vec![1.0, 1.0, 1.0],
+            domestic_leg: XccyLegKind::Floating { spread: 0.001 },
+            foreign_leg: XccyLegKind::Floating { spread: 0.0 },
+            receive_foreign_leg: true,
+            exchange_initial_notional: false,
+            exchange_final_notional: true,
+        }),
+    ];
+    // Include intra-coupon exposure dates (0.5, 1.5, 2.5, 3.5) so post-exercise Bermudan swaps
+    // and deterministic non-Bermudan trades BOTH produce active past-reset derivatives!
+    let times = vec![0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5];
+    let cfg = CgXvaConfig::default().with_paths(32).with_seed(0x5512_u64);
+
+    let mut cap = DynamicCapitalKvaSpec::basel_endgame_default(0.11);
+    cap.smooth_mode = SmoothClampMode::SmoothC2 { eps: 1e-2 };
+    cap.fungible_reserve_fraction = 0.75;
+    cap.fca_cva_deduction_weight = 0.60;
+    cap.fca_kva_deduction_weight = 0.60;
+    let opt = DynamicCapitalKvaOptions::new(cap.clone())
+        .with_surrogate_adjoint_mode(SurrogateAdjointMode::FullRegressionVjp);
+
+    let aad =
+        try_compute_dynamic_capital_kva_simd_aad(&cfg, &market, &ext, &opt, &trades, &times, None)
+            .expect("Bermudan FullRegressionVjp SIMD AAD");
+
+    // 1. Exact parity vs Dual<6> across USD/EUR zero rates, FX spot, and cpty hazard rates.
+    let mut m_d = lift_market::<6>(&market);
+    let e_d = lift_ext::<6>(&ext);
+    m_d.zero_curves[0].zero_rates[1] = Dual::variable(market.zero_curves[0].zero_rates[1], 0);
+    m_d.zero_curves[0].zero_rates[3] = Dual::variable(market.zero_curves[0].zero_rates[3], 1);
+    m_d.zero_curves[1].zero_rates[2] = Dual::variable(market.zero_curves[1].zero_rates[2], 2);
+    m_d.fx_spots[0] = Dual::variable(market.fx_spots[0], 3);
+    m_d.cpty_hazard.hazard_rates[0] = Dual::variable(market.cpty_hazard.hazard_rates[0], 4);
+    m_d.cpty_hazard.hazard_rates[1] = Dual::variable(market.cpty_hazard.hazard_rates[1], 5);
+    let opt_d = DynamicCapitalKvaOptions::new(lift_cap::<6>(&cap)).with_record_t0_snapshot(false);
+    let val_d = try_evaluate_dynamic_capital_kva(&cfg, &m_d, &e_d, &opt_d, &trades, &times)
+        .expect("Bermudan Dual<6>");
+
+    let checks = [
+        (
+            "usd_z1",
+            aad.cva_gradients.ext.base.d_zero_rates[0][1],
+            aad.kva_gradients.ext.base.d_zero_rates[0][1],
+            aad.total_xva_gradients.ext.base.d_zero_rates[0][1],
+        ),
+        (
+            "usd_z3",
+            aad.cva_gradients.ext.base.d_zero_rates[0][3],
+            aad.kva_gradients.ext.base.d_zero_rates[0][3],
+            aad.total_xva_gradients.ext.base.d_zero_rates[0][3],
+        ),
+        (
+            "eur_z2",
+            aad.cva_gradients.ext.base.d_zero_rates[1][2],
+            aad.kva_gradients.ext.base.d_zero_rates[1][2],
+            aad.total_xva_gradients.ext.base.d_zero_rates[1][2],
+        ),
+        (
+            "fx_spot",
+            aad.cva_gradients.ext.base.d_fx_spots[0],
+            aad.kva_gradients.ext.base.d_fx_spots[0],
+            aad.total_xva_gradients.ext.base.d_fx_spots[0],
+        ),
+        (
+            "cpty_h0",
+            aad.cva_gradients.ext.base.d_cpty_hazard_rates[0],
+            aad.kva_gradients.ext.base.d_cpty_hazard_rates[0],
+            aad.total_xva_gradients.ext.base.d_cpty_hazard_rates[0],
+        ),
+        (
+            "cpty_h1",
+            aad.cva_gradients.ext.base.d_cpty_hazard_rates[1],
+            aad.kva_gradients.ext.base.d_cpty_hazard_rates[1],
+            aad.total_xva_gradients.ext.base.d_cpty_hazard_rates[1],
+        ),
+    ];
+    for (l, &(name, gc, gk, gt)) in checks.iter().enumerate() {
+        assert_close(
+            gc,
+            val_d.cva.d[l],
+            1e-8,
+            1e-7,
+            &format!("Bermudan SIMD vs Dual CVA {name}"),
+        );
+        assert_close(
+            gk,
+            val_d.kva.d[l],
+            1e-8,
+            1e-7,
+            &format!("Bermudan SIMD vs Dual KVA {name}"),
+        );
+        assert_close(
+            gt,
+            val_d.total_xva.d[l],
+            1e-8,
+            1e-7,
+            &format!("Bermudan SIMD vs Dual TotalXVA {name}"),
+        );
+    }
+
+    // 2. Central FD verification on USD zero rate (where Bermudan exercise/continuation sensitivity
+    //    lives) and IR vol[0].
+    let bump = 1e-6;
+    let (mut mp, mut mm) = (market.clone(), market.clone());
+    mp.zero_curves[0].zero_rates[3] += bump;
+    mm.zero_curves[0].zero_rates[3] -= bump;
+    let vp = try_evaluate_dynamic_capital_kva(&cfg, &mp, &ext, &opt, &trades, &times).unwrap();
+    let vm = try_evaluate_dynamic_capital_kva(&cfg, &mm, &ext, &opt, &trades, &times).unwrap();
+    assert_close(
+        aad.kva_gradients.ext.base.d_zero_rates[0][3],
+        (vp.kva - vm.kva) / (2.0 * bump),
+        2e-4,
+        1e-2,
+        "Bermudan SIMD vs central FD KVA usd_z3",
+    );
+    assert_close(
+        aad.total_xva_gradients.ext.base.d_zero_rates[0][3],
+        (vp.total_xva - vm.total_xva) / (2.0 * bump),
+        2e-4,
+        1e-2,
+        "Bermudan SIMD vs central FD TotalXVA usd_z3",
+    );
+
+    // 3. Also test a second seed where path 0 vs path 1 exercise divergence is reversed
+    //    (using ITM receiver Bermudan) to ensure reset_slots never drops deterministic resets.
+    let trades_div = vec![
+        CgXvaTradeSpec::BermudanSwaption(
+            CamBermudanSwaption::new(
+                0,
+                5_000_000.0,
+                0.041,
+                vec![1.0, 2.0, 3.0],
+                vec![2.0, 3.0, 4.0],
+                vec![1.0, 1.0, 1.0],
+                false,
+                BermudanSettlement::Physical,
+            )
+            .with_regression(CamAmcBasisKind::Chebyshev, 2, 1e-8),
+        ),
+        usd_swap(4_000_000.0, 0.036, 4, true),
+    ];
+    let cfg_div = CgXvaConfig::default().with_paths(16).with_seed(0x5513_u64);
+    let aad_div = try_compute_dynamic_capital_kva_simd_aad(
+        &cfg_div,
+        &market,
+        &ext,
+        &opt,
+        &trades_div,
+        &times,
+        None,
+    )
+    .expect("Bermudan divergent path-0/path-1 SIMD AAD");
+    let val_d_div =
+        try_evaluate_dynamic_capital_kva(&cfg_div, &m_d, &e_d, &opt_d, &trades_div, &times)
+            .unwrap();
+    assert_close(
+        aad_div.kva_gradients.ext.base.d_zero_rates[0][1],
+        val_d_div.kva.d[0],
+        1e-8,
+        1e-7,
+        "Bermudan path-0/path-1 divergence SIMD vs Dual KVA usd_z1",
+    );
+    assert_close(
+        aad_div.kva_gradients.ext.base.d_zero_rates[0][3],
+        val_d_div.kva.d[1],
+        1e-8,
+        1e-7,
+        "Bermudan path-0/path-1 divergence SIMD vs Dual KVA usd_z3",
+    );
+}
+
+#[test]
+fn zero_vol_fx_option_simd_aad_no_nan_and_parity() {
+    let mut market = usd_eur_market();
+    market.ir_vols = vec![0.0, 0.0];
+    market.fx_vols = vec![0.0];
+    let ext = CgXvaMarketExtensions::default();
+    let trades = vec![
+        // ITM call (fwd ~ 1.13 > 1.05) and OTM put (fwd ~ 1.13 > 1.02) + ITM put (fwd < 1.25)
+        CgXvaTradeSpec::FxOption(CamFxOption::call(1, 3_000_000.0, 1.05, 2.0, true)),
+        CgXvaTradeSpec::FxOption(CamFxOption::put(1, 2_000_000.0, 1.25, 2.5, true)),
+        CgXvaTradeSpec::FxOption(CamFxOption::call(1, 1_500_000.0, 1.35, 2.0, false)),
+    ];
+    let cfg = CgXvaConfig::default().with_paths(16).with_seed(0x5514_u64);
+    let times = vec![0.5, 1.0, 1.5, 2.0, 2.5];
+    let mut cap = DynamicCapitalKvaSpec::basel_endgame_default(0.10);
+    cap.smooth_mode = SmoothClampMode::SmoothC2 { eps: 1e-2 };
+    let opt = DynamicCapitalKvaOptions::new(cap.clone())
+        .with_surrogate_adjoint_mode(SurrogateAdjointMode::FullRegressionVjp);
+
+    let aad =
+        try_compute_dynamic_capital_kva_simd_aad(&cfg, &market, &ext, &opt, &trades, &times, None)
+            .expect("zero-vol FxOption SIMD AAD must not produce NaN");
+    assert!(aad.valuation.kva.is_finite() && aad.valuation.kva > 0.0);
+    assert!(aad.kva_gradients.ext.base.d_fx_spots[0].is_finite());
+
+    let mut m_d = lift_market::<3>(&market);
+    let e_d = lift_ext::<3>(&ext);
+    m_d.fx_spots[0] = Dual::variable(market.fx_spots[0], 0);
+    m_d.zero_curves[0].zero_rates[2] = Dual::variable(market.zero_curves[0].zero_rates[2], 1);
+    m_d.zero_curves[1].zero_rates[2] = Dual::variable(market.zero_curves[1].zero_rates[2], 2);
+    let opt_d = DynamicCapitalKvaOptions::new(lift_cap::<3>(&cap)).with_record_t0_snapshot(false);
+    let val_d = try_evaluate_dynamic_capital_kva(&cfg, &m_d, &e_d, &opt_d, &trades, &times)
+        .expect("zero-vol FxOption Dual<3>");
+
+    assert_close(
+        aad.kva_gradients.ext.base.d_fx_spots[0],
+        val_d.kva.d[0],
+        1e-9,
+        1e-8,
+        "zero-vol FxOption SIMD vs Dual KVA fx_spot",
+    );
+    assert_close(
+        aad.kva_gradients.ext.base.d_zero_rates[0][2],
+        val_d.kva.d[1],
+        1e-9,
+        1e-8,
+        "zero-vol FxOption SIMD vs Dual KVA usd_z2",
+    );
+    assert_close(
+        aad.kva_gradients.ext.base.d_zero_rates[1][2],
+        val_d.kva.d[2],
+        1e-9,
+        1e-8,
+        "zero-vol FxOption SIMD vs Dual KVA eur_z2",
+    );
+    assert_close(
+        aad.total_xva_gradients.ext.base.d_fx_spots[0],
+        val_d.total_xva.d[0],
+        1e-9,
+        1e-8,
+        "zero-vol FxOption SIMD vs Dual TotalXVA fx_spot",
+    );
+}
+
+#[test]
+fn zero_fungible_reserve_and_fca_deduction_boundary_right_derivatives() {
+    let market = usd_eur_market();
+    let ext = CgXvaMarketExtensions::default();
+    let trades = multiccy_capital_portfolio();
+    let cfg = CgXvaConfig::default().with_paths(32).with_seed(0x5515_u64);
+    let times = vec![0.5, 1.0, 2.0, 3.0];
+
+    for (label, smooth, cva_method) in [
+        (
+            "exact_sacva",
+            SmoothClampMode::Exact,
+            DynamicCvaCapitalMethod::SaCva,
+        ),
+        (
+            "smooth_c2_sacva",
+            SmoothClampMode::SmoothC2 { eps: 1e-2 },
+            DynamicCvaCapitalMethod::SaCva,
+        ),
+        (
+            "exact_bacva_no_t0",
+            SmoothClampMode::Exact,
+            DynamicCvaCapitalMethod::BaCva,
+        ),
+    ] {
+        let mut cap = DynamicCapitalKvaSpec::basel_endgame_default(0.11);
+        cap.smooth_mode = smooth;
+        cap.cva_capital_method = cva_method;
+        cap.fungible_reserve_fraction = 0.0;
+        cap.fca_cva_deduction_weight = 0.0;
+        cap.fca_kva_deduction_weight = 0.0;
+        let opt = DynamicCapitalKvaOptions::new(cap.clone())
+            .with_record_t0_snapshot(label != "exact_bacva_no_t0");
+
+        let aad = try_compute_dynamic_capital_kva_simd_aad(
+            &cfg, &market, &ext, &opt, &trades, &times, None,
+        )
+        .expect(label);
+
+        // 1. Continuation KVA reserve profile must be populated and continuous as gamma -> 0+.
+        assert!(
+            aad.valuation.expected_kva_reserve_profile[0]
+                > aad.valuation.expected_kva_reserve_profile[times.len() - 1],
+            "{label}: expected_kva_reserve_profile should include continuation reserve at gamma=0"
+        );
+        let h = 1e-6;
+        let mut cap_g = cap.clone();
+        cap_g.fungible_reserve_fraction = h;
+        let v_g = try_evaluate_dynamic_capital_kva(
+            &cfg,
+            &market,
+            &ext,
+            &DynamicCapitalKvaOptions::new(cap_g).with_record_t0_snapshot(false),
+            &trades,
+            &times,
+        )
+        .unwrap();
+        assert_close(
+            aad.valuation.expected_kva_reserve_profile[0],
+            v_g.expected_kva_reserve_profile[0],
+            1e-4,
+            1e-2,
+            &format!("{label} expected_kva_reserve_profile continuity as gamma -> 0+"),
+        );
+
+        // 2. Dual<3> seeded at 0.0 for (fungible_reserve_fraction, fca_cva_deduction, fca_kva_deduction)
+        //    must match f64 primal AND SIMD AAD AND right-sided FD!
+        let m_d = lift_market::<3>(&market);
+        let e_d = lift_ext::<3>(&ext);
+        let mut cap_d = lift_cap::<3>(&cap);
+        cap_d.fungible_reserve_fraction = Dual::variable(0.0, 0);
+        cap_d.fca_cva_deduction_weight = Dual::variable(0.0, 1);
+        cap_d.fca_kva_deduction_weight = Dual::variable(0.0, 2);
+        let opt_d = DynamicCapitalKvaOptions::new(cap_d).with_record_t0_snapshot(false);
+        let val_d =
+            try_evaluate_dynamic_capital_kva(&cfg, &m_d, &e_d, &opt_d, &trades, &times).unwrap();
+
+        assert_close(
+            val_d.kva.val(),
+            aad.valuation.kva,
+            1e-13,
+            1e-13,
+            &format!("{label} Dual::val() == f64 primal at gamma=0"),
+        );
+        assert!(
+            aad.kva_gradients.capital.d_fungible_reserve_fraction < -10.0,
+            "{label}: expected strictly negative right-derivative at gamma=0, got {}",
+            aad.kva_gradients.capital.d_fungible_reserve_fraction
+        );
+        assert_close(
+            aad.kva_gradients.capital.d_fungible_reserve_fraction,
+            val_d.kva.d[0],
+            1e-9,
+            1e-8,
+            &format!("{label} SIMD vs Dual dKVA/d(fungible_reserve_fraction) at 0.0"),
+        );
+        assert_close(
+            aad.kva_gradients.capital.d_fungible_reserve_fraction,
+            (v_g.kva - aad.valuation.kva) / h,
+            1e-3,
+            1e-2,
+            &format!("{label} SIMD vs right-FD dKVA/d(fungible_reserve_fraction) at 0.0"),
+        );
+
+        assert!(
+            aad.total_xva_gradients.capital.d_fca_cva_deduction_weight < -1.0,
+            "{label}: expected strictly negative dTotalXVA/d(fca_cva_deduction_weight) at 0.0"
+        );
+        assert!(
+            aad.total_xva_gradients.capital.d_fca_kva_deduction_weight < -1.0,
+            "{label}: expected strictly negative dTotalXVA/d(fca_kva_deduction_weight) at 0.0"
+        );
+        assert_close(
+            aad.total_xva_gradients.capital.d_fca_cva_deduction_weight,
+            val_d.total_xva.d[1],
+            1e-9,
+            1e-8,
+            &format!("{label} SIMD vs Dual dTotalXVA/d(fca_cva_deduction) at 0.0"),
+        );
+        assert_close(
+            aad.total_xva_gradients.capital.d_fca_kva_deduction_weight,
+            val_d.total_xva.d[2],
+            1e-9,
+            1e-8,
+            &format!("{label} SIMD vs Dual dTotalXVA/d(fca_kva_deduction) at 0.0"),
+        );
+    }
+}
+
+#[test]
+fn smooth_c2_zero_portfolio_sa_cva_is_zero_and_odd_symmetric() {
+    let mut market = usd_eur_market();
+    market.ir_vols = vec![0.0, 0.0];
+    market.fx_vols = vec![0.0];
+    let ext = CgXvaMarketExtensions::default();
+    let cfg = CgXvaConfig::default().with_paths(32).with_seed(0x5516_u64);
+    let times = vec![0.5, 1.0, 2.0, 3.0];
+
+    let mut cap = DynamicCapitalKvaSpec::basel_endgame_default(0.10);
+    // Large SmoothC2 eps amplifies any violation of S_b(0, 0) == 0 across multi-currency buckets!
+    cap.smooth_mode = SmoothClampMode::SmoothC2 { eps: 5.0 };
+    let opt = DynamicCapitalKvaOptions::new(cap.clone());
+
+    // 1. Deeply negative-MtM multi-currency portfolio has exp_net < -eps everywhere so all CVA
+    //    sensitivities are identically 0.0; odd-symmetric SmoothC2 capped sum must yield SA-CVA == 0.0!
+    let deep_neg_trades = vec![
+        usd_swap(2_000_000.0, 0.15, 3, true), // deeply negative payer MtM (~ -600k < -5.0)
+        eur_swap(1_000_000.0, 0.15, true),    // deeply negative EUR payer MtM
+    ];
+    let v_neg =
+        try_evaluate_dynamic_capital_kva(&cfg, &market, &ext, &opt, &deep_neg_trades, &times)
+            .unwrap();
+    let snap_neg = v_neg.t0_snapshot.as_ref().unwrap();
+    assert!(
+        snap_neg.sa_cva_cva_sensis.iter().all(|&s| s == 0.0),
+        "deeply negative deterministic portfolio should have zero CVA sensitivities"
+    );
+    assert_eq!(
+        snap_neg.sa_cva_capital, 0.0,
+        "SmoothC2 zero-sensitivity multi-currency t=0 SA-CVA must be identically 0.0"
+    );
+    for (m, &k_sa) in v_neg.expected_sa_cva_profile.iter().enumerate() {
+        assert_eq!(
+            k_sa, 0.0,
+            "SmoothC2 zero-sensitivity expected_sa_cva_profile[{m}] must be identically 0.0"
+        );
+    }
+
+    // 2. Matured terminal date on a zero-notional multi-currency portfolio has zero future CVA
+    //    labels, so expected_sa_cva_profile[nt - 1] must be identically 0.0 even under large eps.
+    let zero_trades = vec![usd_swap(0.0, 0.038, 3, true), eur_swap(0.0, 0.025, false)];
+    let v_zero =
+        try_evaluate_dynamic_capital_kva(&cfg, &market, &ext, &opt, &zero_trades, &times).unwrap();
+    assert_eq!(
+        *v_zero.expected_sa_cva_profile.last().unwrap(),
+        0.0,
+        "SmoothC2 terminal date SA-CVA must be identically 0.0"
+    );
+
+    // 3. Single-currency non-zero sensitivity inside a multi-currency (USD + EUR) layout under
+    //    large SmoothC2 eps: the empty USD IR bucket has K_USD == 0 => S_USD == 0 identically
+    //    (cannot leak +0.08963*eps into the cross-bucket quadratic form with negative S_EUR!).
+    let mut cap_big_eps = DynamicCapitalKvaSpec::basel_endgame_default(0.10);
+    cap_big_eps.smooth_mode = SmoothClampMode::SmoothC2 { eps: 5_000.0 };
+    let eur_only = vec![eur_swap(500_000.0, 0.005, true)]; // positive MtM -> negative EUR IR delta
+    let v_big = try_evaluate_dynamic_capital_kva(
+        &cfg,
+        &market,
+        &ext,
+        &DynamicCapitalKvaOptions::new(cap_big_eps),
+        &eur_only,
+        &times,
+    )
+    .unwrap();
+    let mut cap_exact = DynamicCapitalKvaSpec::basel_endgame_default(0.10);
+    cap_exact.smooth_mode = SmoothClampMode::Exact;
+    let v_exact = try_evaluate_dynamic_capital_kva(
+        &cfg,
+        &market,
+        &ext,
+        &DynamicCapitalKvaOptions::new(cap_exact),
+        &eur_only,
+        &times,
+    )
+    .unwrap();
+    // With S_USD == 0 guaranteed by odd symmetry, USD IR bucket contributes zero cross-term!
+    let s_big = v_big.t0_snapshot.as_ref().unwrap();
+    let s_ex = v_exact.t0_snapshot.as_ref().unwrap();
+    assert!(
+        s_big.sa_cva_capital > 0.0 && s_big.sa_cva_capital.is_finite(),
+        "large-eps SmoothC2 SA-CVA must remain strictly positive and finite"
+    );
+    assert_close(
+        s_big.sa_cva_capital,
+        s_ex.sa_cva_capital,
+        5e-2,
+        10.0,
+        "odd-symmetric SmoothC2 avoids spurious empty-bucket cross-terms vs Exact",
+    );
+}
+
+#[test]
+fn direct_rc_plus_pfe_leverage_ratio_rc_floor_simd_aad_vs_fd() {
+    let market = usd_eur_market();
+    let ext = CgXvaMarketExtensions::default();
+    let trades = vec![
+        usd_swap(5_000_000.0, 0.037, 4, true),
+        eur_swap(3_000_000.0, 0.026, false),
+    ];
+    let cfg = CgXvaConfig::default().with_paths(32).with_seed(0x5517_u64);
+    let times = vec![0.5, 1.0, 2.0, 3.0];
+
+    let mut cap = DynamicCapitalKvaSpec::basel_endgame_default(0.11);
+    cap.smooth_mode = SmoothClampMode::SmoothC2 { eps: 1e-2 };
+    cap.leverage_exposure_mode = DynamicLeverageExposureMode::DirectRcPlusPfe;
+    cap.leverage_ratio_min = 0.25; // forces DirectRcPlusPfe leverage ratio to bind 100%
+    cap.ccr_sa_risk_weight = 0.20;
+    cap.saccr_nica = 40_000.0;
+    let csa = CgXvaCsaSpec::zero_threshold(1)
+        .with_thresholds(250_000.0, 250_000.0)
+        .with_mtas(60_000.0, 60_000.0)
+        .with_mta_smooth_eps(2_000.0);
+    let opt = DynamicCapitalKvaOptions::new(cap.clone()).with_csa(csa.clone());
+
+    let aad =
+        try_compute_dynamic_capital_kva_simd_aad(&cfg, &market, &ext, &opt, &trades, &times, None)
+            .expect("DirectRcPlusPfe SIMD AAD");
+    assert!(
+        aad.valuation.leverage_ratio_binding_prob[..times.len() - 1]
+            .iter()
+            .all(|&p| p > 0.99),
+        "expected DirectRcPlusPfe leverage ratio to bind on active dates: {:?}",
+        aad.valuation.leverage_ratio_binding_prob
+    );
+    assert!(
+        aad.kva_gradients.capital.d_saccr_nica < -1e-4,
+        "expected strictly negative d_saccr_nica under binding DirectRcPlusPfe LR, got {}",
+        aad.kva_gradients.capital.d_saccr_nica
+    );
+
+    // 1. Exact Dual<3> parity for (saccr_nica, threshold_call, mta_call).
+    let m_d = lift_market::<3>(&market);
+    let e_d = lift_ext::<3>(&ext);
+    let mut cap_d = lift_cap::<3>(&cap);
+    let mut csa_d = lift_csa::<3>(&csa);
+    cap_d.saccr_nica = Dual::variable(cap.saccr_nica, 0);
+    csa_d.threshold_call = Dual::variable(csa.threshold_call, 1);
+    csa_d.mta_call = Dual::variable(csa.mta_call, 2);
+    let opt_d = DynamicCapitalKvaOptions::new(cap_d)
+        .with_csa(csa_d)
+        .with_record_t0_snapshot(false);
+    let val_d =
+        try_evaluate_dynamic_capital_kva(&cfg, &m_d, &e_d, &opt_d, &trades, &times).unwrap();
+
+    assert_close(
+        aad.kva_gradients.capital.d_saccr_nica,
+        val_d.kva.d[0],
+        1e-9,
+        1e-8,
+        "DirectRcPlusPfe SIMD vs Dual KVA d_saccr_nica",
+    );
+    assert_close(
+        aad.kva_gradients.csa.d_threshold_call,
+        val_d.kva.d[1],
+        1e-9,
+        1e-8,
+        "DirectRcPlusPfe SIMD vs Dual KVA d_threshold_call",
+    );
+    assert_close(
+        aad.kva_gradients.csa.d_mta_call,
+        val_d.kva.d[2],
+        1e-9,
+        1e-8,
+        "DirectRcPlusPfe SIMD vs Dual KVA d_mta_call",
+    );
+
+    // 2. Central FD cross-check for d_saccr_nica and d_threshold_call.
+    let bump = 10.0;
+    let (mut cp, mut cm) = (cap.clone(), cap.clone());
+    cp.saccr_nica += bump;
+    cm.saccr_nica -= bump;
+    let vp = try_evaluate_dynamic_capital_kva(
+        &cfg,
+        &market,
+        &ext,
+        &DynamicCapitalKvaOptions::new(cp).with_csa(csa.clone()),
+        &trades,
+        &times,
+    )
+    .unwrap();
+    let vm = try_evaluate_dynamic_capital_kva(
+        &cfg,
+        &market,
+        &ext,
+        &DynamicCapitalKvaOptions::new(cm).with_csa(csa.clone()),
+        &trades,
+        &times,
+    )
+    .unwrap();
+    assert_close(
+        aad.kva_gradients.capital.d_saccr_nica,
+        (vp.kva - vm.kva) / (2.0 * bump),
+        1e-5,
+        1e-6,
+        "DirectRcPlusPfe SIMD vs central FD KVA d_saccr_nica",
+    );
+
+    let (mut csap, mut csam) = (csa.clone(), csa.clone());
+    csap.threshold_call += bump;
+    csam.threshold_call -= bump;
+    let vp2 = try_evaluate_dynamic_capital_kva(
+        &cfg,
+        &market,
+        &ext,
+        &DynamicCapitalKvaOptions::new(cap.clone()).with_csa(csap),
+        &trades,
+        &times,
+    )
+    .unwrap();
+    let vm2 = try_evaluate_dynamic_capital_kva(
+        &cfg,
+        &market,
+        &ext,
+        &DynamicCapitalKvaOptions::new(cap).with_csa(csam),
+        &trades,
+        &times,
+    )
+    .unwrap();
+    assert_close(
+        aad.kva_gradients.csa.d_threshold_call,
+        (vp2.kva - vm2.kva) / (2.0 * bump),
+        1e-5,
+        1e-6,
+        "DirectRcPlusPfe SIMD vs central FD KVA d_threshold_call",
+    );
+}
+
+#[test]
+fn surrogate_coord_weights_validation_mtm_reset_xccy_and_foreign_zciis() {
+    // 1. try_fit_differential_cva_surrogate validates coord_weights (len, negative, NaN/Inf)
+    //    with zero scalar TapeScope leaks.
+    let states = vec![-1.0, 0.5, 0.0, -0.5, 1.0, 0.25, 0.5, -0.25];
+    let y = vec![1.0, 2.0, 3.0, 2.5];
+    let z = vec![0.5, -0.2, 0.4, -0.1, 0.6, 0.0, 0.5, -0.1];
+    for bad_w in [
+        vec![1.0],
+        vec![1.0, -0.1],
+        vec![1.0, f64::NAN],
+        vec![f64::INFINITY, 1.0],
+    ] {
+        let cfg_bad = DifferentialSurrogateConfig {
+            coord_weights: Some(bad_w),
+            ..DifferentialSurrogateConfig::default()
+        };
+        assert!(matches!(
+            try_fit_differential_cva_surrogate(&states, 4, 2, &y, &z, &cfg_bad),
+            Err(DynamicCapitalKvaError::InvalidConfig(_))
+        ));
+    }
+    let guard = TapeScope::guard();
+    let (s_tv, y_tv, z_tv) = TapeScope::with_active(|t| {
+        (
+            states.iter().map(|&v| t.input(v)).collect::<Vec<_>>(),
+            y.iter().map(|&v| t.input(v)).collect::<Vec<_>>(),
+            z.iter().map(|&v| t.input(v)).collect::<Vec<_>>(),
+        )
+    });
+    let len_before = TapeScope::with_active(|t| t.len());
+    let cfg_neg = DifferentialSurrogateConfig {
+        coord_weights: Some(vec![1.0, -1.0]),
+        ..DifferentialSurrogateConfig::default()
+    };
+    assert!(matches!(
+        try_fit_differential_cva_surrogate(&s_tv, 4, 2, &y_tv, &z_tv, &cfg_neg),
+        Err(DynamicCapitalKvaError::InvalidConfig(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+    drop(guard.stop());
+
+    // 2. MtmResetXccy intermediate FX-reset off-diagonal CAM transition terms:
+    //    t=0 Differential-Surrogate IR sensitivity matches CgXvaEngine AAD AND SIMD AAD matches Dual.
+    let mut market = usd_eur_market();
+    market.ir_reversions = vec![1e-6, 1e-6];
+    let ext = CgXvaMarketExtensions::default();
+    let trades_mtm = vec![CgXvaTradeSpec::MtmResetXccy(CamFxResetSwap {
+        foreign_ccy_idx: 1,
+        foreign_notional: 4_000_000.0,
+        start_time: 0.0,
+        payment_times: vec![1.0, 2.0, 3.0],
+        accruals: vec![1.0, 1.0, 1.0],
+        domestic_leg: XccyLegKind::Fixed { rate: 0.039 },
+        foreign_leg: XccyLegKind::Floating { spread: 0.0 },
+        receive_foreign_leg: true,
+        exchange_initial_notional: false,
+        exchange_final_notional: true,
+    })];
+    let cfg = CgXvaConfig::default().with_paths(128).with_seed(0x5518_u64);
+    // Exposure times 0.5, 1.5, 2.5 sit strictly after FX resets s_j = 0.0, 1.0, 2.0!
+    let times = vec![0.5, 1.5, 2.5];
+    let mut cap = DynamicCapitalKvaSpec::basel_endgame_default(0.10);
+    cap.smooth_mode = SmoothClampMode::SmoothC2 { eps: 1e-2 };
+    let opt = DynamicCapitalKvaOptions::new(cap.clone());
+    let dyn_aad = try_compute_dynamic_capital_kva_simd_aad(
+        &cfg,
+        &market,
+        &ext,
+        &opt,
+        &trades_mtm,
+        &times,
+        None,
+    )
+    .expect("MtmResetXccy SIMD AAD");
+    let cg_aad = try_compute_cg_xva_enhanced_simd_aad_greeks(
+        &cfg,
+        &market,
+        &ext,
+        &CgXvaEnhancedOptions::default(),
+        &trades_mtm,
+        &times,
+        None,
+    )
+    .expect("MtmResetXccy CgXvaEngine AAD");
+    let snap = dyn_aad.valuation.t0_snapshot.as_ref().unwrap();
+    for c in 0..2 {
+        let cg_ir: f64 = cg_aad.cva_gradients.ext.base.d_zero_rates[c].iter().sum();
+        assert_close(
+            snap.cva_ir_parallel_dv01_raw[c],
+            cg_ir,
+            5e-3,
+            1e-2,
+            &format!("MtmResetXccy t=0 IR ccy {c} CVA delta with FX-reset off-diagonal terms"),
+        );
+    }
+    let mut m_d = lift_market::<3>(&market);
+    let e_d = lift_ext::<3>(&ext);
+    m_d.zero_curves[0].zero_rates[2] = Dual::variable(market.zero_curves[0].zero_rates[2], 0);
+    m_d.zero_curves[1].zero_rates[2] = Dual::variable(market.zero_curves[1].zero_rates[2], 1);
+    m_d.fx_spots[0] = Dual::variable(market.fx_spots[0], 2);
+    let val_d = try_evaluate_dynamic_capital_kva(
+        &cfg,
+        &m_d,
+        &e_d,
+        &DynamicCapitalKvaOptions::new(lift_cap::<3>(&cap)).with_record_t0_snapshot(false),
+        &trades_mtm,
+        &times,
+    )
+    .unwrap();
+    assert_close(
+        dyn_aad.kva_gradients.ext.base.d_zero_rates[0][2],
+        val_d.kva.d[0],
+        1e-8,
+        1e-7,
+        "MtmResetXccy SIMD vs Dual KVA usd_z2",
+    );
+    assert_close(
+        dyn_aad.kva_gradients.ext.base.d_zero_rates[1][2],
+        val_d.kva.d[1],
+        1e-8,
+        1e-7,
+        "MtmResetXccy SIMD vs Dual KVA eur_z2",
+    );
+    assert_close(
+        dyn_aad.kva_gradients.ext.base.d_fx_spots[0],
+        val_d.kva.d[2],
+        1e-8,
+        1e-7,
+        "MtmResetXccy SIMD vs Dual KVA fx_spot",
+    );
+
+    // 3. Foreign-currency (EUR, ccy_idx = 1) ZCIIS maps to EUR IR & INF_EUR_Parallel cleanly.
+    let ext_inf = CgXvaMarketExtensions::default()
+        .with_inflation_factors(vec![CgXvaInflationFactorSpec {
+            ccy_idx: 1,
+            base_cpi: 100.0,
+            reversion: 0.04,
+            vol: 0.012,
+            zero_curve: CgXvaZeroCurveSpec {
+                ccy: "EUR".into(),
+                pillar_times: vec![1.0, 3.0, 5.0],
+                zero_rates: vec![0.020, 0.021, 0.022],
+            },
+        }])
+        .with_full_correlation(vec![
+            vec![1.0, 0.40, -0.20, 0.15],
+            vec![0.40, 1.0, 0.25, 0.30],
+            vec![-0.20, 0.25, 1.0, -0.10],
+            vec![0.15, 0.30, -0.10, 1.0],
+        ]);
+    let trades_inf = vec![CgXvaTradeSpec::Zciis(CamZeroCouponInflationSwap {
+        inf_idx: 0,
+        notional: 3_000_000.0,
+        fixed_rate: 0.020,
+        maturity: 3.0,
+        fixed_term_years: 3.0,
+        receive_inflation: true,
+    })];
+    let rep_inf = try_compute_dynamic_capital_kva_simd_aad(
+        &CgXvaConfig::default().with_paths(32).with_seed(0x5519_u64),
+        &market,
+        &ext_inf,
+        &opt,
+        &trades_inf,
+        &[0.5, 1.0, 2.0, 3.0],
+        None,
+    )
+    .expect("foreign EUR ZCIIS SIMD AAD");
+    assert!(rep_inf.valuation.kva > 0.0 && rep_inf.valuation.kva.is_finite());
+    assert!(
+        rep_inf
+            .valuation
+            .t0_snapshot
+            .as_ref()
+            .unwrap()
+            .sa_cva_factors
+            .iter()
+            .any(|f| f.factor_id == "INF_EUR_Parallel"),
+        "foreign EUR ZCIIS should populate INF_EUR_Parallel"
+    );
+
+    // 4. Direct `build_t0_sa_ccr_netting_set` rejects malformed market/trades/options/mpor without panicking.
+    let mut empty_market = market.clone();
+    empty_market.zero_curves.clear();
+    assert!(
+        build_t0_sa_ccr_netting_set(&empty_market, &ext, &opt, &trades_inf, 10.0 / 250.0).is_err()
+    );
+    assert!(build_t0_sa_ccr_netting_set(&market, &ext_inf, &opt, &trades_inf, f64::NAN).is_err());
+    assert!(build_t0_sa_ccr_netting_set(&market, &ext_inf, &opt, &trades_inf, -0.01).is_err());
+    let mut bad_opt = opt.clone();
+    bad_opt.capital.saccr_nica = f64::NAN;
+    assert!(
+        build_t0_sa_ccr_netting_set(&market, &ext_inf, &bad_opt, &trades_inf, 10.0 / 250.0)
+            .is_err()
+    );
+    let bad_fx_opt = vec![CgXvaTradeSpec::FxOption(CamFxOption {
+        foreign_ccy_idx: 0,
+        foreign_notional: 1_000_000.0,
+        strike: 1.1,
+        expiry: 1.0,
+        is_call: true,
+        is_long: true,
+    })];
+    assert!(build_t0_sa_ccr_netting_set(&market, &ext, &opt, &bad_fx_opt, 10.0 / 250.0).is_err());
 }

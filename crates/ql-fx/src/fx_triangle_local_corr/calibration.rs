@@ -7,8 +7,8 @@ use super::{
     AdiOps2D, AdiWorkspace2D, FX_TRIANGLE_DEFAULT_RHO_MAX, FX_TRIANGLE_HV_THETA, FxTriangleError,
     FxTriangleLocalVol, FxTriangleMarket, MAX_TRIANGLE_GRID_CELLS, MAX_TRIANGLE_TIME_STEPS,
     TridiagOp1D, central_first_deriv_weights, checked_grid_cells, dual_cell_widths, linear_bracket,
-    martingale_backward_stencil, smooth_clamp_correlation, symmetric_sinh_grid,
-    try_implied_black_vol_ift,
+    linear_bracket_real, martingale_backward_stencil, smooth_clamp_correlation,
+    symmetric_sinh_grid, try_implied_black_vol_ift,
 };
 use ql_ad::{Real, TapeScope};
 
@@ -170,20 +170,7 @@ impl<T: Real> CalibratedFxTriangleLocalCorr<T> {
     /// Bilinear interpolation of calibrated $\rho_{\mathrm{loc}}(t, z)$ preserving live `<T: Real>` sensitivity in `z`.
     pub fn local_corr_real(&self, t: f64, z: T) -> T {
         let (it, wt) = self.time_bracket(t);
-        let nz = self.z_grid.len();
-        let zv = z.val();
-        let (iz, wz) = if zv <= self.z_grid[0] {
-            (0, T::zero())
-        } else if zv >= self.z_grid[nz - 1] {
-            (nz - 2, T::one())
-        } else {
-            let hi = self.z_grid.partition_point(|&nd| nd < zv).clamp(1, nz - 1);
-            let lo = hi - 1;
-            (
-                lo,
-                (z - self.z_grid[lo]) / (self.z_grid[hi] - self.z_grid[lo]),
-            )
-        };
+        let (iz, wz) = linear_bracket_real(&self.z_grid, z);
         let omz = T::one() - wz;
         let r0 = self.rho_loc_slices[it][iz] * omz + self.rho_loc_slices[it][iz + 1] * wz;
         let r1 = self.rho_loc_slices[it + 1][iz] * omz + self.rho_loc_slices[it + 1][iz + 1] * wz;
@@ -213,20 +200,7 @@ impl<T: Real> CalibratedFxTriangleLocalCorr<T> {
     /// Bilinear interpolation of calibrated $\tilde\sigma_Y(t, y)$ preserving live `<T: Real>` sensitivity in `y`.
     pub fn local_vol_y_real(&self, t: f64, y: T) -> T {
         let (it, wt) = self.time_bracket(t);
-        let ny = self.y_grid.len();
-        let yv = y.val();
-        let (iy, wy) = if yv <= self.y_grid[0] {
-            (0, T::zero())
-        } else if yv >= self.y_grid[ny - 1] {
-            (ny - 2, T::one())
-        } else {
-            let hi = self.y_grid.partition_point(|&nd| nd < yv).clamp(1, ny - 1);
-            let lo = hi - 1;
-            (
-                lo,
-                (y - self.y_grid[lo]) / (self.y_grid[hi] - self.y_grid[lo]),
-            )
-        };
+        let (iy, wy) = linear_bracket_real(&self.y_grid, y);
         let omy = T::one() - wy;
         let v0 = self.sig_y_slices[it][iy] * omy + self.sig_y_slices[it][iy + 1] * wy;
         let v1 = self.sig_y_slices[it + 1][iy] * omy + self.sig_y_slices[it + 1][iy + 1] * wy;
@@ -285,15 +259,23 @@ pub(crate) fn validate_calibrated_surface<T: Real>(
             "calibrated surface grids are too small",
         ));
     }
-    if !cal.times.iter().all(|t| t.is_finite()) || !cal.times.windows(2).all(|w| w[1] > w[0]) {
+    if !cal.times.iter().all(|t| t.is_finite())
+        || !cal.times.windows(2).all(|w| w[1] > w[0])
+        || cal.times[0] < 0.0
+        || cal.times[0] > 1e-12 * cal.expiry.max(1.0)
+        || (cal.times[nt - 1] - cal.expiry).abs() > 1e-12 * cal.expiry.max(1.0)
+    {
         return Err(FxTriangleError::InvalidInput(
-            "calibrated times must be finite and strictly increasing",
+            "calibrated times must be finite, strictly increasing, and span [0, expiry]",
         ));
     }
     for grid in [&cal.x_grid, &cal.y_grid, &cal.z_grid] {
-        if !grid.iter().all(|v| v.is_finite()) || !grid.windows(2).all(|w| w[1] > w[0]) {
+        if !grid.iter().all(|v| v.is_finite())
+            || !grid.windows(2).all(|w| w[1] > w[0])
+            || !(grid[0] < 0.0 && *grid.last().unwrap() > 0.0)
+        {
             return Err(FxTriangleError::InvalidInput(
-                "calibrated spatial grid must be finite and strictly increasing",
+                "calibrated spatial grid must be finite, strictly increasing, and bracket 0.0",
             ));
         }
     }
@@ -917,24 +899,39 @@ pub fn try_calibrate_fx_triangle_local_corr<
 
         let delta_clamp = 0.04_f64.min(0.1 * cfg.rho_max);
         let soft_threshold = cfg.rho_max - delta_clamp;
+        let (sx0_v, sy0_v, sz0_v) = (sx_0.val(), sy_0.val(), sz_0.val());
+        let atm_lo = (sx0_v - sy0_v).abs();
+        let atm_hi = sx0_v + sy0_v;
+        let atm_rho = (sx0_v * sx0_v + sy0_v * sy0_v - sz0_v * sz0_v) / (2.0 * sx0_v * sy0_v);
+        let (atm_clamped, _) = smooth_clamp_correlation(atm_rho, cfg.rho_max);
+        let atm_is_clamped = atm_rho.abs() > soft_threshold;
+        let atm_lo_viol = (atm_lo - sz0_v).max(0.0);
+        let atm_hi_viol = (sz0_v - atm_hi).max(0.0);
+        let atm_violated =
+            atm_rho.abs() > 1.0 + 1e-12 || atm_lo_viol > 1e-12 || atm_hi_viol > 1e-12;
         let mut diag_acc = ArbDiagAccumulator {
             density_floor: cfg.diagnostic_density_floor,
             soft_threshold,
-            min_raw: f64::INFINITY,
-            max_raw: f64::NEG_INFINITY,
-            min_clamped: f64::INFINITY,
-            max_clamped: f64::NEG_INFINITY,
-            clamp_activated: false,
-            clamped_nodes: 0,
-            total_active_nodes: 0,
-            clamped_mass: 0.0,
-            total_active_mass: 0.0,
-            triangle_violated: false,
-            max_lo_viol: 0.0,
-            max_hi_viol: 0.0,
-            worst_time: None,
-            worst_z: None,
+            min_raw: atm_rho,
+            max_raw: atm_rho,
+            min_clamped: atm_clamped,
+            max_clamped: atm_clamped,
+            clamp_activated: atm_is_clamped,
+            clamped_nodes: usize::from(atm_is_clamped),
+            total_active_nodes: 1,
+            clamped_mass: if atm_is_clamped { 1.0 } else { 0.0 },
+            total_active_mass: 1.0,
+            triangle_violated: atm_violated,
+            max_lo_viol: atm_lo_viol,
+            max_hi_viol: atm_hi_viol,
+            worst_time: atm_violated.then_some(0.0),
+            worst_z: atm_violated.then_some(0.0),
         };
+        for r in &rho_loc_slices[0] {
+            let rv = r.val();
+            diag_acc.min_clamped = diag_acc.min_clamped.min(rv);
+            diag_acc.max_clamped = diag_acc.max_clamped.max(rv);
+        }
 
         let mut adi = AdiWorkspace2D::new(n2);
         let mut q_next = vec![T::zero(); n2];
@@ -949,6 +946,9 @@ pub fn try_calibrate_fx_triangle_local_corr<
         );
         let mut rho_raw_curr = vec![T::zero(); nz];
         let mut rho_loc_curr = vec![T::zero(); nz];
+        let mut sig_x_s = vec![T::zero(); nx];
+        let mut sig_y_s = vec![T::zero(); ny];
+        let mut rho_s = vec![T::zero(); nz];
         let mut max_cons_err = 0.0_f64;
 
         // Forward march from t_0 = 0 to t_nt = T.
@@ -966,21 +966,16 @@ pub fn try_calibrate_fx_triangle_local_corr<
                     q_sub.copy_from_slice(&q);
                     for s_idx in 0..n_sub {
                         let w1 = (s_idx + 1) as f64 / n_sub as f64;
-                        let sig_x_s: Vec<T> = sig_x_slices[0]
-                            .iter()
-                            .zip(sig_x_slices[1].iter())
-                            .map(|(&a, &b)| a * (1.0 - w1) + b * w1)
-                            .collect();
-                        let sig_y_s: Vec<T> = sig_y_slices[0]
-                            .iter()
-                            .zip(sig_y_slices[1].iter())
-                            .map(|(&a, &b)| a * (1.0 - w1) + b * w1)
-                            .collect();
-                        let rho_s: Vec<T> = rho_prev
-                            .iter()
-                            .zip(rho_loc_curr.iter())
-                            .map(|(&a, &b)| a * (1.0 - w1) + b * w1)
-                            .collect();
+                        let w0 = 1.0 - w1;
+                        for i in 0..nx {
+                            sig_x_s[i] = sig_x_slices[0][i] * w0 + sig_x_slices[1][i] * w1;
+                        }
+                        for j in 0..ny {
+                            sig_y_s[j] = sig_y_slices[0][j] * w0 + sig_y_slices[1][j] * w1;
+                        }
+                        for k in 0..nz {
+                            rho_s[k] = rho_prev[k] * w0 + rho_loc_curr[k] * w1;
+                        }
                         let mut ops = FpTriangleStepOps {
                             x_grid: &x_grid,
                             y_grid: &y_grid,
@@ -1101,19 +1096,6 @@ pub fn try_calibrate_fx_triangle_local_corr<
             return Err(FxTriangleError::NonFiniteOutput);
         }
 
-        let (sx0_v, sy0_v, sz0_v) = (sx_0.val(), sy_0.val(), sz_0.val());
-        let atm_lo = (sx0_v - sy0_v).abs();
-        let atm_hi = sx0_v + sy0_v;
-        let atm_rho = (sx0_v * sx0_v + sy0_v * sy0_v - sz0_v * sz0_v) / (2.0 * sx0_v * sy0_v);
-        if atm_rho.abs() > 1.0 + 1e-12 {
-            diag_acc.triangle_violated = true;
-            diag_acc.max_lo_viol = diag_acc.max_lo_viol.max((atm_lo - sz0_v).max(0.0));
-            diag_acc.max_hi_viol = diag_acc.max_hi_viol.max((sz0_v - atm_hi).max(0.0));
-            if diag_acc.worst_time.is_none() {
-                diag_acc.worst_time = Some(0.0);
-                diag_acc.worst_z = Some(0.0);
-            }
-        }
         let arbitrage_diagnostic = TriangleCorrelationArbitrageDiagnostic {
             atm_spot_sigma_x: sx0_v,
             atm_spot_sigma_y: sy0_v,
@@ -1123,16 +1105,8 @@ pub fn try_calibrate_fx_triangle_local_corr<
             atm_implied_corr: atm_rho,
             rho_max: cfg.rho_max,
             soft_clamp_threshold: soft_threshold,
-            min_raw_corr: if diag_acc.min_raw.is_finite() {
-                diag_acc.min_raw
-            } else {
-                atm_rho
-            },
-            max_raw_corr: if diag_acc.max_raw.is_finite() {
-                diag_acc.max_raw
-            } else {
-                atm_rho
-            },
+            min_raw_corr: diag_acc.min_raw,
+            max_raw_corr: diag_acc.max_raw,
             min_clamped_corr: diag_acc.min_clamped,
             max_clamped_corr: diag_acc.max_clamped,
             clamp_activated: diag_acc.clamp_activated,

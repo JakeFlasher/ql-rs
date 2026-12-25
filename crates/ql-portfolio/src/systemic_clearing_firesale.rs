@@ -440,12 +440,52 @@ struct PrimalNetwork {
     alpha: Vec<f64>,
     beta: Vec<f64>,
     w_liq: Vec<Vec<f64>>,
+    v_liq_s0: Vec<f64>,
     leverage_caps: Vec<Option<f64>>,
     omega_ib: f64,
     impact_model: PriceImpactModel,
     gamma: Vec<f64>,
     floor_frac: f64,
     ccp: Option<PrimalCcpData>,
+}
+
+impl PrimalNetwork {
+    fn ccp_charges(&self, in_default: &[bool]) -> Vec<f64> {
+        match &self.ccp {
+            Some(ccp) => eval_primal_member_ccp_charges(ccp, in_default),
+            None => vec![0.0; self.n],
+        }
+    }
+}
+
+#[inline]
+fn split_buffer_and_obligation_f64(e_i: f64, bar_p_i: f64, tau_i: f64) -> (f64, f64) {
+    (e_i - tau_i.min(e_i), bar_p_i + (tau_i - e_i).max(0.0))
+}
+
+#[inline]
+fn is_identically_zero_real<T: Real>(v: T) -> bool {
+    v.val() == 0.0 && !v.has_nonzero_derivative_lanes()
+}
+
+#[inline]
+fn liq_weight_real<T: Real>(spec: &SystemicClearingSpec<T>, i: usize, a: usize) -> T {
+    if spec.liquidation_weights.is_empty() {
+        T::one()
+    } else {
+        spec.liquidation_weights[i][a]
+    }
+}
+
+fn compute_interbank_inflows_real<T: Real>(spec: &SystemicClearingSpec<T>, xi: &[T]) -> Vec<T> {
+    let n = xi.len();
+    let mut ib = vec![T::zero(); n];
+    for k in 0..n {
+        for i in 0..n {
+            ib[i] += spec.interbank_liabilities[k][i] * xi[k];
+        }
+    }
+    ib
 }
 
 #[inline]
@@ -668,6 +708,15 @@ fn validate_and_extract_primal<T: Real>(
         None
     };
 
+    let mut v_liq_s0 = vec![0.0; n];
+    for i in 0..n {
+        let mut vl0 = 0.0;
+        for a in 0..m {
+            vl0 += w_liq[i][a] * x[i][a] * s0[a];
+        }
+        v_liq_s0[i] = vl0;
+    }
+
     Ok((
         PrimalNetwork {
             n,
@@ -680,6 +729,7 @@ fn validate_and_extract_primal<T: Real>(
             alpha,
             beta,
             w_liq,
+            v_liq_s0,
             leverage_caps,
             omega_ib,
             impact_model: spec.impact_model,
@@ -1184,11 +1234,21 @@ fn eval_real_ccp_outcome<T: Real>(
     let mut excl = in_default.to_vec();
 
     let member_charge = |tr: &RealWaterfallEval<T>, j: usize| -> T {
-        let mut c = tr.rho_df * ccp.default_fund[j];
-        if !ccp.vmgh_eligible_gains.is_empty() {
+        let mut c = T::zero();
+        if !is_identically_zero_real(tr.rho_df) && !is_identically_zero_real(ccp.default_fund[j]) {
+            c += tr.rho_df * ccp.default_fund[j];
+        }
+        if !ccp.vmgh_eligible_gains.is_empty()
+            && !is_identically_zero_real(tr.rho_vmgh)
+            && !is_identically_zero_real(ccp.vmgh_haircut_cap)
+            && !is_identically_zero_real(ccp.vmgh_eligible_gains[j])
+        {
             c += tr.rho_vmgh * ccp.vmgh_haircut_cap * ccp.vmgh_eligible_gains[j];
         }
-        if !ccp.assessment_caps.is_empty() {
+        if !ccp.assessment_caps.is_empty()
+            && !is_identically_zero_real(tr.rho_assess)
+            && !is_identically_zero_real(ccp.assessment_caps[j])
+        {
             c += tr.rho_assess * ccp.assessment_caps[j];
         }
         c
@@ -1274,6 +1334,22 @@ fn compute_portfolio_values_f64(net: &PrimalNetwork, s: &[f64]) -> (Vec<f64>, Ve
     (v_tot, v_liq)
 }
 
+#[inline]
+fn liquidation_numerators_f64(
+    net: &PrimalNetwork,
+    i: usize,
+    ib_i: f64,
+    v_tot_i: f64,
+    tau_i: f64,
+) -> (f64, Option<f64>) {
+    let num_cash = net.bar_p[i] + tau_i - (net.e[i] + ib_i);
+    let num_lev = net.leverage_caps[i].map(|lam| {
+        let equity = net.e[i] + ib_i + v_tot_i - net.bar_p[i] - tau_i;
+        v_tot_i + net.omega_ib * ib_i - lam * equity
+    });
+    (num_cash, num_lev)
+}
+
 fn compute_liquidation_raw_f64(
     net: &PrimalNetwork,
     i: usize,
@@ -1282,14 +1358,25 @@ fn compute_liquidation_raw_f64(
     v_liq_i: f64,
     tau_i: f64,
 ) -> (f64, LiquidationDriver, f64, Option<f64>) {
-    if v_liq_i <= 0.0 {
+    if v_liq_i <= 0.0 && net.v_liq_s0[i] <= 0.0 {
         return (0.0, LiquidationDriver::CashShortfall, 0.0, None);
     }
-    let th_cash = (net.bar_p[i] + tau_i - (net.e[i] + ib_i)) / v_liq_i;
-    if let Some(lam) = net.leverage_caps[i] {
-        let equity = net.e[i] + ib_i + v_tot_i - net.bar_p[i] - tau_i;
-        let th_lev = (v_tot_i + net.omega_ib * ib_i - lam * equity) / v_liq_i;
-        if th_lev > th_cash {
+    let (num_cash, num_lev_opt) = liquidation_numerators_f64(net, i, ib_i, v_tot_i, tau_i);
+    let ratio = |num: f64| -> f64 {
+        if v_liq_i > 0.0 {
+            num / v_liq_i
+        } else if num > 0.0 {
+            f64::INFINITY
+        } else if num < 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            0.0
+        }
+    };
+    let th_cash = ratio(num_cash);
+    if let Some(num_lev) = num_lev_opt {
+        let th_lev = ratio(num_lev);
+        if (v_liq_i > 0.0 && th_lev > th_cash) || (v_liq_i <= 0.0 && num_lev > num_cash) {
             (
                 th_lev,
                 LiquidationDriver::LeverageCap,
@@ -1320,10 +1407,7 @@ fn tarski_step_f64(
 ) -> (Vec<bool>, Vec<f64>, Vec<f64>, Vec<f64>, f64) {
     let n = net.n;
     let m = net.m;
-    let ccp_charges = match &net.ccp {
-        Some(ccp) => eval_primal_member_ccp_charges(ccp, in_default),
-        None => vec![0.0; n],
-    };
+    let ccp_charges = net.ccp_charges(in_default);
     let ib = compute_interbank_inflows_f64(net, xi);
     let (v_tot, v_liq) = compute_portfolio_values_f64(net, s);
 
@@ -1333,12 +1417,11 @@ fn tarski_step_f64(
 
     for i in 0..n {
         let tau_i = ccp_charges[i];
-        let e_eff = net.e[i] - tau_i.min(net.e[i]);
-        let bar_p_eff = net.bar_p[i] + (tau_i - net.e[i]).max(0.0);
+        let (e_eff, bar_p_eff) = split_buffer_and_obligation_f64(net.e[i], net.bar_p[i], tau_i);
         let equity = net.e[i] + ib[i] + v_tot[i] - net.bar_p[i] - tau_i;
 
         if bar_p_eff <= 0.0 || equity >= 0.0 {
-            if v_liq[i] > 0.0 {
+            if v_liq[i] > 0.0 || net.v_liq_s0[i] > 0.0 {
                 let (th_raw, _, _, _) =
                     compute_liquidation_raw_f64(net, i, ib[i], v_tot[i], v_liq[i], tau_i);
                 next_theta[i] = th_raw.clamp(0.0, 1.0);
@@ -1381,10 +1464,7 @@ fn safe_fda_linear_accelerate(
     s: &[f64],
 ) {
     let n = net.n;
-    let ccp_charges = match &net.ccp {
-        Some(ccp) => eval_primal_member_ccp_charges(ccp, in_default),
-        None => vec![0.0; n],
-    };
+    let ccp_charges = net.ccp_charges(in_default);
     let (v_tot, _) = compute_portfolio_values_f64(net, s);
 
     let mut active_nodes = Vec::new();
@@ -1393,7 +1473,7 @@ fn safe_fda_linear_accelerate(
             continue;
         }
         let tau_i = ccp_charges[i];
-        if net.bar_p[i] + (tau_i - net.e[i]).max(0.0) <= 0.0 {
+        if split_buffer_and_obligation_f64(net.e[i], net.bar_p[i], tau_i).1 <= 0.0 {
             continue;
         }
         match branch {
@@ -1420,8 +1500,7 @@ fn safe_fda_linear_accelerate(
     let mut rhs = vec![0.0; d];
     for (row, &i) in active_nodes.iter().enumerate() {
         let tau_i = ccp_charges[i];
-        let e_eff = net.e[i] - tau_i.min(net.e[i]);
-        let bar_p_eff = net.bar_p[i] + (tau_i - net.e[i]).max(0.0);
+        let (e_eff, bar_p_eff) = split_buffer_and_obligation_f64(net.e[i], net.bar_p[i], tau_i);
         let scale = net.alpha[i] / bar_p_eff;
         let ext_ib: f64 = xi
             .iter()
@@ -1480,7 +1559,7 @@ fn classify_active_regime_f64(
         if in_default[i] {
             regimes.push(NodeRegime::Defaulting);
             theta_eval[i] = 1.0;
-        } else if v_liq[i] <= 0.0 {
+        } else if v_liq[i] <= 0.0 && net.v_liq_s0[i] <= 0.0 {
             regimes.push(NodeRegime::SolventNoLiquidation);
         } else {
             let (th_raw, driver, _, _) =
@@ -1539,6 +1618,14 @@ impl ActiveIndexMap {
             act_assets,
             d,
         }
+    }
+
+    fn pack_f64(&self, xi: &[f64], theta: &[f64], s: &[f64], s0: &[f64]) -> Vec<f64> {
+        let mut u = Vec::with_capacity(self.d);
+        u.extend(self.def_nodes.iter().map(|&i| xi[i]));
+        u.extend(self.liq_nodes.iter().map(|&(i, _)| theta[i]));
+        u.extend(self.act_assets.iter().map(|&a| s[a] / s0[a]));
+        u
     }
 
     fn unpack_real<T: Real>(
@@ -1601,8 +1688,7 @@ fn eval_active_residual_and_jacobian_f64(
     // Block 1: Defaulting nodes xi_i
     for (row, &i) in idx.def_nodes.iter().enumerate() {
         let tau_i = ccp_charges[i];
-        let e_eff = net.e[i] - tau_i.min(net.e[i]);
-        let bar_p_eff = net.bar_p[i] + (tau_i - net.e[i]).max(0.0);
+        let (e_eff, bar_p_eff) = split_buffer_and_obligation_f64(net.e[i], net.bar_p[i], tau_i);
         if bar_p_eff <= 0.0 {
             return Err(SystemicClearingError::SingularJacobian { min_pivot: 0.0 });
         }
@@ -1703,10 +1789,7 @@ fn try_active_regime_newton_polish(
     if config.max_newton_steps == 0 {
         return None;
     }
-    let ccp_charges = match &net.ccp {
-        Some(ccp) => eval_primal_member_ccp_charges(ccp, in_default),
-        None => vec![0.0; net.n],
-    };
+    let ccp_charges = net.ccp_charges(in_default);
     let (regimes, asset_unclipped) =
         classify_active_regime_f64(net, in_default, xi_cur, s_cur, &ccp_charges);
     let idx = ActiveIndexMap::from_regimes(&regimes, &asset_unclipped);
@@ -1715,10 +1798,7 @@ fn try_active_regime_newton_polish(
     }
     let (n_def, n_liq) = (idx.def_nodes.len(), idx.liq_nodes.len());
 
-    let mut u = Vec::with_capacity(idx.d);
-    u.extend(idx.def_nodes.iter().map(|&i| xi_cur[i]));
-    u.extend(idx.liq_nodes.iter().map(|&(i, _)| theta_cur[i]));
-    u.extend(idx.act_assets.iter().map(|&a| s_cur[a] / net.s0[a]));
+    let mut u = idx.pack_f64(xi_cur, theta_cur, s_cur, &net.s0);
 
     let mut accepted_steps = 0usize;
     for _ in 0..config.max_newton_steps {
@@ -1931,10 +2011,7 @@ fn solve_extremal_primal(
         });
     }
 
-    let ccp_charges = match &net.ccp {
-        Some(ccp) => eval_primal_member_ccp_charges(ccp, &in_default),
-        None => vec![0.0; n],
-    };
+    let ccp_charges = net.ccp_charges(&in_default);
     let (regimes, asset_unclipped) =
         classify_active_regime_f64(net, &in_default, &xi, &s, &ccp_charges);
 
@@ -1968,7 +2045,7 @@ fn check_regime_margins(
 
     for i in 0..net.n {
         let tau_i = primal.ccp_charges[i];
-        if net.bar_p[i] + (tau_i - net.e[i]).max(0.0) > 0.0 {
+        if split_buffer_and_obligation_f64(net.e[i], net.bar_p[i], tau_i).1 > 0.0 {
             let equity = net.e[i] + ib[i] + v_tot[i] - net.bar_p[i] - tau_i;
             let scale = 1.0_f64.max(net.bar_p[i] + tau_i);
             kinks.record("solvency_threshold", i, equity.abs() / scale)?;
@@ -1976,15 +2053,26 @@ fn check_regime_margins(
         if tau_i > 0.0 {
             kinks.record_pair("ccp_buffer_exhaustion", i, tau_i, net.e[i])?;
         }
-        if !primal.in_default[i] && v_liq[i] > 0.0 {
-            let (th_raw, _, th_cash, th_lev_opt) =
-                compute_liquidation_raw_f64(net, i, ib[i], v_tot[i], v_liq[i], tau_i);
-            kinks.record("liquidation_lower_bound", i, th_raw.abs())?;
-            kinks.record("liquidation_upper_bound", i, (th_raw - 1.0).abs())?;
-            if let (NodeRegime::SolventPartialLiquidation { .. }, Some(th_lev)) =
-                (primal.regimes[i], th_lev_opt)
-            {
-                kinks.record("liquidation_driver_tie", i, (th_cash - th_lev).abs())?;
+        if !primal.in_default[i] {
+            if v_liq[i] > 0.0 {
+                let (th_raw, _, th_cash, th_lev_opt) =
+                    compute_liquidation_raw_f64(net, i, ib[i], v_tot[i], v_liq[i], tau_i);
+                kinks.record("liquidation_lower_bound", i, th_raw.abs())?;
+                kinks.record("liquidation_upper_bound", i, (th_raw - 1.0).abs())?;
+                if let (NodeRegime::SolventPartialLiquidation { .. }, Some(th_lev)) =
+                    (primal.regimes[i], th_lev_opt)
+                {
+                    kinks.record("liquidation_driver_tie", i, (th_cash - th_lev).abs())?;
+                }
+            } else if net.v_liq_s0[i] > 0.0 {
+                let (num_cash, num_lev_opt) =
+                    liquidation_numerators_f64(net, i, ib[i], v_tot[i], tau_i);
+                let num_max = num_lev_opt.map_or(num_cash, |nl| num_cash.max(nl));
+                kinks.record(
+                    "liquidation_lower_bound",
+                    i,
+                    num_max.abs() / net.v_liq_s0[i],
+                )?;
             }
         }
     }
@@ -2008,7 +2096,7 @@ struct PrimalActiveIftCache {
     primal: PrimalEquilibriumState,
     idx: ActiveIndexMap,
     u_star: Vec<f64>,
-    lu: LuFactorF64,
+    lu: Option<LuFactorF64>,
     min_regime_margin: f64,
 }
 
@@ -2020,26 +2108,27 @@ fn prepare_primal_ift_cache(
 ) -> Result<PrimalActiveIftCache, SystemicClearingError> {
     let min_regime_margin = check_regime_margins(net, &primal, enforce_smooth, tol)?;
     let idx = ActiveIndexMap::from_regimes(&primal.regimes, &primal.asset_unclipped);
-    let mut u_star = Vec::with_capacity(idx.d);
-    u_star.extend(idx.def_nodes.iter().map(|&i| primal.xi[i]));
-    u_star.extend(idx.liq_nodes.iter().map(|&(i, _)| primal.theta[i]));
-    u_star.extend(idx.act_assets.iter().map(|&a| primal.s[a] / net.s0[a]));
+    let u_star = idx.pack_f64(&primal.xi, &primal.theta, &primal.s, &net.s0);
 
-    let lu = if idx.d > 0 {
-        let (_, jac) = eval_active_residual_and_jacobian_f64(
-            net,
-            &primal.regimes,
-            &idx,
-            &primal.ccp_charges,
-            &u_star,
-        )?;
-        LuFactorF64::factor(&jac, idx.d)?
-    } else {
-        LuFactorF64 {
-            d: 0,
-            lu: Vec::new(),
-            piv: Vec::new(),
+    let lu = if enforce_smooth {
+        if idx.d > 0 {
+            let (_, jac) = eval_active_residual_and_jacobian_f64(
+                net,
+                &primal.regimes,
+                &idx,
+                &primal.ccp_charges,
+                &u_star,
+            )?;
+            Some(LuFactorF64::factor(&jac, idx.d)?)
+        } else {
+            Some(LuFactorF64 {
+                d: 0,
+                lu: Vec::new(),
+                piv: Vec::new(),
+            })
         }
+    } else {
+        None
     };
     Ok(PrimalActiveIftCache {
         primal,
@@ -2124,29 +2213,17 @@ fn assemble_equilibrium<T: Real>(
     let (min_margin, kink_tol) = kinks;
     let n = spec.liquid_buffers.len();
     let m = spec.initial_prices.len();
-    let get_w = |i: usize, a: usize| -> T {
-        if spec.liquidation_weights.is_empty() {
-            T::one()
-        } else {
-            spec.liquidation_weights[i][a]
-        }
-    };
 
     let mut q_t = vec![T::zero(); m];
     for (a, q_a) in q_t.iter_mut().enumerate() {
         let mut acc = T::zero();
         for i in 0..n {
-            acc += get_w(i, a) * theta_t[i] * spec.illiquid_holdings[i][a];
+            acc += liq_weight_real(spec, i, a) * theta_t[i] * spec.illiquid_holdings[i][a];
         }
         *q_a = acc;
     }
 
-    let mut ib_t = vec![T::zero(); n];
-    for k in 0..n {
-        for i in 0..n {
-            ib_t[i] += spec.interbank_liabilities[k][i] * xi_t[k];
-        }
-    }
+    let ib_t = compute_interbank_inflows_real(spec, &xi_t);
 
     let mut payments = Vec::with_capacity(n);
     let mut external_payments = Vec::with_capacity(n);
@@ -2249,6 +2326,7 @@ fn assemble_equilibrium<T: Real>(
 /// (second-order) fixed-Jacobian Newton--IFT sweeps against the cached primal LU factor.
 fn lift_equilibrium_with_cache<T: Real>(
     spec: &SystemicClearingSpec<T>,
+    net: &PrimalNetwork,
     cache: &PrimalActiveIftCache,
     enforce_smooth: bool,
     kink_tol: f64,
@@ -2268,106 +2346,151 @@ fn lift_equilibrium_with_cache<T: Real>(
         None => None,
     };
     let split = compute_split_ccp_obligations(spec, &primal.ccp_charges, ccp_outcome.as_ref());
-    let get_w = |i: usize, a: usize| -> T {
-        if spec.liquidation_weights.is_empty() {
-            T::one()
-        } else {
-            spec.liquidation_weights[i][a]
-        }
+
+    // Check active-AD zero-boundary kinks skipped by primal-only checks.
+    let has_active_liq_slice = |i: usize| -> bool {
+        (0..m).any(|a| {
+            let w = liq_weight_real(spec, i, a);
+            let x = spec.illiquid_holdings[i][a];
+            (w.val() > 0.0 && x.has_nonzero_derivative_lanes())
+                || (x.val() > 0.0 && w.has_nonzero_derivative_lanes())
+                || (w.has_nonzero_derivative_lanes() && x.has_nonzero_derivative_lanes())
+        })
     };
-
-    let mut u_t: Vec<T> = cache.u_star.iter().copied().map(T::from_f64).collect();
-    if idx.d > 0 {
-        let eval_residual_t = |u_cur: &[T]| -> Vec<T> {
-            let (xi_t, theta_t, s_t, s_tilde_t) = idx.unpack_real(
-                &primal.regimes,
-                &spec.initial_prices,
-                spec.linear_price_floor_fraction,
-                u_cur,
-            );
-            let mut ib_t = vec![T::zero(); n];
-            for k in 0..n {
-                for i in 0..n {
-                    ib_t[i] += spec.interbank_liabilities[k][i] * xi_t[k];
+    let mut needs_primal_flows = false;
+    for i in 0..n {
+        let tau_i = primal.ccp_charges[i];
+        if split.tau[i].has_nonzero_derivative_lanes() {
+            kinks.record_pair("ccp_buffer_exhaustion", i, tau_i, net.e[i])?;
+        }
+        let (_, primal_bar_p_eff) = split_buffer_and_obligation_f64(net.e[i], net.bar_p[i], tau_i);
+        if (primal_bar_p_eff <= 0.0 && split.bar_p_eff[i].has_nonzero_derivative_lanes())
+            || (!primal.in_default[i] && net.v_liq_s0[i] <= 0.0 && has_active_liq_slice(i))
+        {
+            needs_primal_flows = true;
+        }
+    }
+    if needs_primal_flows {
+        let ib_f64 = compute_interbank_inflows_f64(net, &primal.xi);
+        let (v_tot_f64, _) = compute_portfolio_values_f64(net, &primal.s);
+        for i in 0..n {
+            let tau_i = primal.ccp_charges[i];
+            let (_, primal_bar_p_eff) =
+                split_buffer_and_obligation_f64(net.e[i], net.bar_p[i], tau_i);
+            if primal_bar_p_eff <= 0.0 && split.bar_p_eff[i].has_nonzero_derivative_lanes() {
+                let equity = net.e[i] + ib_f64[i] + v_tot_f64[i] - net.bar_p[i] - tau_i;
+                let scale = 1.0_f64.max(net.bar_p[i] + tau_i);
+                kinks.record("solvency_threshold", i, equity.abs() / scale)?;
+            }
+            if !primal.in_default[i] && net.v_liq_s0[i] <= 0.0 && has_active_liq_slice(i) {
+                let (num_cash, num_lev_opt) =
+                    liquidation_numerators_f64(net, i, ib_f64[i], v_tot_f64[i], tau_i);
+                let num_max = num_lev_opt.map_or(num_cash, |nl| num_cash.max(nl));
+                if num_max >= -kink_tol {
+                    kinks.record("liquidation_lower_bound", i, 0.0)?;
                 }
-            }
-            let mut v_tot_t = vec![T::zero(); n];
-            let mut v_liq_t = vec![T::zero(); n];
-            for i in 0..n {
-                let mut vt = T::zero();
-                let mut vl = T::zero();
-                for a in 0..m {
-                    let xsa = spec.illiquid_holdings[i][a] * s_t[a];
-                    vt += xsa;
-                    vl += get_w(i, a) * xsa;
-                }
-                v_tot_t[i] = vt;
-                v_liq_t[i] = vl;
-            }
-
-            let mut res = Vec::with_capacity(idx.d);
-            for &i in &idx.def_nodes {
-                let numer = spec.liquid_recovery_alpha[i] * (split.e_eff[i] + ib_t[i])
-                    + spec.illiquid_recovery_beta[i] * v_tot_t[i];
-                res.push(xi_t[i] - numer / split.bar_p_eff[i]);
-            }
-            for &(i, driver) in &idx.liq_nodes {
-                let target = match driver {
-                    LiquidationDriver::CashShortfall => {
-                        (split.bar_p[i] + split.tau[i] - (spec.liquid_buffers[i] + ib_t[i]))
-                            / v_liq_t[i]
-                    }
-                    LiquidationDriver::LeverageCap => {
-                        let lam = spec.leverage_caps[i].unwrap_or_else(T::one);
-                        let equity = spec.liquid_buffers[i] + ib_t[i] + v_tot_t[i]
-                            - split.bar_p[i]
-                            - split.tau[i];
-                        (v_tot_t[i] + spec.interbank_risk_weight * ib_t[i] - lam * equity)
-                            / v_liq_t[i]
-                    }
-                };
-                res.push(theta_t[i] - target);
-            }
-            for &a in &idx.act_assets {
-                let mut q_a = T::zero();
-                for i in 0..n {
-                    q_a += get_w(i, a) * theta_t[i] * spec.illiquid_holdings[i][a];
-                }
-                let phi = match spec.impact_model {
-                    PriceImpactModel::Exponential => (-spec.impact_gamma[a] * q_a).exp(),
-                    PriceImpactModel::ClippedLinear => T::one() - spec.impact_gamma[a] * q_a,
-                };
-                res.push(s_tilde_t[a] - phi);
-            }
-            res
-        };
-
-        let passes = if T::needs_second_order() { 2 } else { 1 };
-        for _ in 0..passes {
-            let neg_res: Vec<T> = eval_residual_t(&u_t).into_iter().map(|v| -v).collect();
-            let du = cache.lu.solve_real(&neg_res);
-            for k in 0..idx.d {
-                let updated = u_t[k] + du[k];
-                let drift = updated.val() - cache.u_star[k];
-                u_t[k] = if drift != 0.0 {
-                    updated - drift
-                } else {
-                    updated
-                };
             }
         }
     }
 
-    let (xi, theta, s, _) = idx.unpack_real(
-        &primal.regimes,
-        &spec.initial_prices,
-        spec.linear_price_floor_fraction,
-        &u_t,
-    );
+    let state = if let Some(lu) = &cache.lu {
+        let mut u_t: Vec<T> = cache.u_star.iter().copied().map(T::from_f64).collect();
+        if idx.d > 0 {
+            let eval_residual_t = |u_cur: &[T]| -> Vec<T> {
+                let (xi_t, theta_t, s_t, s_tilde_t) = idx.unpack_real(
+                    &primal.regimes,
+                    &spec.initial_prices,
+                    spec.linear_price_floor_fraction,
+                    u_cur,
+                );
+                let ib_t = compute_interbank_inflows_real(spec, &xi_t);
+                let mut v_tot_t = vec![T::zero(); n];
+                let mut v_liq_t = vec![T::zero(); n];
+                for i in 0..n {
+                    let mut vt = T::zero();
+                    let mut vl = T::zero();
+                    for a in 0..m {
+                        let xsa = spec.illiquid_holdings[i][a] * s_t[a];
+                        vt += xsa;
+                        vl += liq_weight_real(spec, i, a) * xsa;
+                    }
+                    v_tot_t[i] = vt;
+                    v_liq_t[i] = vl;
+                }
+
+                let mut res = Vec::with_capacity(idx.d);
+                for &i in &idx.def_nodes {
+                    let numer = spec.liquid_recovery_alpha[i] * (split.e_eff[i] + ib_t[i])
+                        + spec.illiquid_recovery_beta[i] * v_tot_t[i];
+                    res.push(xi_t[i] - numer / split.bar_p_eff[i]);
+                }
+                for &(i, driver) in &idx.liq_nodes {
+                    let target = match driver {
+                        LiquidationDriver::CashShortfall => {
+                            (split.bar_p[i] + split.tau[i] - (spec.liquid_buffers[i] + ib_t[i]))
+                                / v_liq_t[i]
+                        }
+                        LiquidationDriver::LeverageCap => {
+                            let lam = spec.leverage_caps[i].unwrap_or_else(T::one);
+                            let equity = spec.liquid_buffers[i] + ib_t[i] + v_tot_t[i]
+                                - split.bar_p[i]
+                                - split.tau[i];
+                            (v_tot_t[i] + spec.interbank_risk_weight * ib_t[i] - lam * equity)
+                                / v_liq_t[i]
+                        }
+                    };
+                    res.push(theta_t[i] - target);
+                }
+                for &a in &idx.act_assets {
+                    let mut q_a = T::zero();
+                    for i in 0..n {
+                        q_a +=
+                            liq_weight_real(spec, i, a) * theta_t[i] * spec.illiquid_holdings[i][a];
+                    }
+                    let phi = match spec.impact_model {
+                        PriceImpactModel::Exponential => (-spec.impact_gamma[a] * q_a).exp(),
+                        PriceImpactModel::ClippedLinear => T::one() - spec.impact_gamma[a] * q_a,
+                    };
+                    res.push(s_tilde_t[a] - phi);
+                }
+                res
+            };
+
+            let passes = if T::needs_second_order() { 2 } else { 1 };
+            for _ in 0..passes {
+                let neg_res: Vec<T> = eval_residual_t(&u_t).into_iter().map(|v| -v).collect();
+                let du = lu.solve_real(&neg_res);
+                for k in 0..idx.d {
+                    let updated = u_t[k] + du[k];
+                    let drift = updated.val() - cache.u_star[k];
+                    u_t[k] = if drift != 0.0 {
+                        updated - drift
+                    } else {
+                        updated
+                    };
+                }
+            }
+        }
+
+        let (xi, theta, s, _) = idx.unpack_real(
+            &primal.regimes,
+            &spec.initial_prices,
+            spec.linear_price_floor_fraction,
+            &u_t,
+        );
+        LiftedState { xi, theta, s }
+    } else {
+        LiftedState {
+            xi: primal.xi.iter().copied().map(T::from_f64).collect(),
+            theta: primal.theta.iter().copied().map(T::from_f64).collect(),
+            s: primal.s.iter().copied().map(T::from_f64).collect(),
+        }
+    };
+
     assemble_equilibrium(
         spec,
         primal,
-        LiftedState { xi, theta, s },
+        state,
         ccp_outcome,
         &split,
         (kinks.min_margin, kink_tol),
@@ -2382,36 +2505,14 @@ fn lift_or_assemble<T: Real>(
     config: &SystemicClearingConfig,
 ) -> Result<SystemicClearingEquilibrium<T>, SystemicClearingError> {
     let enforce_smooth = needs_ad || config.require_smooth_regime;
-    if enforce_smooth {
-        let cache =
-            prepare_primal_ift_cache(net, primal, enforce_smooth, config.regime_boundary_tol)?;
-        lift_equilibrium_with_cache(spec, &cache, enforce_smooth, config.regime_boundary_tol)
-    } else {
-        let min_margin = check_regime_margins(net, &primal, false, config.regime_boundary_tol)?;
-        let mut kinks = KinkTracker::new(false, config.regime_boundary_tol, min_margin);
-        let ccp_outcome = match &spec.ccp_waterfall {
-            Some(ccp_spec) => Some(eval_real_ccp_outcome(
-                ccp_spec,
-                &primal.in_default,
-                &mut kinks,
-            )?),
-            None => None,
-        };
-        let split = compute_split_ccp_obligations(spec, &primal.ccp_charges, ccp_outcome.as_ref());
-        let state = LiftedState {
-            xi: primal.xi.iter().copied().map(T::from_f64).collect(),
-            theta: primal.theta.iter().copied().map(T::from_f64).collect(),
-            s: primal.s.iter().copied().map(T::from_f64).collect(),
-        };
-        assemble_equilibrium(
-            spec,
-            &primal,
-            state,
-            ccp_outcome,
-            &split,
-            (kinks.min_margin, config.regime_boundary_tol),
-        )
-    }
+    let cache = prepare_primal_ift_cache(net, primal, enforce_smooth, config.regime_boundary_tol)?;
+    lift_equilibrium_with_cache(
+        spec,
+        net,
+        &cache,
+        enforce_smooth,
+        config.regime_boundary_tol,
+    )
 }
 
 // ============================================================================
@@ -2551,12 +2652,12 @@ pub fn try_compute_differential_debtrank(
         let primal = solve_extremal_primal(&net, branch, config)?;
         let cache = prepare_primal_ift_cache(&net, primal, true, config.regime_boundary_tol)?;
         let equilibrium =
-            lift_equilibrium_with_cache(spec, &cache, true, config.regime_boundary_tol)?;
+            lift_equilibrium_with_cache(spec, &net, &cache, true, config.regime_boundary_tol)?;
 
         let (n, m) = (net.n, net.m);
         let base_d2: SystemicClearingSpec<Dual2<8>> = spec_f64_to_dual2(spec);
         let lift_d2 = |s: &SystemicClearingSpec<Dual2<8>>| {
-            lift_equilibrium_with_cache(s, &cache, true, config.regime_boundary_tol)
+            lift_equilibrium_with_cache(s, &net, &cache, true, config.regime_boundary_tol)
         };
 
         // 1. Batched block-pair Dual2<8> sweeps for full N x N buffer Hessian & gradients.
@@ -2703,6 +2804,24 @@ pub fn try_run_systemic_stress_sweep(
             {
                 return Err(invalid("stress scenario shock vector length mismatch"));
             }
+            if sc
+                .initial_price_multipliers
+                .iter()
+                .any(|&mult| !mult.is_finite() || mult <= 0.0)
+            {
+                return Err(invalid(
+                    "stress scenario initial_price_multipliers must be finite and strictly positive",
+                ));
+            }
+            if sc
+                .impact_gamma_multipliers
+                .iter()
+                .any(|&mult| !mult.is_finite() || mult < 0.0)
+            {
+                return Err(invalid(
+                    "stress scenario impact_gamma_multipliers must be finite and non-negative",
+                ));
+            }
         }
 
         let count_defaults = |regimes: &[NodeRegime]| {
@@ -2712,7 +2831,7 @@ pub fn try_run_systemic_stress_sweep(
                 .count()
         };
 
-        let outcomes: Vec<SystemicStressScenarioOutcome> = scenarios
+        let results: Vec<Result<SystemicStressScenarioOutcome, SystemicClearingError>> = scenarios
             .par_iter()
             .enumerate()
             .map(|(scenario_index, sc)| {
@@ -2759,7 +2878,9 @@ pub fn try_run_systemic_stress_sweep(
                     least_default_count,
                 })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
+        let outcomes: Vec<SystemicStressScenarioOutcome> =
+            results.into_iter().collect::<Result<Vec<_>, _>>()?;
 
         let mut worst_systemic_loss = f64::NEG_INFINITY;
         let mut worst_scenario_index = 0usize;

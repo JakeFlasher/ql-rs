@@ -111,7 +111,8 @@ impl HierarchicalSobolStream {
     /// Construct a stream reusing precomputed direction numbers across replicates
     /// at the same level (used internally to avoid redundant direction-table builds).
     pub(crate) fn from_shared_directions(
-        directions: Arc<Vec<[u32; 32]>>,
+        dimension: usize,
+        directions: Option<Arc<Vec<[u32; 32]>>>,
         family: SobolFamily,
         direction_seed: u32,
         scramble_seed: u32,
@@ -120,9 +121,26 @@ impl HierarchicalSobolStream {
         if scramble_seed == 0 {
             return Err(MlqmcError::Qmc(QmcError::InvalidSeed));
         }
-        let dimension = directions.len();
         let backend = match mode {
-            MlqmcScrambleMode::OwenDigitalNet => Self::from_directions(directions, scramble_seed),
+            MlqmcScrambleMode::OwenDigitalNet => {
+                let dirs = match directions {
+                    Some(dirs) => {
+                        if dirs.len() != dimension {
+                            return Err(MlqmcError::DimensionMismatch {
+                                expected: dimension,
+                                actual: dirs.len(),
+                                context: "shared Sobol directions",
+                            });
+                        }
+                        dirs
+                    }
+                    None => Arc::new(
+                        SobolGenerator::try_with_family(dimension, family, direction_seed)?
+                            .dir_nums,
+                    ),
+                };
+                Self::from_directions(dirs, scramble_seed)
+            }
             MlqmcScrambleMode::QuantLibBurley => {
                 SobolBackend::QuantLibBurley(QuantLibBurleySobol::try_with_family(
                     dimension,
@@ -538,11 +556,18 @@ impl HierarchicalSobolTree {
         let lanes = valid_lanes.min(8);
         let fine_len = self.fine_steps * self.factors;
         let level0_len = self.base_steps * self.factors;
-        if fine_out.len() != fine_len || level0_out.len() != level0_len {
+        if fine_out.len() != fine_len {
             return Err(MlqmcError::DimensionMismatch {
                 expected: fine_len,
                 actual: fine_out.len(),
                 context: "SIMD batch fine_out",
+            });
+        }
+        if level0_out.len() != level0_len {
+            return Err(MlqmcError::DimensionMismatch {
+                expected: level0_len,
+                actual: level0_out.len(),
+                context: "SIMD batch level0_out",
             });
         }
         if let (Some(c_steps), Some(c_out)) = (self.coarse_steps, coarse_out.as_deref())
@@ -589,19 +614,17 @@ pub(crate) fn shared_sobol_directions(
     family: SobolFamily,
     direction_seed: u32,
     mode: MlqmcScrambleMode,
-) -> Result<Arc<Vec<[u32; 32]>>, MlqmcError> {
+) -> Result<Option<Arc<Vec<[u32; 32]>>>, MlqmcError> {
     match mode {
         MlqmcScrambleMode::OwenDigitalNet => {
             let dirs = SobolGenerator::try_with_family(dimension, family, direction_seed)?.dir_nums;
-            Ok(Arc::new(dirs))
+            Ok(Some(Arc::new(dirs)))
         }
         MlqmcScrambleMode::QuantLibBurley => {
-            // Direction numbers are held inside QuantLibBurleySobol; pass a stub
-            // length check via empty Arc only after validating dimension.
             if !(1..=crate::MAX_SOBOL_DIMENSION).contains(&dimension) {
                 return Err(MlqmcError::Qmc(QmcError::InvalidDimension));
             }
-            Ok(Arc::new(vec![[0u32; 32]; dimension]))
+            Ok(None)
         }
     }
 }

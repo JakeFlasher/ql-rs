@@ -7,7 +7,8 @@ use super::adi_and_mc::{
 };
 use super::calibration::project_cpi_svjy;
 use super::{
-    SvJyInflationError, SvJyModel, SvJyResult, SvJyRiccatiConfig, ensure, g_factor, pos_finite,
+    SvJyInflationError, SvJyModel, SvJyResult, SvJyRiccatiConfig, all_finite, ensure, g_factor,
+    pos_finite,
 };
 use crate::{
     DatedLpiSwap, DatedLpiSwapKind, DatedLpiSwapMcValue, DatedLpiSwapValue, InflationSwapSide,
@@ -104,10 +105,12 @@ fn advance_qe_6state<T: Real>(
     let si = p.sigma_i.at(t_mid);
 
     // 1. Positivity-preserving Andersen (2008) QE transition for V_t -> V_{t+dt},
-    //    retaining QE branch parameters for the exact Andersen martingale correction.
+    //    retaining QE branch parameters for the exact Andersen martingale correction
+    //    and using a smooth small-psi expansion near xi_v -> 0+ to preserve exact d/d(xi_v).
     #[derive(Clone, Copy)]
     enum QeBranch<U: Real> {
         Det,
+        SmallPsi { alpha: U },
         Quad { a: U, b2: U },
         Exp { p_zero: U, beta: U },
     }
@@ -116,32 +119,41 @@ fn advance_qe_6state<T: Real>(
     let phi1_v = decay_ratio(p.kappa_v * dt) * dt;
     let kv_th = p.kappa_v * p.theta_v;
     let m = v_old * ev + kv_th * phi1_v;
-    let s2 = (p.xi_v * p.xi_v) * phi1_v * (v_old * ev + kv_th * phi1_v * 0.5);
+    let c_v = phi1_v * (v_old * ev + kv_th * phi1_v * 0.5);
+    let s2 = (p.xi_v * p.xi_v) * c_v;
     let z_v = z4[0];
 
-    let (v_new, qe_branch) = if p.xi_v.val() <= 1e-12
-        || s2.val() <= 1e-30 * m.val().max(1e-12).powi(2)
-    {
+    let (v_new, qe_branch) = if m.val() <= 1e-14 || c_v.val() <= 1e-30 {
         (m.max_val(T::zero()), QeBranch::Det)
     } else {
-        let psi = s2 / (m * m);
-        if psi.val() <= 1.5 {
-            let two_over_psi = T::from_f64(2.0) / psi;
-            let b2 = two_over_psi - T::one() + (two_over_psi * (two_over_psi - T::one())).sqrt();
-            let b = b2.max_val(T::zero()).sqrt();
-            let a = m / (T::one() + b2);
-            let shifted = b + z_v;
-            (a * shifted * shifted, QeBranch::Quad { a, b2 })
+        let sigma_v0 = c_v.sqrt();
+        let s = p.xi_v * sigma_v0;
+        if s.val() <= 1e-3 * m.val() {
+            let alpha = s / (m * 4.0);
+            let z2m1 = z_v * z_v - 1.0;
+            let vn = (m + s * z_v + (s * alpha) * z2m1).max_val(T::zero());
+            (vn, QeBranch::SmallPsi { alpha })
         } else {
-            let p_zero = (psi - T::one()) / (psi + T::one());
-            let beta = (T::one() - p_zero) / m;
-            let u_v = ql_math::norm_cdf(z_v).clamp(1e-15, 1.0 - 1e-15);
-            let vn = if u_v <= p_zero.val() {
-                T::zero()
+            let psi = s2 / (m * m);
+            if psi.val() <= 1.5 {
+                let two_over_psi = T::from_f64(2.0) / psi;
+                let b2 =
+                    two_over_psi - T::one() + (two_over_psi * (two_over_psi - T::one())).sqrt();
+                let b = b2.max_val(T::zero()).sqrt();
+                let a = m / (T::one() + b2);
+                let shifted = b + z_v;
+                (a * shifted * shifted, QeBranch::Quad { a, b2 })
             } else {
-                ((T::one() - p_zero) / (1.0 - u_v)).ln() / beta
-            };
-            (vn, QeBranch::Exp { p_zero, beta })
+                let p_zero = (psi - T::one()) / (psi + T::one());
+                let beta = (T::one() - p_zero) / m;
+                let u_v = ql_math::norm_cdf(z_v).clamp(1e-15, 1.0 - 1e-15);
+                let vn = if u_v <= p_zero.val() {
+                    T::zero()
+                } else {
+                    ((T::one() - p_zero) / (1.0 - u_v)).ln() / beta
+                };
+                (vn, QeBranch::Exp { p_zero, beta })
+            }
         }
     };
 
@@ -150,16 +162,26 @@ fn advance_qe_6state<T: Real>(
     let iv = (v_bar * dt).max_val(T::zero());
     let sqrt_iv = if iv.val() > 0.0 { iv.sqrt() } else { T::zero() };
     let e_iv = ((v_old + m) * (0.5 * dt)).max_val(T::zero());
-    let has_qe_scale = s2.val() > 1e-26 && e_iv.val() > 0.0;
-    let gamma_v = if has_qe_scale {
-        (e_iv / s2).sqrt()
+    let sqrt_e_iv = if e_iv.val() > 0.0 {
+        e_iv.sqrt()
     } else {
         T::zero()
     };
-    let dm_v = if has_qe_scale {
-        (v_new - m) * gamma_v
-    } else {
-        sqrt_iv * z_v
+    let (has_qe_scale, gamma_v, dm_v) = match qe_branch {
+        QeBranch::SmallPsi { alpha } => {
+            let z2m1 = z_v * z_v - 1.0;
+            (false, T::zero(), sqrt_e_iv * (alpha * z2m1 + z_v))
+        }
+        QeBranch::Det => (false, T::zero(), sqrt_iv * z_v),
+        QeBranch::Quad { .. } | QeBranch::Exp { .. } => {
+            let ok = s2.val() > 1e-26 && e_iv.val() > 0.0;
+            if ok {
+                let gv = (e_iv / s2).sqrt();
+                (true, gv, (v_new - m) * gv)
+            } else {
+                (false, T::zero(), sqrt_iv * z_v)
+            }
+        }
     };
 
     let (z1, z2, z3) = (T::from_f64(z4[1]), T::from_f64(z4[2]), T::from_f64(z4[3]));
@@ -195,33 +217,53 @@ fn advance_qe_6state<T: Real>(
     let int_xr = (xr_old + xr_new) * (0.5 * dt);
 
     // Exact Andersen (2008) martingale-preserving log-CPI step (zero discrete-time drift bias).
-    let a_mgf = si * p.corr.rho_iv * gamma_v;
-    let ln_mgf =
-        if has_qe_scale && (a_mgf.val().abs() > 0.0 || a_mgf.has_nonzero_derivative_lanes()) {
-            match qe_branch {
-                QeBranch::Det => None,
-                QeBranch::Quad { a, b2 } => {
-                    let den = T::one() - a * a_mgf * 2.0;
-                    (den.val() > 0.05).then(|| (a * b2 * a_mgf) / den - den.ln() * 0.5)
+    let yi_new = match qe_branch {
+        QeBranch::SmallPsi { alpha } => {
+            let lam = si * p.corr.rho_iv * sqrt_e_iv;
+            let den = T::one() - alpha * lam * 2.0;
+            if den.val() > 0.05 {
+                let lm = (lam * lam * 0.5) / den - alpha * lam - den.ln() * 0.5;
+                let one_minus_rho2 = T::one() - p.corr.rho_iv * p.corr.rho_iv;
+                st.y_i + int_xn - int_xr + (si * p.corr.rho_iv * dm_v - lm)
+                    - (si * si) * one_minus_rho2 * iv * 0.5
+                    + si * sqrt_iv * orth_i
+            } else {
+                let dm_i = p.corr.rho_iv * dm_v + sqrt_iv * orth_i;
+                st.y_i + int_xn - int_xr - (si * si) * iv * 0.5 + si * dm_i
+            }
+        }
+        _ => {
+            let a_mgf = si * p.corr.rho_iv * gamma_v;
+            let ln_mgf = if has_qe_scale
+                && (a_mgf.val().abs() > 0.0 || a_mgf.has_nonzero_derivative_lanes())
+            {
+                match qe_branch {
+                    QeBranch::Det | QeBranch::SmallPsi { .. } => None,
+                    QeBranch::Quad { a, b2 } => {
+                        let den = T::one() - a * a_mgf * 2.0;
+                        (den.val() > 0.05).then(|| (a * b2 * a_mgf) / den - den.ln() * 0.5)
+                    }
+                    QeBranch::Exp { p_zero, beta } => {
+                        let den = beta - a_mgf;
+                        (den.val() > 0.05 * beta.val())
+                            .then(|| (p_zero + (T::one() - p_zero) * beta / den).ln())
+                    }
                 }
-                QeBranch::Exp { p_zero, beta } => {
-                    let den = beta - a_mgf;
-                    (den.val() > 0.05 * beta.val())
-                        .then(|| (p_zero + (T::one() - p_zero) * beta / den).ln())
+            } else {
+                None
+            };
+            match ln_mgf {
+                Some(lm) => {
+                    let one_minus_rho2 = T::one() - p.corr.rho_iv * p.corr.rho_iv;
+                    st.y_i + int_xn - int_xr + (a_mgf * v_new - lm)
+                        - (si * si) * one_minus_rho2 * iv * 0.5
+                        + si * sqrt_iv * orth_i
+                }
+                None => {
+                    let dm_i = p.corr.rho_iv * dm_v + sqrt_iv * orth_i;
+                    st.y_i + int_xn - int_xr - (si * si) * iv * 0.5 + si * dm_i
                 }
             }
-        } else {
-            None
-        };
-    let yi_new = match ln_mgf {
-        Some(lm) => {
-            let one_minus_rho2 = T::one() - p.corr.rho_iv * p.corr.rho_iv;
-            st.y_i + int_xn - int_xr + (a_mgf * v_new - lm) - (si * si) * one_minus_rho2 * iv * 0.5
-                + si * sqrt_iv * orth_i
-        }
-        None => {
-            let dm_i = p.corr.rho_iv * dm_v + sqrt_iv * orth_i;
-            st.y_i + int_xn - int_xr - (si * si) * iv * 0.5 + si * dm_i
         }
     };
 
@@ -381,26 +423,44 @@ pub fn verify_mc_bond_conservation<T: Real>(
             m2_real += dr * (real_v.val() - m_real);
         }
         let inv_n = 1.0 / (n_samples as f64);
-        let nominal_std_error = if n_samples > 1 {
-            ((m2_nom / ((n_samples - 1) as f64)).max(0.0) * inv_n).sqrt()
-        } else {
-            0.0
-        };
-        let real_std_error = if n_samples > 1 {
-            ((m2_real / ((n_samples - 1) as f64)).max(0.0) * inv_n).sqrt()
-        } else {
-            0.0
-        };
+        let nominal_std_error = welford_std_error(m2_nom, n_samples);
+        let real_std_error = welford_std_error(m2_real, n_samples);
+        let mc_discounted_nominal_bond = sum_nom * inv_n;
+        let mc_discounted_real_bond_cpi = sum_real * inv_n;
+        let exact_real_bond_cpi = i0 * pr0_bond;
+        ensure(
+            all_finite(&[
+                mc_discounted_nominal_bond,
+                p0_bond,
+                mc_discounted_real_bond_cpi,
+                exact_real_bond_cpi,
+            ]) && nominal_std_error.is_finite()
+                && real_std_error.is_finite(),
+            SvJyInflationError::NumericalFailure("non-finite MC bond conservation estimate"),
+        )?;
         Ok(SvJyBondConservationReport {
-            mc_discounted_nominal_bond: sum_nom * inv_n,
+            mc_discounted_nominal_bond,
             exact_nominal_bond: p0_bond,
             nominal_std_error,
-            mc_discounted_real_bond_cpi: sum_real * inv_n,
-            exact_real_bond_cpi: i0 * pr0_bond,
+            mc_discounted_real_bond_cpi,
+            exact_real_bond_cpi,
             real_std_error,
             effective_paths,
         })
     })
+}
+
+#[inline]
+fn welford_std_error(m2: f64, n_samples: usize) -> f64 {
+    if n_samples <= 1 {
+        return 0.0;
+    }
+    let var = m2 / ((n_samples - 1) as f64);
+    if var.is_finite() {
+        (var.max(0.0) / (n_samples as f64)).sqrt()
+    } else {
+        f64::NAN
+    }
 }
 
 /// Scalar Monte Carlo estimate with honest standard error.
@@ -411,8 +471,8 @@ pub struct SvJyMcEstimate<T: Real = f64> {
     pub effective_paths: usize,
 }
 
-/// 6-state Smooth-QE MC cross-pricer for European ZC CPI caps/floors (`t1 = 0`), YoY optionlets
-/// (`0 < t1 < t2`), and European ZCIIS swaptions (`t_expiry <= t_maturity`).
+/// 6-state Smooth-QE MC cross-pricer for European CPI ratio options: ZC CPI caps/floors
+/// (`t1 = 0`, `t2 = t_obs <= t_pay`) and forward-starting YoY optionlets (`0 < t1 < t2 <= t_pay`).
 #[allow(clippy::too_many_arguments)]
 pub fn price_european_ratio_option_mc<T: Real>(
     model: &SvJyModel<T>,
@@ -518,13 +578,14 @@ pub fn price_european_ratio_option_mc<T: Real>(
             w_m2 += d * (sample.val() - w_mean);
         }
         let inv_n = 1.0 / (n_samples as f64);
-        let std_error = if n_samples > 1 {
-            ((w_m2 / ((n_samples - 1) as f64)).max(0.0) * inv_n).sqrt()
-        } else {
-            0.0
-        };
+        let npv = sum * inv_n;
+        let std_error = welford_std_error(w_m2, n_samples);
+        ensure(
+            npv.all_lanes_finite() && std_error.is_finite(),
+            SvJyInflationError::NumericalFailure("non-finite MC European option estimate"),
+        )?;
         Ok(SvJyMcEstimate {
-            npv: sum * inv_n,
+            npv,
             std_error,
             effective_paths,
         })
@@ -778,13 +839,17 @@ pub fn price_lpi_swap_mc<T: Real>(
             }
         };
 
-        let npv_std_error = if n_samples > 1 {
-            ((w_m2 / ((n_samples - 1) as f64)).max(0.0) * inv_n).sqrt()
-        } else {
-            0.0
-        };
+        let npv_std_error = welford_std_error(w_m2, n_samples);
+        let npv = lpi_leg_npv + fixed_leg_npv;
+        ensure(
+            all_finite(&[npv, lpi_leg_npv, fixed_leg_npv])
+                && fair_fixed_rate.is_none_or(|x| x.all_lanes_finite())
+                && all_finite(&expected_lpi_indices)
+                && npv_std_error.is_finite(),
+            SvJyInflationError::NumericalFailure("non-finite MC LPI swap estimate"),
+        )?;
         Ok(SvJyLpiSwapMcValue {
-            npv: lpi_leg_npv + fixed_leg_npv,
+            npv,
             lpi_leg_npv,
             fixed_leg_npv,
             fair_fixed_rate,
@@ -835,11 +900,15 @@ fn solve_periodic_fair_rate<T: Real>(
             f += w * g;
             df += w * ((g + T::one()) * t / opk);
         }
-        if df.val().abs() <= 1e-18 {
+        if !df.all_lanes_finite() || df.val().abs() <= 1e-18 {
             break;
         }
         k -= f / df;
     }
+    ensure(
+        k.all_lanes_finite() && k.val() > -1.0,
+        SvJyInflationError::NumericalFailure("non-finite periodic LPI fair rate"),
+    )?;
     Ok(Some(k))
 }
 
@@ -911,17 +980,17 @@ pub fn price_dated_lpi_swap_mc<T: Real, D: YieldTermStructure<T> + ?Sized>(
             ));
         }
         let resolve_part =
-            |m: Date, pay: Date, times_acc: &mut Vec<f64>| -> SvJyResult<(Option<T>, f64)> {
+            |m: Date, pay: Date, times_acc: &mut Vec<f64>| -> SvJyResult<(T, Option<f64>)> {
                 if let Some(h) = swap.index().historical_level(m, market.as_of, history)? {
-                    return Ok((Some(T::from_f64(h)), 0.0));
+                    return Ok((T::from_f64(h), None));
                 }
                 let tm = model.month_sim_time(m, swap.index(), market.as_of, history, lag, pay)?;
                 let i0 = project_cpi_svjy(market.zero_curve, market.seasonality, m)?;
                 if tm <= 0.0 {
-                    Ok((Some(i0), 0.0))
+                    Ok((i0, None))
                 } else {
                     times_acc.push(tm);
-                    Ok((None, tm))
+                    Ok((i0, Some(tm)))
                 }
             };
         let mut resolved_raw = Vec::with_capacity(m_len + 1);
@@ -929,9 +998,9 @@ pub fn price_dated_lpi_swap_mc<T: Real, D: YieldTermStructure<T> + ?Sized>(
             let r1 = resolve_part(m1, cap_d, &mut raw_times)?;
             let r2 = match opt_m2 {
                 None => None,
-                Some((m2, w)) => Some((resolve_part(m2, cap_d, &mut raw_times)?, m2, w)),
+                Some((m2, w)) => Some((resolve_part(m2, cap_d, &mut raw_times)?, w)),
             };
-            resolved_raw.push((m1, r1, r2));
+            resolved_raw.push((r1, r2));
         }
 
         let t_max = raw_times.iter().copied().fold(0.0_f64, f64::max);
@@ -952,27 +1021,18 @@ pub fn price_dated_lpi_swap_mc<T: Real, D: YieldTermStructure<T> + ?Sized>(
             .collect();
 
         let mut obs_specs = Vec::with_capacity(m_len + 1);
-        for (m1, (fix1, tm1), opt2) in resolved_raw {
-            let part1 = match fix1 {
-                Some(v) => ObsPart::Fixed(v),
-                None => ObsPart::Future(
-                    project_cpi_svjy(market.zero_curve, market.seasonality, m1)?,
-                    locate_time_index(&times, tm1),
-                ),
+        for ((v1, tm1), opt2) in resolved_raw {
+            let part1 = match tm1 {
+                None => ObsPart::Fixed(v1),
+                Some(tm) => ObsPart::Future(v1, locate_time_index(&times, tm)),
             };
-            let part2 = match opt2 {
-                None => None,
-                Some(((fix2, tm2), m2, w)) => Some((
-                    match fix2 {
-                        Some(v) => ObsPart::Fixed(v),
-                        None => ObsPart::Future(
-                            project_cpi_svjy(market.zero_curve, market.seasonality, m2)?,
-                            locate_time_index(&times, tm2),
-                        ),
-                    },
-                    w,
-                )),
-            };
+            let part2 = opt2.map(|((v2, tm2), w)| {
+                let p2 = match tm2 {
+                    None => ObsPart::Fixed(v2),
+                    Some(tm) => ObsPart::Future(v2, locate_time_index(&times, tm)),
+                };
+                (p2, w)
+            });
             obs_specs.push(ObsSpec(part1, part2));
         }
 
@@ -1133,14 +1193,18 @@ pub fn price_dated_lpi_swap_mc<T: Real, D: YieldTermStructure<T> + ?Sized>(
             }
         };
 
-        let npv_std_error = if n_samples > 1 {
-            ((w_m2 / ((n_samples - 1) as f64)).max(0.0) * inv_n).sqrt()
-        } else {
-            0.0
-        };
+        let npv_std_error = welford_std_error(w_m2, n_samples);
+        let npv = lpi_leg_npv + fixed_leg_npv;
+        ensure(
+            all_finite(&[npv, fixed_leg_npv, lpi_leg_npv])
+                && fair_fixed_rate.is_none_or(|x| x.all_lanes_finite())
+                && all_finite(&expected_lpi_indices)
+                && npv_std_error.is_finite(),
+            SvJyInflationError::NumericalFailure("non-finite dated MC LPI swap estimate"),
+        )?;
         Ok(DatedLpiSwapMcValue {
             value: DatedLpiSwapValue {
-                npv: lpi_leg_npv + fixed_leg_npv,
+                npv,
                 fixed_leg_npv,
                 lpi_leg_npv,
                 fair_fixed_rate,
@@ -1299,62 +1363,31 @@ impl LsmcBasisModel {
     }
 }
 
-/// 2-pass out-of-sample 6-state Smooth-QE LSMC cross-pricer for [`SvJyBermudanZciisSwaption`].
-pub fn price_bermudan_zciis_swaption_lsmc(
+/// Shared 2-pass out-of-sample 6-state Smooth-QE LSMC driver for Bermudan inflation swaptions.
+fn run_bermudan_swaption_lsmc(
     model: &SvJyModel<f64>,
-    swaption: &SvJyBermudanZciisSwaption<f64>,
-    nominal_discounts_at_ex: &[f64],
-    forward_cpi_ratios_at_ex: &[f64],
+    ex_times: &[f64],
+    ex_nominal_discounts: &[f64],
+    notional_scale: f64,
+    eval_seed_xor: u64,
     cfg: SvJyLsmcConfig,
+    exercise_value: impl Fn(usize, &SvJyMcState<f64>) -> f64,
 ) -> SvJyResult<SvJyMcEstimate<f64>> {
-    swaption.validate()?;
-    cfg.validate()?;
-    let m_ex = swaption.exercise_times.len();
-    ensure(
-        nominal_discounts_at_ex.len() == m_ex
-            && forward_cpi_ratios_at_ex.len() == m_ex
-            && nominal_discounts_at_ex.iter().all(|&x| pos_finite(x))
-            && forward_cpi_ratios_at_ex.iter().all(|&x| pos_finite(x)),
-        SvJyInflationError::InvalidParameters(
-            "discount/CPI slices must match exercise_times.len()",
-        ),
-    )?;
-    let t_last = swaption.exercise_times[m_ex - 1];
-    let t_mat = swaption.maturity_time;
+    let m_ex = ex_times.len();
+    let t_last = ex_times[m_ex - 1];
     let times = build_mc_timeline(
         t_last,
-        &swaption.exercise_times,
+        ex_times,
         model.merged_breakpoints(),
         cfg.steps_per_year,
     );
     let n_steps = times.len() - 1;
-    let ex_step_idx: Vec<usize> = swaption
-        .exercise_times
+    let ex_step_idx: Vec<usize> = ex_times
         .iter()
         .map(|&t| locate_time_index(&times, t))
         .collect();
     let chol = model.params().corr.conditional_cholesky_3x3();
-    let pr0_tm = swaption.discount_factor_tm * swaption.forward_cpi_ratio_tm;
-
-    let exercise_value = |k: usize, st: &SvJyMcState<f64>| -> f64 {
-        let tk = swaption.exercise_times[k];
-        let p0_k = nominal_discounts_at_ex[k];
-        let pr0_k = p0_k * forward_cpi_ratios_at_ex[k];
-        let pn = model
-            .nominal_bond_price(tk, t_mat, p0_k, swaption.discount_factor_tm, st.x_n, st.y_n)
-            .unwrap_or(0.0);
-        let pr = model
-            .real_bond_price(tk, t_mat, pr0_k, pr0_tm, st.x_r, st.y_r)
-            .unwrap_or(0.0);
-        let cpi_ratio_t = forward_cpi_ratios_at_ex[k] * st.y_i.exp();
-        let zciis_val = cpi_ratio_t * pr - swaption.strike_ratio * pn;
-        let signed = if swaption.is_payer {
-            zciis_val
-        } else {
-            -zciis_val
-        };
-        (swaption.notional * signed).max(0.0)
-    };
+    let scale = notional_scale.max(1.0);
 
     // Pass 1: Train continuation models on independent training paths.
     let n_train = cfg.train_paths;
@@ -1395,7 +1428,7 @@ pub fn price_bermudan_zciis_swaption_lsmc(
             while cur_e < m_ex && ex_step_idx[cur_e] == s + 1 {
                 stored_states[cur_e][path_i] = [st.x_n, st.x_r, st.y_i, st.v];
                 stored_ex[cur_e][path_i] = exercise_value(cur_e, &st);
-                stored_df[cur_e][path_i] = nominal_discounts_at_ex[cur_e] * (-st.log_bank).exp();
+                stored_df[cur_e][path_i] = ex_nominal_discounts[cur_e] * (-st.log_bank).exp();
                 cur_e += 1;
             }
         }
@@ -1409,7 +1442,6 @@ pub fn price_bermudan_zciis_swaption_lsmc(
         let mut targets = vec![0.0_f64; n_train];
         let mut mask = vec![false; n_train];
         let mut extras = vec![0.0_f64; n_train];
-        let scale = swaption.notional.max(1.0);
         for i in 0..n_train {
             targets[i] = cf_disc[i] / stored_df[k][i].max(1e-30);
             extras[i] = stored_ex[k][i] / scale;
@@ -1428,7 +1460,7 @@ pub fn price_bermudan_zciis_swaption_lsmc(
     }
 
     // Pass 2: Strictly out-of-sample evaluation with independent RNG seed.
-    let rng_eval = PhiloxRng::new(cfg.seed ^ 0x9E37_79B9_7F4A_7C15);
+    let rng_eval = PhiloxRng::new(cfg.seed ^ eval_seed_xor);
     let n_samples = if cfg.antithetic {
         cfg.eval_paths.div_ceil(2)
     } else {
@@ -1439,7 +1471,6 @@ pub fn price_bermudan_zciis_swaption_lsmc(
     } else {
         n_samples
     };
-    let scale = swaption.notional.max(1.0);
     let (mut w_mean, mut w_m2) = (0.0_f64, 0.0_f64);
 
     let eval_one = |sign: f64, z_buf: &[[f64; 4]]| -> f64 {
@@ -1455,7 +1486,7 @@ pub fn price_bermudan_zciis_swaption_lsmc(
             advance_qe_6state(model, &chol, times[s], times[s + 1], &mut st, z);
             while cur_e < m_ex && ex_step_idx[cur_e] == s + 1 {
                 let ev = exercise_value(cur_e, &st);
-                let df = nominal_discounts_at_ex[cur_e] * (-st.log_bank).exp();
+                let df = ex_nominal_discounts[cur_e] * (-st.log_bank).exp();
                 if cur_e + 1 == m_ex {
                     return df * ev;
                 }
@@ -1488,16 +1519,68 @@ pub fn price_bermudan_zciis_swaption_lsmc(
         w_mean += d / k;
         w_m2 += d * (val - w_mean);
     }
-    let std_error = if n_samples > 1 {
-        ((w_m2 / ((n_samples - 1) as f64)).max(0.0) / (n_samples as f64)).sqrt()
-    } else {
-        0.0
-    };
+    let std_error = welford_std_error(w_m2, n_samples);
+    ensure(
+        w_mean.is_finite() && std_error.is_finite(),
+        SvJyInflationError::NumericalFailure("non-finite LSMC Bermudan swaption estimate"),
+    )?;
     Ok(SvJyMcEstimate {
         npv: w_mean,
         std_error,
         effective_paths,
     })
+}
+
+/// 2-pass out-of-sample 6-state Smooth-QE LSMC cross-pricer for [`SvJyBermudanZciisSwaption`].
+pub fn price_bermudan_zciis_swaption_lsmc(
+    model: &SvJyModel<f64>,
+    swaption: &SvJyBermudanZciisSwaption<f64>,
+    nominal_discounts_at_ex: &[f64],
+    forward_cpi_ratios_at_ex: &[f64],
+    cfg: SvJyLsmcConfig,
+) -> SvJyResult<SvJyMcEstimate<f64>> {
+    swaption.validate()?;
+    cfg.validate()?;
+    let m_ex = swaption.exercise_times.len();
+    ensure(
+        nominal_discounts_at_ex.len() == m_ex
+            && forward_cpi_ratios_at_ex.len() == m_ex
+            && nominal_discounts_at_ex.iter().all(|&x| pos_finite(x))
+            && forward_cpi_ratios_at_ex.iter().all(|&x| pos_finite(x)),
+        SvJyInflationError::InvalidParameters(
+            "discount/CPI slices must match exercise_times.len()",
+        ),
+    )?;
+    let t_mat = swaption.maturity_time;
+    let pr0_tm = swaption.discount_factor_tm * swaption.forward_cpi_ratio_tm;
+
+    run_bermudan_swaption_lsmc(
+        model,
+        &swaption.exercise_times,
+        nominal_discounts_at_ex,
+        swaption.notional,
+        0x9E37_79B9_7F4A_7C15,
+        cfg,
+        |k, st| {
+            let tk = swaption.exercise_times[k];
+            let p0_k = nominal_discounts_at_ex[k];
+            let pr0_k = p0_k * forward_cpi_ratios_at_ex[k];
+            let pn = model
+                .nominal_bond_price(tk, t_mat, p0_k, swaption.discount_factor_tm, st.x_n, st.y_n)
+                .unwrap_or(0.0);
+            let pr = model
+                .real_bond_price(tk, t_mat, pr0_k, pr0_tm, st.x_r, st.y_r)
+                .unwrap_or(0.0);
+            let cpi_ratio_t = forward_cpi_ratios_at_ex[k] * st.y_i.exp();
+            let zciis_val = cpi_ratio_t * pr - swaption.strike_ratio * pn;
+            let signed = if swaption.is_payer {
+                zciis_val
+            } else {
+                -zciis_val
+            };
+            (swaption.notional * signed).max(0.0)
+        },
+    )
 }
 
 /// 2-pass out-of-sample 6-state Smooth-QE LSMC cross-pricer for [`SvJyCallableFlooredLinker`]
@@ -1757,11 +1840,11 @@ pub fn price_callable_floored_linker_lsmc(
         w_mean += d / k;
         w_m2 += d * (val - w_mean);
     }
-    let std_error = if n_samples > 1 {
-        ((w_m2 / ((n_samples - 1) as f64)).max(0.0) / (n_samples as f64)).sqrt()
-    } else {
-        0.0
-    };
+    let std_error = welford_std_error(w_m2, n_samples);
+    ensure(
+        w_mean.is_finite() && std_error.is_finite(),
+        SvJyInflationError::NumericalFailure("non-finite LSMC callable linker estimate"),
+    )?;
     Ok(SvJyMcEstimate {
         npv: w_mean,
         std_error,
@@ -1777,185 +1860,40 @@ pub fn price_bermudan_yyiis_swaption_lsmc(
 ) -> SvJyResult<SvJyMcEstimate<f64>> {
     swaption.validate()?;
     cfg.validate()?;
-    let m_ex = swaption.exercise_period_indices.len();
     let ex_times: Vec<f64> = swaption
         .exercise_period_indices
         .iter()
         .map(|&k| swaption.period_times[k])
         .collect();
-    let t_last = ex_times[m_ex - 1];
-    let conv_table = precompute_yyiis_convexity(model, swaption, SvJyRiccatiConfig::default())?;
-    let times = build_mc_timeline(
-        t_last,
-        &ex_times,
-        model.merged_breakpoints(),
-        cfg.steps_per_year,
-    );
-    let n_steps = times.len() - 1;
-    let ex_step_idx: Vec<usize> = ex_times
+    let ex_dfs: Vec<f64> = swaption
+        .exercise_period_indices
         .iter()
-        .map(|&t| locate_time_index(&times, t))
+        .map(|&k| swaption.nominal_discounts[k])
         .collect();
-    let chol = model.params().corr.conditional_cholesky_3x3();
-    let scale = swaption.notional.max(1.0);
+    let conv_table = precompute_yyiis_convexity(model, swaption, SvJyRiccatiConfig::default())?;
 
-    let ex_val = |pos: usize, st: &SvJyMcState<f64>| -> f64 {
-        let k_idx = swaption.exercise_period_indices[pos];
-        yyiis_swap_value_at(
-            model,
-            swaption,
-            k_idx,
-            &conv_table[pos],
-            st.x_n,
-            st.y_n,
-            st.x_r,
-            st.y_r,
-            st.v,
-        )
-        .unwrap_or(0.0)
-        .max(0.0)
-    };
-
-    // Pass 1: Training regression.
-    let n_train = cfg.train_paths;
-    let mut stored_states = vec![vec![[0.0_f64; 4]; n_train]; m_ex];
-    let mut stored_ex = vec![vec![0.0_f64; n_train]; m_ex];
-    let mut stored_df = vec![vec![0.0_f64; n_train]; m_ex];
-    let rng_train = PhiloxRng::new(cfg.seed);
-    let mut z_buf = vec![[0.0_f64; 4]; n_steps];
-    for path_i in 0..n_train {
-        let pair_id = (path_i / 2) as u64;
-        let sign = if cfg.antithetic && path_i % 2 == 1 {
-            -1.0
-        } else {
-            1.0
-        };
-        if !cfg.antithetic || path_i % 2 == 0 {
-            for (s, slot) in z_buf.iter_mut().enumerate() {
-                *slot = rng_train.normal4(
-                    if cfg.antithetic {
-                        pair_id
-                    } else {
-                        path_i as u64
-                    },
-                    s as u32,
-                );
-            }
-        }
-        let mut st = SvJyMcState::initial(model.params().v0);
-        let mut cur_e = 0usize;
-        for s in 0..n_steps {
-            let z = [
-                sign * z_buf[s][0],
-                sign * z_buf[s][1],
-                sign * z_buf[s][2],
-                sign * z_buf[s][3],
-            ];
-            advance_qe_6state(model, &chol, times[s], times[s + 1], &mut st, z);
-            while cur_e < m_ex && ex_step_idx[cur_e] == s + 1 {
-                let k_idx = swaption.exercise_period_indices[cur_e];
-                stored_states[cur_e][path_i] = [st.x_n, st.x_r, st.y_i, st.v];
-                stored_ex[cur_e][path_i] = ex_val(cur_e, &st);
-                stored_df[cur_e][path_i] = swaption.nominal_discounts[k_idx] * (-st.log_bank).exp();
-                cur_e += 1;
-            }
-        }
-    }
-
-    let mut reg_models: Vec<Option<LsmcBasisModel>> = (0..m_ex).map(|_| None).collect();
-    let mut cf_disc: Vec<f64> = (0..n_train)
-        .map(|i| stored_df[m_ex - 1][i] * stored_ex[m_ex - 1][i])
-        .collect();
-    for k in (0..m_ex - 1).rev() {
-        let mut targets = vec![0.0_f64; n_train];
-        let mut mask = vec![false; n_train];
-        let mut extras = vec![0.0_f64; n_train];
-        for i in 0..n_train {
-            targets[i] = cf_disc[i] / stored_df[k][i].max(1e-30);
-            extras[i] = stored_ex[k][i] / scale;
-            mask[i] = stored_ex[k][i] > 0.0;
-        }
-        let fit = LsmcBasisModel::fit(&stored_states[k], &extras, &targets, &mask);
-        for i in 0..n_train {
-            if stored_ex[k][i] > 0.0 {
-                let cont = fit.predict(stored_states[k][i], extras[i]);
-                if stored_ex[k][i] >= cont {
-                    cf_disc[i] = stored_df[k][i] * stored_ex[k][i];
-                }
-            }
-        }
-        reg_models[k] = Some(fit);
-    }
-
-    // Pass 2: Out-of-sample pricing pass.
-    let rng_eval = PhiloxRng::new(cfg.seed ^ 0x517C_C1B7_2722_0A95);
-    let n_samples = if cfg.antithetic {
-        cfg.eval_paths.div_ceil(2)
-    } else {
-        cfg.eval_paths
-    };
-    let effective_paths = if cfg.antithetic {
-        n_samples * 2
-    } else {
-        n_samples
-    };
-    let (mut w_mean, mut w_m2) = (0.0_f64, 0.0_f64);
-
-    let eval_one = |sign: f64, z_buf: &[[f64; 4]]| -> f64 {
-        let mut st = SvJyMcState::initial(model.params().v0);
-        let mut cur_e = 0usize;
-        for s in 0..n_steps {
-            let z = [
-                sign * z_buf[s][0],
-                sign * z_buf[s][1],
-                sign * z_buf[s][2],
-                sign * z_buf[s][3],
-            ];
-            advance_qe_6state(model, &chol, times[s], times[s + 1], &mut st, z);
-            while cur_e < m_ex && ex_step_idx[cur_e] == s + 1 {
-                let k_idx = swaption.exercise_period_indices[cur_e];
-                let ev = ex_val(cur_e, &st);
-                let df = swaption.nominal_discounts[k_idx] * (-st.log_bank).exp();
-                if cur_e + 1 == m_ex {
-                    return df * ev;
-                }
-                if ev > 0.0 {
-                    let cont = reg_models[cur_e].as_ref().map_or(0.0, |m| {
-                        m.predict([st.x_n, st.x_r, st.y_i, st.v], ev / scale)
-                    });
-                    if ev >= cont {
-                        return df * ev;
-                    }
-                }
-                cur_e += 1;
-            }
-        }
-        0.0
-    };
-
-    for idx_p in 0..n_samples {
-        for (s, slot) in z_buf.iter_mut().enumerate() {
-            *slot = rng_eval.normal4(idx_p as u64, s as u32);
-        }
-        let v_pos = eval_one(1.0, &z_buf);
-        let val = if cfg.antithetic {
-            0.5 * (v_pos + eval_one(-1.0, &z_buf))
-        } else {
-            v_pos
-        };
-        let k = (idx_p + 1) as f64;
-        let d = val - w_mean;
-        w_mean += d / k;
-        w_m2 += d * (val - w_mean);
-    }
-    let std_error = if n_samples > 1 {
-        ((w_m2 / ((n_samples - 1) as f64)).max(0.0) / (n_samples as f64)).sqrt()
-    } else {
-        0.0
-    };
-    Ok(SvJyMcEstimate {
-        npv: w_mean,
-        std_error,
-        effective_paths,
-    })
+    run_bermudan_swaption_lsmc(
+        model,
+        &ex_times,
+        &ex_dfs,
+        swaption.notional,
+        0x517C_C1B7_2722_0A95,
+        cfg,
+        |pos, st| {
+            let k_idx = swaption.exercise_period_indices[pos];
+            yyiis_swap_value_at(
+                model,
+                swaption,
+                k_idx,
+                &conv_table[pos],
+                st.x_n,
+                st.y_n,
+                st.x_r,
+                st.y_r,
+                st.v,
+            )
+            .unwrap_or(0.0)
+            .max(0.0)
+        },
+    )
 }

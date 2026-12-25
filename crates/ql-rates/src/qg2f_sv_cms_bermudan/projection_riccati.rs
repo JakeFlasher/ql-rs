@@ -3,8 +3,8 @@
 
 use super::{
     Cplx, DualCurveSwapLegs, GH7_W, GH7_Z, Qg2fSvError, Qg2fSvModel, Qg2fSvPillar, checked_df,
-    cplx_decay_ratio, cplx_log1p_over_x, displaced_black_option, qg_g, real_decay_moment2,
-    real_decay_ratio, real_log1p_over_x, validate_swap_schedule,
+    displaced_black_option, qg_g, real_decay_moment2, real_decay_ratio, real_log1p_over_x,
+    validate_swap_schedule,
 };
 use ql_ad::{Real, TapeScope};
 use ql_curves::YieldTermStructure;
@@ -87,6 +87,56 @@ pub struct Qg2fSvCmsSpreadAnalyticalReport<T: Real = f64> {
     pub projection: Qg2fSvCmsSpreadProjection<T>,
 }
 
+impl<T: Real> Qg2fSvSwapProjection<T> {
+    fn all_lanes_finite(&self) -> bool {
+        [
+            self.forward_swap_rate,
+            self.annuity,
+            self.gradient_q0[0],
+            self.gradient_q0[1],
+            self.hessian_h0[0][0],
+            self.hessian_h0[0][1],
+            self.hessian_h0[1][0],
+            self.hessian_h0[1][1],
+            self.effective_skew_alpha,
+            self.effective_beta,
+            self.effective_rho_sv,
+            self.effective_normal_vol,
+            self.effective_lognormal_vol,
+            self.total_normal_variance,
+        ]
+        .iter()
+        .all(Real::all_lanes_finite)
+    }
+}
+
+impl<T: Real> Qg2fSvCmsSpreadProjection<T> {
+    fn all_lanes_finite(&self) -> bool {
+        [
+            self.forward_swap_rate_1,
+            self.forward_swap_rate_2,
+            self.cms_expected_rate_1,
+            self.cms_expected_rate_2,
+            self.convexity_adjustment_1,
+            self.convexity_adjustment_2,
+            self.forward_spread,
+            self.spread_gradient_q[0],
+            self.spread_gradient_q[1],
+            self.spread_hessian_h[0][0],
+            self.spread_hessian_h[0][1],
+            self.spread_hessian_h[1][0],
+            self.spread_hessian_h[1][1],
+            self.swap_rate_correlation,
+            self.effective_skew_alpha,
+            self.effective_rho_sv,
+            self.effective_normal_vol,
+            self.total_normal_variance,
+        ]
+        .iter()
+        .all(Real::all_lanes_finite)
+    }
+}
+
 struct BuiltSwapProjection<T: Real> {
     projection: Qg2fSvSwapProjection<T>,
     segments: Vec<ProjectedSegment<T>>,
@@ -96,6 +146,171 @@ struct BuiltSpreadProjection<T: Real> {
     projection: Qg2fSvCmsSpreadProjection<T>,
     segments: Vec<ProjectedSegment<T>>,
     discount_factor_pay: T,
+}
+
+struct Integrated2fProjection<T: Real> {
+    segments: Vec<ProjectedSegment<T>>,
+    w_cum: T,
+    skew_num: T,
+    skew_den: T,
+    rho_num: T,
+}
+
+/// Integrates piecewise-constant 2F-SV projected segments over `[0, horizon]`
+/// using exact analytical interval variance integrals and measure-specific CIR drift shift.
+#[allow(clippy::too_many_arguments)]
+fn integrate_2f_projected_segments<T: Real>(
+    model: &Qg2fSvModel<T>,
+    horizon: f64,
+    t_ref: f64,
+    q_ref: [T; 2],
+    h_ref: [[T; 2]; 2],
+    require_positive_var: bool,
+    measure_g_bar: impl Fn(f64, T, T) -> [T; 2],
+) -> Result<Integrated2fProjection<T>, Qg2fSvError> {
+    let mut knots = Vec::with_capacity(model.pillars.len() + 2);
+    knots.push(0.0);
+    for p in &model.pillars {
+        if p.time > 1e-12 && p.time < horizon - 1e-12 {
+            knots.push(p.time);
+        }
+    }
+    knots.push(horizon);
+
+    const MAX_DT: f64 = 0.25;
+    let mut segments = Vec::new();
+    let mut v_mean = model.v0;
+    let mut c_var = T::zero();
+    let mut w_cum = T::zero();
+    let mut i_cov = T::zero();
+    let mut skew_num = T::zero();
+    let mut skew_den = T::zero();
+    let mut rho_num = T::zero();
+
+    for seg in knots.windows(2) {
+        let seg_start = seg[0];
+        let seg_end = seg[1];
+        let span = seg_end - seg_start;
+        if span <= 1e-14 {
+            continue;
+        }
+        let n_sub = ((span / MAX_DT) - 1e-11).ceil().max(1.0) as usize;
+        let dt = span / n_sub as f64;
+        let pillar = model.pillar_at(0.5 * (seg_start + seg_end));
+
+        for sub in 0..n_sub {
+            let ta = seg_start + sub as f64 * dt;
+            let tb = seg_start + (sub + 1) as f64 * dt;
+            let tm = 0.5 * (ta + tb);
+
+            // Exact analytical interval integral of instantaneous 2F variance:
+            //   int_{ta}^{tb} (w1(s)^2 + 2*rho12*w1(s)*w2(s) + w2(s)^2) ds
+            let e1_end = (-model.kappa_1 * (t_ref - tb)).exp();
+            let e2_end = (-model.kappa_2 * (t_ref - tb)).exp();
+            let i11 = e1_end * e1_end * real_decay_ratio(model.kappa_1 * (2.0 * dt));
+            let i12 = e1_end * e2_end * real_decay_ratio((model.kappa_1 + model.kappa_2) * dt);
+            let i22 = e2_end * e2_end * real_decay_ratio(model.kappa_2 * (2.0 * dt));
+
+            let qs1 = q_ref[0] * pillar.sigma_1;
+            let qs2 = q_ref[1] * pillar.sigma_2;
+            let var_avg = qs1 * qs1 * i11 + qs1 * qs2 * model.rho_12 * i12 * 2.0 + qs2 * qs2 * i22;
+            let sigma_s = if require_positive_var {
+                if !var_avg.all_lanes_finite() || var_avg.val() <= 0.0 {
+                    return Err(Qg2fSvError::NumericalFailure(
+                        "non-positive instantaneous projected swap variance".into(),
+                    ));
+                }
+                var_avg.sqrt()
+            } else {
+                if !var_avg.all_lanes_finite() || var_avg.val() < 0.0 {
+                    return Err(Qg2fSvError::NumericalFailure(
+                        "invalid projected CMS spread variance".into(),
+                    ));
+                }
+                if var_avg.val() > 1e-30 {
+                    var_avg.sqrt()
+                } else {
+                    T::zero()
+                }
+            };
+
+            let e1_mid = (-model.kappa_1 * (t_ref - tm)).exp();
+            let e2_mid = (-model.kappa_2 * (t_ref - tm)).exp();
+            let q_mid = [q_ref[0] * e1_mid, q_ref[1] * e2_mid];
+            let h_mid = [
+                [h_ref[0][0] * e1_mid * e1_mid, h_ref[0][1] * e1_mid * e2_mid],
+                [h_ref[1][0] * e2_mid * e1_mid, h_ref[1][1] * e2_mid * e2_mid],
+            ];
+            let w1_mid = q_mid[0] * pillar.sigma_1;
+            let w2_mid = q_mid[1] * pillar.sigma_2;
+            let var_mid = w1_mid * w1_mid + w1_mid * w2_mid * model.rho_12 * 2.0 + w2_mid * w2_mid;
+            let (sig_mid, rho_sv) = if var_mid.val() > 1e-30 {
+                let s = var_mid.sqrt();
+                (s, (w1_mid * model.rho_1v + w2_mid * model.rho_2v) / s)
+            } else {
+                (T::zero(), T::zero())
+            };
+
+            let [g_bar_1, g_bar_2] = measure_g_bar(tm, e1_mid, e2_mid);
+            let tilde_theta = model.theta_v
+                + model.epsilon_v
+                    * (model.rho_1v * g_bar_1 * pillar.sigma_1
+                        + model.rho_2v * g_bar_2 * pillar.sigma_2);
+
+            let th_dt = tilde_theta * dt;
+            let exp_th = (-th_dt).exp();
+            let v_next = v_mean * exp_th + model.theta_v * qg_g(tilde_theta, dt);
+            let v_avg =
+                v_mean * real_decay_ratio(th_dt) + model.theta_v * dt * real_decay_moment2(th_dt);
+            let exp_2th = exp_th * exp_th;
+            let c_next = c_var * exp_2th
+                + model.epsilon_v * model.epsilon_v * v_avg * qg_g(tilde_theta * 2.0, dt);
+            let c_mid = (c_var + c_next) * 0.5;
+
+            let sig_s_sq_dt = var_avg * dt;
+            let dw_seg = v_avg * sig_s_sq_dt;
+            let w_mid = w_cum + dw_seg * 0.5;
+
+            let i_cov_next = i_cov * exp_th + c_mid * sig_s_sq_dt;
+            let i_cov_mid = (i_cov + i_cov_next) * 0.5;
+            let y_bar_mid = model.lyapunov_y_bar(tm);
+            let alpha_mid =
+                instantaneous_2f_skew(q_mid, h_mid, pillar, model.rho_12, y_bar_mid, sig_mid);
+            let weight_k = sig_s_sq_dt * (v_avg * w_mid + i_cov_mid);
+
+            if ![sigma_s, rho_sv, tilde_theta, alpha_mid]
+                .iter()
+                .all(Real::all_lanes_finite)
+            {
+                return Err(Qg2fSvError::NumericalFailure(
+                    "non-finite projected 2F-SV segment parameter".into(),
+                ));
+            }
+
+            skew_num += alpha_mid * weight_k;
+            skew_den += weight_k;
+            rho_num += rho_sv * dw_seg;
+            w_cum += dw_seg;
+            v_mean = v_next;
+            c_var = c_next;
+            i_cov = i_cov_next;
+
+            segments.push(ProjectedSegment {
+                dt,
+                sigma_s,
+                rho_sv,
+                tilde_theta_v: tilde_theta,
+            });
+        }
+    }
+
+    Ok(Integrated2fProjection {
+        segments,
+        w_cum,
+        skew_num,
+        skew_den,
+        rho_num,
+    })
 }
 
 /// Computes the 2D Gaussian-projection linear skew `alpha(t)` at time `tm` given
@@ -167,118 +382,15 @@ fn build_swap_projection<
     let h0 = derivs.hessian_h;
     let d1_bar = derivs.annuity_loading_g_bar;
 
-    let mut knots = Vec::with_capacity(model.pillars.len() + 2);
-    knots.push(0.0);
-    for p in &model.pillars {
-        if p.time > 1e-12 && p.time < expiry - 1e-12 {
-            knots.push(p.time);
-        }
-    }
-    knots.push(expiry);
-
-    const MAX_DT: f64 = 0.25;
-    let mut segments = Vec::new();
-    let mut v_mean = model.v0;
-    let mut c_var = T::zero();
-    let mut w_cum = T::zero();
-    let mut i_cov = T::zero();
-    let mut skew_num = T::zero();
-    let mut skew_den = T::zero();
-    let mut rho_num = T::zero();
-
-    for seg in knots.windows(2) {
-        let seg_start = seg[0];
-        let seg_end = seg[1];
-        let span = seg_end - seg_start;
-        if span <= 1e-14 {
-            continue;
-        }
-        let n_sub = ((span / MAX_DT) - 1e-11).ceil().max(1.0) as usize;
-        let dt = span / n_sub as f64;
-        let pillar = model.pillar_at(0.5 * (seg_start + seg_end));
-
-        for sub in 0..n_sub {
-            let ta = seg_start + sub as f64 * dt;
-            let tb = seg_start + (sub + 1) as f64 * dt;
-            let tm = 0.5 * (ta + tb);
-
-            // Exact analytical interval integral of instantaneous 2F swap variance:
-            //   int_{ta}^{tb} (w1(s)^2 + 2*rho12*w1(s)*w2(s) + w2(s)^2) ds
-            let e1_end = (-model.kappa_1 * (t0 - tb)).exp();
-            let e2_end = (-model.kappa_2 * (t0 - tb)).exp();
-            let i11 = e1_end * e1_end * real_decay_ratio(model.kappa_1 * (2.0 * dt));
-            let i12 = e1_end * e2_end * real_decay_ratio((model.kappa_1 + model.kappa_2) * dt);
-            let i22 = e2_end * e2_end * real_decay_ratio(model.kappa_2 * (2.0 * dt));
-
-            let qs1 = q0[0] * pillar.sigma_1;
-            let qs2 = q0[1] * pillar.sigma_2;
-            let var_avg = qs1 * qs1 * i11 + qs1 * qs2 * model.rho_12 * i12 * 2.0 + qs2 * qs2 * i22;
-            if !var_avg.all_lanes_finite() || var_avg.val() <= 0.0 {
-                return Err(Qg2fSvError::NumericalFailure(
-                    "non-positive instantaneous projected swap variance".into(),
-                ));
-            }
-            let sigma_s = var_avg.sqrt();
-
-            // Midpoint loadings, effective correlation rho_SV(tm), and annuity-measure CIR drift.
-            let e1_mid = (-model.kappa_1 * (t0 - tm)).exp();
-            let e2_mid = (-model.kappa_2 * (t0 - tm)).exp();
-            let q_mid = [q0[0] * e1_mid, q0[1] * e2_mid];
-            let h_mid = [
-                [h0[0][0] * e1_mid * e1_mid, h0[0][1] * e1_mid * e2_mid],
-                [h0[1][0] * e2_mid * e1_mid, h0[1][1] * e2_mid * e2_mid],
-            ];
-            let w1_mid = q_mid[0] * pillar.sigma_1;
-            let w2_mid = q_mid[1] * pillar.sigma_2;
-            let sig_mid =
-                (w1_mid * w1_mid + w1_mid * w2_mid * model.rho_12 * 2.0 + w2_mid * w2_mid).sqrt();
-            let rho_sv = (w1_mid * model.rho_1v + w2_mid * model.rho_2v) / sig_mid;
-
+    let integrated =
+        integrate_2f_projected_segments(model, expiry, t0, q0, h0, true, |tm, e1_mid, e2_mid| {
             let [g1_tm_t0, g2_tm_t0] = model.g_factors(tm, t0);
-            let g_bar_1 = g1_tm_t0 + e1_mid * d1_bar[0];
-            let g_bar_2 = g2_tm_t0 + e2_mid * d1_bar[1];
-            let tilde_theta = model.theta_v
-                + model.epsilon_v
-                    * (model.rho_1v * g_bar_1 * pillar.sigma_1
-                        + model.rho_2v * g_bar_2 * pillar.sigma_2);
-
-            let th_dt = tilde_theta * dt;
-            let exp_th = (-th_dt).exp();
-            let v_next = v_mean * exp_th + model.theta_v * qg_g(tilde_theta, dt);
-            let v_avg =
-                v_mean * real_decay_ratio(th_dt) + model.theta_v * dt * real_decay_moment2(th_dt);
-            let exp_2th = exp_th * exp_th;
-            let c_next = c_var * exp_2th
-                + model.epsilon_v * model.epsilon_v * v_avg * qg_g(tilde_theta * 2.0, dt);
-            let c_mid = (c_var + c_next) * 0.5;
-
-            let sig_s_sq_dt = var_avg * dt;
-            let dw_seg = v_avg * sig_s_sq_dt;
-            let w_mid = w_cum + dw_seg * 0.5;
-
-            let i_cov_next = i_cov * exp_th + c_mid * sig_s_sq_dt;
-            let i_cov_mid = (i_cov + i_cov_next) * 0.5;
-            let y_bar_mid = model.lyapunov_y_bar(tm);
-            let alpha_mid =
-                instantaneous_2f_skew(q_mid, h_mid, pillar, model.rho_12, y_bar_mid, sig_mid);
-            let weight_k = sig_s_sq_dt * (v_avg * w_mid + i_cov_mid);
-
-            skew_num += alpha_mid * weight_k;
-            skew_den += weight_k;
-            rho_num += rho_sv * dw_seg;
-            w_cum += dw_seg;
-            v_mean = v_next;
-            c_var = c_next;
-            i_cov = i_cov_next;
-
-            segments.push(ProjectedSegment {
-                dt,
-                sigma_s,
-                rho_sv,
-                tilde_theta_v: tilde_theta,
-            });
-        }
-    }
+            [g1_tm_t0 + e1_mid * d1_bar[0], g2_tm_t0 + e2_mid * d1_bar[1]]
+        })?;
+    let w_cum = integrated.w_cum;
+    let skew_num = integrated.skew_num;
+    let skew_den = integrated.skew_den;
+    let rho_num = integrated.rho_num;
 
     if !w_cum.all_lanes_finite() || w_cum.val() <= 0.0 || !skew_den.all_lanes_finite() {
         return Err(Qg2fSvError::NumericalFailure(
@@ -299,20 +411,27 @@ fn build_swap_projection<
         T::zero()
     };
 
+    let projection = Qg2fSvSwapProjection {
+        forward_swap_rate: s0,
+        annuity: ann,
+        gradient_q0: q0,
+        hessian_h0: h0,
+        effective_skew_alpha,
+        effective_beta,
+        effective_rho_sv,
+        effective_normal_vol,
+        effective_lognormal_vol,
+        total_normal_variance: w_cum,
+    };
+    if !projection.all_lanes_finite() {
+        return Err(Qg2fSvError::NumericalFailure(
+            "non-finite 2F-SV swap projection".into(),
+        ));
+    }
+
     Ok(BuiltSwapProjection {
-        projection: Qg2fSvSwapProjection {
-            forward_swap_rate: s0,
-            annuity: ann,
-            gradient_q0: q0,
-            hessian_h0: h0,
-            effective_skew_alpha,
-            effective_beta,
-            effective_rho_sv,
-            effective_normal_vol,
-            effective_lognormal_vol,
-            total_normal_variance: w_cum,
-        },
-        segments,
+        projection,
+        segments: integrated.segments,
     })
 }
 
@@ -363,41 +482,133 @@ fn eval_cms_forward_gh<
         num / den
     };
 
-    let y11_zero = y_bar[0].val() <= 1e-28 && !y_bar[0].has_nonzero_derivative_lanes();
-    let y22_zero = y_bar[2].val() <= 1e-28 && !y_bar[2].has_nonzero_derivative_lanes();
+    let eval_swap_with_d2_sub = |x1: T, x2: T, sub_axis: usize| -> (T, T) {
+        let mut n = T::zero();
+        let mut a = T::zero();
+        let mut n1 = T::zero();
+        let mut a1 = T::zero();
+        let mut n2 = T::zero();
+        let mut a2 = T::zero();
+        for k in 0..swap_times.len() {
+            let [g1, g2] = g_nodes[k];
+            let gs = if sub_axis == 0 { g1 } else { g2 };
+            let gs2 = gs * gs;
+            let pk = legs.p0_d[k] * base_exp[k] * (-(g1 * x1 + g2 * x2)).exp();
+            let fp = legs.float_coeffs[k] * pk;
+            n += fp;
+            n1 -= fp * gs;
+            n2 += fp * gs2;
+            if legs.annuity_weights[k] > 0.0 {
+                let ap = pk * legs.annuity_weights[k];
+                a += ap;
+                a1 -= ap * gs;
+                a2 += ap * gs2;
+            }
+        }
+        let s = n / a;
+        let s1 = (n1 - s * a1) / a;
+        let s2 = (n2 - s * a2 - s1 * a1 * 2.0) / a;
+        (s, s2)
+    };
+
+    // Pivot on the dominant diagonal variance so `l_dom = sqrt(y_dom) > 0` and
+    // `l_off = y_12 / l_dom` stay nonsingular across `sigma_1 = 0` and `sigma_2 = 0`.
+    let dom_is_x1 = y_bar[0].val() >= y_bar[2].val();
+    let (y_dom, y_sub, sub_axis) = if dom_is_x1 {
+        (y_bar[0], y_bar[2], 1usize)
+    } else {
+        (y_bar[2], y_bar[0], 0usize)
+    };
 
     let mut acc = T::zero();
-    if y11_zero && y22_zero {
-        acc = eval_swap(mu1, mu2);
-    } else if y22_zero {
-        let l11 = y_bar[0].sqrt();
-        for (&z1, &w1) in GH7_Z.iter().zip(GH7_W.iter()) {
-            acc += eval_swap(mu1 + l11 * z1, mu2) * w1;
-        }
-    } else if y11_zero {
-        let l22 = y_bar[2].sqrt();
-        for (&z2, &w2) in GH7_Z.iter().zip(GH7_W.iter()) {
-            acc += eval_swap(mu1, mu2 + l22 * z2) * w2;
+    if y_dom.val() <= 1e-28 {
+        if !y_bar[0].has_nonzero_derivative_lanes()
+            && !y_bar[1].has_nonzero_derivative_lanes()
+            && !y_bar[2].has_nonzero_derivative_lanes()
+        {
+            acc = eval_swap(mu1, mu2);
+        } else {
+            let mut n = T::zero();
+            let mut a = T::zero();
+            let mut n1 = T::zero();
+            let mut n2 = T::zero();
+            let mut a1 = T::zero();
+            let mut a2 = T::zero();
+            let mut n11 = T::zero();
+            let mut n12 = T::zero();
+            let mut n22 = T::zero();
+            let mut a11 = T::zero();
+            let mut a12 = T::zero();
+            let mut a22 = T::zero();
+            for k in 0..swap_times.len() {
+                let [g1, g2] = g_nodes[k];
+                let pk = legs.p0_d[k] * base_exp[k] * (-(g1 * mu1 + g2 * mu2)).exp();
+                let fp = legs.float_coeffs[k] * pk;
+                n += fp;
+                n1 -= fp * g1;
+                n2 -= fp * g2;
+                n11 += fp * g1 * g1;
+                n12 += fp * g1 * g2;
+                n22 += fp * g2 * g2;
+                if legs.annuity_weights[k] > 0.0 {
+                    let ap = pk * legs.annuity_weights[k];
+                    a += ap;
+                    a1 -= ap * g1;
+                    a2 -= ap * g2;
+                    a11 += ap * g1 * g1;
+                    a12 += ap * g1 * g2;
+                    a22 += ap * g2 * g2;
+                }
+            }
+            let s = n / a;
+            let s1 = (n1 - s * a1) / a;
+            let s2 = (n2 - s * a2) / a;
+            let s11 = (n11 - s * a11 - s1 * a1 * 2.0) / a;
+            let s12 = (n12 - s * a12 - s1 * a2 - s2 * a1) / a;
+            let s22 = (n22 - s * a22 - s2 * a2 * 2.0) / a;
+            acc = s + (y_bar[0] * s11 + y_bar[1] * s12 * 2.0 + y_bar[2] * s22) * 0.5;
         }
     } else {
-        let l11 = y_bar[0].sqrt();
-        let l21 = y_bar[1] / l11;
-        let rem = y_bar[2] - l21 * l21;
-        let rank1 = rem.val() <= 1e-24 * y_bar[2].val().max(1e-24);
-        if rank1 {
-            for (&z1, &w1) in GH7_Z.iter().zip(GH7_W.iter()) {
-                acc += eval_swap(mu1 + l11 * z1, mu2 + l21 * z1) * w1;
+        let l_dom = y_dom.sqrt();
+        let l_off = y_bar[1] / l_dom;
+        let rem = y_sub - l_off * l_off;
+        if rem.val() > 1e-24 * y_dom.val() {
+            let l_sub = rem.sqrt();
+            if dom_is_x1 {
+                for (&z1, &w1) in GH7_Z.iter().zip(GH7_W.iter()) {
+                    let x1 = mu1 + l_dom * z1;
+                    let base_x2 = mu2 + l_off * z1;
+                    let mut inner = T::zero();
+                    for (&z2, &w2) in GH7_Z.iter().zip(GH7_W.iter()) {
+                        inner += eval_swap(x1, base_x2 + l_sub * z2) * w2;
+                    }
+                    acc += inner * w1;
+                }
+            } else {
+                for (&z1, &w1) in GH7_Z.iter().zip(GH7_W.iter()) {
+                    let base_x1 = mu1 + l_off * z1;
+                    let x2 = mu2 + l_dom * z1;
+                    let mut inner = T::zero();
+                    for (&z2, &w2) in GH7_Z.iter().zip(GH7_W.iter()) {
+                        inner += eval_swap(base_x1 + l_sub * z2, x2) * w2;
+                    }
+                    acc += inner * w1;
+                }
             }
         } else {
-            let l22 = rem.sqrt();
+            let need_rem_deriv = rem.has_nonzero_derivative_lanes();
             for (&z1, &w1) in GH7_Z.iter().zip(GH7_W.iter()) {
-                let x1 = mu1 + l11 * z1;
-                let base_x2 = mu2 + l21 * z1;
-                let mut inner = T::zero();
-                for (&z2, &w2) in GH7_Z.iter().zip(GH7_W.iter()) {
-                    inner += eval_swap(x1, base_x2 + l22 * z2) * w2;
+                let (x1, x2) = if dom_is_x1 {
+                    (mu1 + l_dom * z1, mu2 + l_off * z1)
+                } else {
+                    (mu1 + l_off * z1, mu2 + l_dom * z1)
+                };
+                if need_rem_deriv {
+                    let (s_val, d2_sub) = eval_swap_with_d2_sub(x1, x2, sub_axis);
+                    acc += (s_val + rem * d2_sub * 0.5) * w1;
+                } else {
+                    acc += eval_swap(x1, x2) * w1;
                 }
-                acc += inner * w1;
             }
         }
     }
@@ -502,122 +713,19 @@ fn build_cms_spread_projection<
         T::one()
     };
 
-    let mut knots = Vec::with_capacity(model.pillars.len() + 2);
-    knots.push(0.0);
-    for p in &model.pillars {
-        if p.time > 1e-12 && p.time < fixing_time - 1e-12 {
-            knots.push(p.time);
-        }
-    }
-    knots.push(fixing_time);
-
-    const MAX_DT: f64 = 0.25;
-    let mut segments = Vec::new();
-    let mut v_mean = model.v0;
-    let mut c_var = T::zero();
-    let mut w_cum = T::zero();
-    let mut i_cov = T::zero();
-    let mut skew_num = T::zero();
-    let mut skew_den = T::zero();
-    let mut rho_num = T::zero();
-
-    for seg in knots.windows(2) {
-        let seg_start = seg[0];
-        let seg_end = seg[1];
-        let span = seg_end - seg_start;
-        if span <= 1e-14 {
-            continue;
-        }
-        let n_sub = ((span / MAX_DT) - 1e-11).ceil().max(1.0) as usize;
-        let dt = span / n_sub as f64;
-        let pillar = model.pillar_at(0.5 * (seg_start + seg_end));
-
-        for sub in 0..n_sub {
-            let ta = seg_start + sub as f64 * dt;
-            let tb = seg_start + (sub + 1) as f64 * dt;
-            let tm = 0.5 * (ta + tb);
-
-            let e1_end = (-model.kappa_1 * (fixing_time - tb)).exp();
-            let e2_end = (-model.kappa_2 * (fixing_time - tb)).exp();
-            let i11 = e1_end * e1_end * real_decay_ratio(model.kappa_1 * (2.0 * dt));
-            let i12 = e1_end * e2_end * real_decay_ratio((model.kappa_1 + model.kappa_2) * dt);
-            let i22 = e2_end * e2_end * real_decay_ratio(model.kappa_2 * (2.0 * dt));
-
-            let qs1 = qz_tf[0] * pillar.sigma_1;
-            let qs2 = qz_tf[1] * pillar.sigma_2;
-            let var_avg = qs1 * qs1 * i11 + qs1 * qs2 * model.rho_12 * i12 * 2.0 + qs2 * qs2 * i22;
-            if !var_avg.all_lanes_finite() || var_avg.val() < 0.0 {
-                return Err(Qg2fSvError::NumericalFailure(
-                    "invalid projected CMS spread variance".into(),
-                ));
-            }
-            let sigma_z = if var_avg.val() > 1e-30 {
-                var_avg.sqrt()
-            } else {
-                T::zero()
-            };
-
-            let e1_mid = (-model.kappa_1 * (fixing_time - tm)).exp();
-            let e2_mid = (-model.kappa_2 * (fixing_time - tm)).exp();
-            let q_mid = [qz_tf[0] * e1_mid, qz_tf[1] * e2_mid];
-            let h_mid = [
-                [hz_tf[0][0] * e1_mid * e1_mid, hz_tf[0][1] * e1_mid * e2_mid],
-                [hz_tf[1][0] * e2_mid * e1_mid, hz_tf[1][1] * e2_mid * e2_mid],
-            ];
-            let w1_mid = q_mid[0] * pillar.sigma_1;
-            let w2_mid = q_mid[1] * pillar.sigma_2;
-            let var_mid = w1_mid * w1_mid + w1_mid * w2_mid * model.rho_12 * 2.0 + w2_mid * w2_mid;
-            let (sig_mid, rho_zv) = if var_mid.val() > 1e-30 {
-                let s = var_mid.sqrt();
-                (s, (w1_mid * model.rho_1v + w2_mid * model.rho_2v) / s)
-            } else {
-                (T::zero(), T::zero())
-            };
-
-            // T_p-forward measure CIR variance drift shift.
-            let [g1_pay, g2_pay] = model.g_factors(tm, payment_time);
-            let tilde_theta = model.theta_v
-                + model.epsilon_v
-                    * (model.rho_1v * g1_pay * pillar.sigma_1
-                        + model.rho_2v * g2_pay * pillar.sigma_2);
-
-            let th_dt = tilde_theta * dt;
-            let exp_th = (-th_dt).exp();
-            let v_next = v_mean * exp_th + model.theta_v * qg_g(tilde_theta, dt);
-            let v_avg =
-                v_mean * real_decay_ratio(th_dt) + model.theta_v * dt * real_decay_moment2(th_dt);
-            let exp_2th = exp_th * exp_th;
-            let c_next = c_var * exp_2th
-                + model.epsilon_v * model.epsilon_v * v_avg * qg_g(tilde_theta * 2.0, dt);
-            let c_mid = (c_var + c_next) * 0.5;
-
-            let sig_z_sq_dt = var_avg * dt;
-            let dw_seg = v_avg * sig_z_sq_dt;
-            let w_mid = w_cum + dw_seg * 0.5;
-            let i_cov_next = i_cov * exp_th + c_mid * sig_z_sq_dt;
-            let i_cov_mid = (i_cov + i_cov_next) * 0.5;
-
-            let y_bar_mid = model.lyapunov_y_bar(tm);
-            let alpha_mid =
-                instantaneous_2f_skew(q_mid, h_mid, pillar, model.rho_12, y_bar_mid, sig_mid);
-            let weight_k = sig_z_sq_dt * (v_avg * w_mid + i_cov_mid);
-
-            skew_num += alpha_mid * weight_k;
-            skew_den += weight_k;
-            rho_num += rho_zv * dw_seg;
-            w_cum += dw_seg;
-            v_mean = v_next;
-            c_var = c_next;
-            i_cov = i_cov_next;
-
-            segments.push(ProjectedSegment {
-                dt,
-                sigma_s: sigma_z,
-                rho_sv: rho_zv,
-                tilde_theta_v: tilde_theta,
-            });
-        }
-    }
+    let integrated = integrate_2f_projected_segments(
+        model,
+        fixing_time,
+        fixing_time,
+        qz_tf,
+        hz_tf,
+        false,
+        |tm, _, _| model.g_factors(tm, payment_time),
+    )?;
+    let w_cum = integrated.w_cum;
+    let skew_num = integrated.skew_num;
+    let skew_den = integrated.skew_den;
+    let rho_num = integrated.rho_num;
 
     let effective_skew_alpha = if skew_den.val().abs() > 1e-30 {
         skew_num / skew_den
@@ -636,24 +744,31 @@ fn build_cms_spread_projection<
     };
     let forward_spread = gearing_1 * cms_e1 - gearing_2 * cms_e2 + margin;
 
+    let projection = Qg2fSvCmsSpreadProjection {
+        forward_swap_rate_1: d1.forward_swap_rate,
+        forward_swap_rate_2: d2.forward_swap_rate,
+        cms_expected_rate_1: cms_e1,
+        cms_expected_rate_2: cms_e2,
+        convexity_adjustment_1: cms_e1 - d1.forward_swap_rate,
+        convexity_adjustment_2: cms_e2 - d2.forward_swap_rate,
+        forward_spread,
+        spread_gradient_q: qz_tf,
+        spread_hessian_h: hz_tf,
+        swap_rate_correlation,
+        effective_skew_alpha,
+        effective_rho_sv,
+        effective_normal_vol,
+        total_normal_variance: w_cum,
+    };
+    if !projection.all_lanes_finite() {
+        return Err(Qg2fSvError::NumericalFailure(
+            "non-finite 2F-SV CMS spread projection".into(),
+        ));
+    }
+
     Ok(BuiltSpreadProjection {
-        projection: Qg2fSvCmsSpreadProjection {
-            forward_swap_rate_1: d1.forward_swap_rate,
-            forward_swap_rate_2: d2.forward_swap_rate,
-            cms_expected_rate_1: cms_e1,
-            cms_expected_rate_2: cms_e2,
-            convexity_adjustment_1: cms_e1 - d1.forward_swap_rate,
-            convexity_adjustment_2: cms_e2 - d2.forward_swap_rate,
-            forward_spread,
-            spread_gradient_q: qz_tf,
-            spread_hessian_h: hz_tf,
-            swap_rate_correlation,
-            effective_skew_alpha,
-            effective_rho_sv,
-            effective_normal_vol,
-            total_normal_variance: w_cum,
-        },
-        segments,
+        projection,
+        segments: integrated.segments,
         discount_factor_pay: p0_tp,
     })
 }
@@ -695,55 +810,10 @@ fn eval_piecewise_riccati_exponent<T: Real>(
         let rho_eps_sig = seg.rho_sv * epsilon_v * sig;
         let beta = Cplx::new(seg.tilde_theta_v - rho_eps_sig * eta_re, -rho_eps_sig * u);
         let gamma = w_prod.scale(sig * sig * 0.5);
-
-        let disc = beta.mul(beta).sub(gamma.scale(eps2 * 2.0));
-        let d_root = if mid_strip {
-            disc.sqrt_cut_plane()
-        } else {
-            disc.sqrt_right_half()
-        };
-        let d_dt = d_root.scale_f64(dt);
-        let exp_neg_d = Cplx::new(-d_dt.re, -d_dt.im).exp();
-        let s_d = cplx_decay_ratio(d_dt).scale_f64(dt);
-
-        let beta_plus_d = beta.add(d_root);
-        let beta_minus_d = beta.sub(d_root);
-        let use_plus = if mid_strip {
-            beta.re.val() >= 0.0 || eps2.val() <= 1e-16
-        } else {
-            beta_plus_d.primal_norm_sq() >= beta_minus_d.primal_norm_sq() || eps2.val() <= 1e-16
-        };
-        let r_minus = if use_plus {
-            if beta_plus_d.primal_norm_sq() <= 1e-24 {
-                let d_next = d_cur.add(gamma.scale_f64(dt));
-                let dc = d_cur
-                    .scale_f64(dt)
-                    .add(gamma.scale_f64(0.5 * dt * dt))
-                    .scale(theta_v);
-                c_acc = c_acc.add(dc);
-                d_cur = d_next;
-                continue;
-            }
-            gamma.scale_f64(2.0).div(beta_plus_d)
-        } else {
-            beta_minus_d.scale(T::one() / eps2)
-        };
-
-        let eta_r = r_minus.sub(d_cur).scale_f64(0.5);
-        let w = eta_r.mul(s_d).scale(eps2);
-        let denom = Cplx::one().add(w);
-        if denom.primal_norm_sq() <= if mid_strip { 1e-28 } else { 1e-24 } {
-            return Err(Qg2fSvError::NumericalFailure(
-                "singular Riccati denominator in 2F-SV characteristic function".into(),
-            ));
-        }
-
-        let c_tilde = gamma.sub(r_minus.mul(d_cur).scale(eps2 * 0.5));
-        let num_d = d_cur.mul(exp_neg_d).add(c_tilde.mul(s_d));
-        let d_next = num_d.div(denom);
-
-        let log_term = eta_r.mul(s_d).scale_f64(2.0).mul(cplx_log1p_over_x(w));
-        let int_d = r_minus.scale_f64(dt).sub(log_term);
+        let (d_next, int_d) = crate::sv_cheyette_swaption_cms::step_sv_cheyette_riccati_segment(
+            d_cur, beta, gamma, eps2, dt, mid_strip,
+        )
+        .map_err(|msg| Qg2fSvError::NumericalFailure(msg.into()))?;
         c_acc = c_acc.add(int_d.scale(theta_v));
         d_cur = d_next;
     }
@@ -812,11 +882,15 @@ fn eval_real_shifted_exponent(
             let r_m = if beta >= 0.0 || eps2 <= 1e-16 {
                 let bp = beta + d;
                 if bp.abs() <= 1e-24 {
-                    c_acc += theta_v * (d_cur * dt + 0.5 * gamma * dt * dt);
-                    d_cur += gamma * dt;
-                    continue;
+                    if eps2 <= 1e-16 {
+                        c_acc += theta_v * (d_cur * dt + 0.5 * gamma * dt * dt);
+                        d_cur += gamma * dt;
+                        continue;
+                    }
+                    0.0
+                } else {
+                    2.0 * gamma / bp
                 }
-                2.0 * gamma / bp
             } else {
                 (beta - d) / eps2
             };

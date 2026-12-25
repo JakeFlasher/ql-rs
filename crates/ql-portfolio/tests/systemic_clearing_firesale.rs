@@ -688,43 +688,32 @@ fn test_4_dual_dual2_tapevar_ift_vs_central_fd_all_parameters() {
         _ => unreachable!(),
     };
 
-    let seed_dual = |base_s: &SystemicClearingSpec<f64>| -> SystemicClearingSpec<Dual<10>> {
-        let mut s = convert_spec(base_s, Dual::from_f64);
-        s.liquid_buffers[1] = Dual::variable(base_s.liquid_buffers[1], 0);
-        s.interbank_liabilities[0][2] = Dual::variable(base_s.interbank_liabilities[0][2], 1);
-        s.illiquid_holdings[2][0] = Dual::variable(base_s.illiquid_holdings[2][0], 2);
-        s.initial_prices[0] = Dual::variable(base_s.initial_prices[0], 3);
-        s.impact_gamma[0] = Dual::variable(base_s.impact_gamma[0], 4);
-        s.liquid_recovery_alpha[0] = Dual::variable(base_s.liquid_recovery_alpha[0], 5);
-        s.illiquid_recovery_beta[0] = Dual::variable(base_s.illiquid_recovery_beta[0], 6);
+    fn seed_jet<T: Real>(
+        base_s: &SystemicClearingSpec<f64>,
+        var: impl Fn(f64, usize) -> T,
+    ) -> SystemicClearingSpec<T> {
+        let mut s = convert_spec(base_s, T::from_f64);
+        s.liquid_buffers[1] = var(base_s.liquid_buffers[1], 0);
+        s.interbank_liabilities[0][2] = var(base_s.interbank_liabilities[0][2], 1);
+        s.illiquid_holdings[2][0] = var(base_s.illiquid_holdings[2][0], 2);
+        s.initial_prices[0] = var(base_s.initial_prices[0], 3);
+        s.impact_gamma[0] = var(base_s.impact_gamma[0], 4);
+        s.liquid_recovery_alpha[0] = var(base_s.liquid_recovery_alpha[0], 5);
+        s.illiquid_recovery_beta[0] = var(base_s.illiquid_recovery_beta[0], 6);
         let c0 = base_s.ccp_waterfall.as_ref().unwrap();
         let c = s.ccp_waterfall.as_mut().unwrap();
-        c.initial_margin[0] = Dual::variable(c0.initial_margin[0], 7);
-        c.default_fund[0] = Dual::variable(c0.default_fund[0], 8);
-        c.default_fund[1] = Dual::variable(c0.default_fund[1], 9);
+        c.initial_margin[0] = var(c0.initial_margin[0], 7);
+        c.default_fund[0] = var(c0.default_fund[0], 8);
+        c.default_fund[1] = var(c0.default_fund[1], 9);
         s
-    };
-
-    let seed_dual2 = |base_s: &SystemicClearingSpec<f64>| -> SystemicClearingSpec<Dual2<10>> {
-        let mut s = convert_spec(base_s, Dual2::from_f64);
-        s.liquid_buffers[1] = Dual2::variable(base_s.liquid_buffers[1], 0);
-        s.interbank_liabilities[0][2] = Dual2::variable(base_s.interbank_liabilities[0][2], 1);
-        s.illiquid_holdings[2][0] = Dual2::variable(base_s.illiquid_holdings[2][0], 2);
-        s.initial_prices[0] = Dual2::variable(base_s.initial_prices[0], 3);
-        s.impact_gamma[0] = Dual2::variable(base_s.impact_gamma[0], 4);
-        s.liquid_recovery_alpha[0] = Dual2::variable(base_s.liquid_recovery_alpha[0], 5);
-        s.illiquid_recovery_beta[0] = Dual2::variable(base_s.illiquid_recovery_beta[0], 6);
-        let c0 = base_s.ccp_waterfall.as_ref().unwrap();
-        let c = s.ccp_waterfall.as_mut().unwrap();
-        c.initial_margin[0] = Dual2::variable(c0.initial_margin[0], 7);
-        c.default_fund[0] = Dual2::variable(c0.default_fund[0], 8);
-        c.default_fund[1] = Dual2::variable(c0.default_fund[1], 9);
-        s
-    };
+    }
 
     // Evaluate Dual<10> and Dual2<10>.
-    let rep_d1 = try_solve_systemic_clearing_firesale(&seed_dual(&base), &cfg).unwrap();
-    let rep_d2 = try_solve_systemic_clearing_firesale(&seed_dual2(&base), &cfg).unwrap();
+    let rep_d1 =
+        try_solve_systemic_clearing_firesale(&seed_jet(&base, Dual::<10>::variable), &cfg).unwrap();
+    let rep_d2 =
+        try_solve_systemic_clearing_firesale(&seed_jet(&base, Dual2::<10>::variable), &cfg)
+            .unwrap();
 
     // Evaluate reverse-mode TapeVar<f64> (1st-order gradient).
     let (tape_loss_val, tape_grad) = {
@@ -1348,4 +1337,391 @@ fn test_5_parallel_stress_sweep_and_contract_validation() {
         try_solve_systemic_clearing_firesale(&bad_dual, &cfg),
         Err(SystemicClearingError::InvalidInput(_))
     ));
+}
+
+// ============================================================================
+// Test 6: Targeted Regressions (Zero-Floor ClippedLinear Least Equilibrium,
+// Active Zero-Boundary AD Kinks, & Stress-Sweep Validation/Error Determinism)
+// ============================================================================
+
+#[test]
+fn test_6_clipped_linear_zero_floor_least_equilibrium_and_zero_price_margin() {
+    let cfg = SystemicClearingConfig::default();
+
+    // 6a. Exact 3-bank ClippedLinear floor_frac = 0.0 counterexample:
+    // True equilibria are Greatest (theta^* = [0, 0, 0], S^* = [10.0]) and
+    // interior-price Least (theta_* = [1, 0, 0], S_* = [0.80] > 0).
+    let spec = SystemicClearingSpec {
+        liquid_buffers: vec![0.0, 100.0, 0.0],
+        illiquid_holdings: vec![vec![4.6], vec![0.0], vec![5.4]],
+        initial_prices: vec![10.0],
+        interbank_liabilities: vec![
+            vec![0.0, 0.0, 0.0],
+            vec![20.0, 0.0, 20.0],
+            vec![0.0, 0.0, 0.0],
+        ],
+        external_liabilities: vec![19.0, 0.0, 10.0],
+        liquid_recovery_alpha: vec![1.0; 3],
+        illiquid_recovery_beta: vec![1.0; 3],
+        liquidation_weights: Vec::new(),
+        leverage_caps: vec![Some(2.0), None, None],
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::ClippedLinear,
+        impact_gamma: vec![0.2],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+
+    let rep = try_solve_systemic_clearing_firesale(&spec, &cfg).unwrap();
+    assert!(rep.has_multiple_equilibria);
+    assert_eq!(
+        rep.greatest.regimes,
+        vec![
+            NodeRegime::SolventNoLiquidation,
+            NodeRegime::SolventNoLiquidation,
+            NodeRegime::SolventNoLiquidation,
+        ]
+    );
+    assert!((rep.greatest.clearing_prices[0] - 10.0).abs() < 1e-13);
+    assert_eq!(
+        rep.least.regimes,
+        vec![
+            NodeRegime::SolventFullLiquidation,
+            NodeRegime::SolventNoLiquidation,
+            NodeRegime::SolventNoLiquidation,
+        ]
+    );
+    assert!((rep.least.liquidation_fractions[0] - 1.0).abs() < 1e-13);
+    assert!(rep.least.liquidation_fractions[1].abs() < 1e-13);
+    assert!(rep.least.liquidation_fractions[2].abs() < 1e-13);
+    assert!((rep.least.clearing_prices[0] - 0.80).abs() < 1e-13);
+    assert!((rep.price_multiplicity_l1 - 9.20).abs() < 1e-12);
+    assert!((rep.liquidation_multiplicity_l1 - 1.0).abs() < 1e-12);
+    assert_flow_of_funds_conservation(&spec, &rep.greatest, 1e-12);
+    assert_flow_of_funds_conservation(&spec, &rep.least, 1e-12);
+
+    // 6b. Converged equilibrium at S_0^* = 0.0 with v_liq[0] == 0.0, v_liq_s0[0] > 0.0,
+    // and exact num_cash == 0.0 must flag liquidation_lower_bound via |num_max| / v_liq_s0[0].
+    let zero_price_kink = SystemicClearingSpec {
+        liquid_buffers: vec![20.0, 0.0],
+        illiquid_holdings: vec![vec![1.0, 5.0], vec![6.0, 0.0]],
+        initial_prices: vec![10.0, 10.0],
+        interbank_liabilities: vec![vec![0.0; 2]; 2],
+        external_liabilities: vec![20.0, 100.0],
+        liquid_recovery_alpha: vec![1.0, 1.0],
+        illiquid_recovery_beta: vec![1.0, 1.0],
+        liquidation_weights: vec![vec![1.0, 0.0], vec![1.0, 1.0]],
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::ClippedLinear,
+        impact_gamma: vec![0.2, 0.0],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+    let rep_z = try_solve_systemic_clearing_firesale(&zero_price_kink, &cfg).unwrap();
+    assert!(rep_z.greatest.clearing_prices[0].abs() < 1e-15);
+    assert!(rep_z.greatest.at_degenerate_regime_boundary);
+    assert!(rep_z.greatest.min_regime_margin < 1e-12);
+
+    let mut zero_price_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&zero_price_kink, Dual::from_f64);
+    zero_price_d1.liquid_buffers[0] = Dual::variable(20.0, 0);
+    let err_z = try_solve_systemic_clearing_firesale(&zero_price_d1, &cfg).unwrap_err();
+    assert!(
+        matches!(
+            err_z,
+            SystemicClearingError::DegenerateRegimeBoundary {
+                kind: "liquidation_lower_bound",
+                index: 0,
+                ..
+            }
+        ),
+        "expected liquidation_lower_bound kink at S=0, got {err_z:?}"
+    );
+}
+
+#[test]
+fn test_7_active_zero_boundary_ad_kinks_and_tape_hygiene() {
+    let cfg = SystemicClearingConfig::default();
+
+    // 7a. ccp_buffer_exhaustion at tau_1 == e_1 == 0 with active DF_1 (rho_df = 0.5 > 0).
+    let mut ccp_zero_spec = base_eisenberg_noe_spec(
+        vec![0.0, 0.0, 100.0],
+        vec![
+            vec![0.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0],
+            vec![0.0, 20.0, 0.0],
+        ],
+        vec![50.0, 50.0, 0.0],
+    );
+    ccp_zero_spec.ccp_waterfall = Some(CcpWaterfallSpec {
+        member_default_loss: vec![30.0, 0.0, 0.0],
+        initial_margin: vec![10.0, 0.0, 0.0],
+        default_fund: vec![0.0, 0.0, 40.0],
+        vmgh_eligible_gains: Vec::new(),
+        vmgh_haircut_cap: 0.0,
+        skin_in_the_game: 0.0,
+        assessment_caps: Vec::new(),
+        vmgh_placement: VmghPlacement::AfterDefaulterIm,
+    });
+
+    // Active DF_1 at 0.0 with e_1 == 0.0 must be rejected as ccp_buffer_exhaustion.
+    let mut ccp_zero_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&ccp_zero_spec, Dual::from_f64);
+    ccp_zero_d1.ccp_waterfall.as_mut().unwrap().default_fund[1] = Dual::variable(0.0, 0);
+    let err_ccp = try_solve_systemic_clearing_firesale(&ccp_zero_d1, &cfg).unwrap_err();
+    assert!(
+        matches!(
+            err_ccp,
+            SystemicClearingError::DegenerateRegimeBoundary {
+                kind: "ccp_buffer_exhaustion",
+                index: 1,
+                ..
+            }
+        ),
+        "expected ccp_buffer_exhaustion on active tau_1 == e_1 == 0, got {err_ccp:?}"
+    );
+
+    // Inert DF_1 == 0.0 (only e_1 seeded) keeps tau_1 === 0 and differentiates smoothly.
+    let mut ccp_inert_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&ccp_zero_spec, Dual::from_f64);
+    ccp_inert_d1.liquid_buffers[1] = Dual::variable(0.0, 0);
+    let ok_inert = try_solve_systemic_clearing_firesale(&ccp_inert_d1, &cfg).unwrap();
+    assert!((ok_inert.greatest.payments[1].d[0] - 1.0).abs() < 1e-12);
+
+    // TapeVar active DF_1 rejects with zero tape leak; TapeVar active IM_0 with inert DF_1 == 0 succeeds!
+    {
+        let _guard = TapeScope::guard();
+        let (x_df1, x_im0) = TapeScope::with_active(|t| {
+            let a = t.input(0.0);
+            let b = t.input(10.0);
+            t.set_mark();
+            (a, b)
+        });
+        let (len_before, mark_before) = TapeScope::with_active(|t| (t.len(), t.mark()));
+
+        let mut tape_kink: SystemicClearingSpec<TapeVar<f64>> =
+            convert_spec(&ccp_zero_spec, TapeVar::from_f64);
+        tape_kink.ccp_waterfall.as_mut().unwrap().default_fund[1] = x_df1;
+        let err_tape = try_solve_systemic_clearing_firesale(&tape_kink, &cfg).unwrap_err();
+        assert!(matches!(
+            err_tape,
+            SystemicClearingError::DegenerateRegimeBoundary {
+                kind: "ccp_buffer_exhaustion",
+                index: 1,
+                ..
+            }
+        ));
+        let (len_after, mark_after) = TapeScope::with_active(|t| (t.len(), t.mark()));
+        assert_eq!(len_after, len_before);
+        assert_eq!(mark_after, mark_before);
+
+        let mut tape_ok: SystemicClearingSpec<TapeVar<f64>> =
+            convert_spec(&ccp_zero_spec, TapeVar::from_f64);
+        tape_ok.ccp_waterfall.as_mut().unwrap().initial_margin[0] = x_im0;
+        let rep_ok = try_solve_systemic_clearing_firesale(&tape_ok, &cfg).unwrap();
+        let adj = TapeScope::gradient_from(rep_ok.greatest.ccp_waterfall_drain);
+        assert!((adj.gradient(x_im0) + 1.0).abs() < 1e-12);
+    }
+
+    // 7b. solvency_threshold at bar_p_eff == equity == 0 with active external or interbank liability.
+    let zero_node_spec =
+        base_eisenberg_noe_spec(vec![0.0, 10.0], vec![vec![0.0; 2]; 2], vec![0.0, 5.0]);
+    // Inert zero-balance node succeeds under try_compute_differential_debtrank!
+    let dr_zero = try_compute_differential_debtrank(
+        &zero_node_spec,
+        ClearingEquilibriumBranch::Greatest,
+        &cfg,
+    )
+    .unwrap();
+    assert!(dr_zero.d_systemic_loss_d_buffer[0].abs() < 1e-13);
+
+    let mut zero_ext_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&zero_node_spec, Dual::from_f64);
+    zero_ext_d1.external_liabilities[0] = Dual::variable(0.0, 0);
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&zero_ext_d1, &cfg),
+        Err(SystemicClearingError::DegenerateRegimeBoundary {
+            kind: "solvency_threshold",
+            index: 0,
+            ..
+        })
+    ));
+
+    let mut zero_ib_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&zero_node_spec, Dual::from_f64);
+    zero_ib_d1.interbank_liabilities[0][1] = Dual::variable(0.0, 0);
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&zero_ib_d1, &cfg),
+        Err(SystemicClearingError::DegenerateRegimeBoundary {
+            kind: "solvency_threshold",
+            index: 0,
+            ..
+        })
+    ));
+
+    // 7c. Zero liquidatable slice (v_liq_s0 == 0) with active X or w_liq and num_max >= -kink_tol.
+    let zero_x_lev_spec = SystemicClearingSpec {
+        liquid_buffers: vec![0.0, 100.0],
+        illiquid_holdings: vec![vec![0.0], vec![0.0]],
+        initial_prices: vec![10.0],
+        interbank_liabilities: vec![vec![0.0, 0.0], vec![20.0, 0.0]],
+        external_liabilities: vec![10.0, 0.0],
+        liquid_recovery_alpha: vec![1.0, 1.0],
+        illiquid_recovery_beta: vec![1.0, 1.0],
+        liquidation_weights: Vec::new(),
+        leverage_caps: vec![Some(1.5), None],
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: vec![0.05],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+    let mut zero_x_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&zero_x_lev_spec, Dual::from_f64);
+    zero_x_d1.illiquid_holdings[0][0] = Dual::variable(0.0, 0);
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&zero_x_d1, &cfg),
+        Err(SystemicClearingError::DegenerateRegimeBoundary {
+            kind: "liquidation_lower_bound",
+            index: 0,
+            ..
+        })
+    ));
+
+    // Active w_liq at 0.0 with positive cash shortfall covered by non-liquidatable X > 0.
+    let zero_w_spec = SystemicClearingSpec {
+        liquid_buffers: vec![0.0],
+        illiquid_holdings: vec![vec![2.0]],
+        initial_prices: vec![10.0],
+        interbank_liabilities: vec![vec![0.0]],
+        external_liabilities: vec![10.0],
+        liquid_recovery_alpha: vec![1.0],
+        illiquid_recovery_beta: vec![1.0],
+        liquidation_weights: vec![vec![0.0]],
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: vec![0.05],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+    let mut zero_w_d1: SystemicClearingSpec<Dual<1>> = convert_spec(&zero_w_spec, Dual::from_f64);
+    zero_w_d1.liquidation_weights[0][0] = Dual::variable(0.0, 0);
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&zero_w_d1, &cfg),
+        Err(SystemicClearingError::DegenerateRegimeBoundary {
+            kind: "liquidation_lower_bound",
+            index: 0,
+            ..
+        })
+    ));
+
+    // Negative control: strictly cash-rich bank (num_max = -40 << 0) with active X = 0 stays smooth.
+    let cash_rich_zero_x = SystemicClearingSpec {
+        liquid_buffers: vec![50.0],
+        illiquid_holdings: vec![vec![0.0]],
+        initial_prices: vec![10.0],
+        interbank_liabilities: vec![vec![0.0]],
+        external_liabilities: vec![10.0],
+        liquid_recovery_alpha: vec![1.0],
+        illiquid_recovery_beta: vec![1.0],
+        liquidation_weights: Vec::new(),
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: vec![0.05],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+    let mut cash_rich_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&cash_rich_zero_x, Dual::from_f64);
+    cash_rich_d1.illiquid_holdings[0][0] = Dual::variable(0.0, 0);
+    let rep_rich = try_solve_systemic_clearing_firesale(&cash_rich_d1, &cfg).unwrap();
+    assert!(rep_rich.greatest.liquidation_fractions[0].d[0].abs() < 1e-13);
+    assert!((rep_rich.greatest.equities[0].d[0] - 10.0).abs() < 1e-12);
+}
+
+#[test]
+fn test_8_stress_sweep_multiplier_validation_and_deterministic_rayon_errors() {
+    let cfg = SystemicClearingConfig::default();
+
+    // 8a. Negative impact_gamma_multiplier must be rejected even when base impact_gamma == 0.0!
+    let zero_gamma_base = SystemicClearingSpec {
+        liquid_buffers: vec![20.0],
+        illiquid_holdings: vec![vec![1.0]],
+        initial_prices: vec![10.0],
+        interbank_liabilities: vec![vec![0.0]],
+        external_liabilities: vec![10.0],
+        liquid_recovery_alpha: vec![1.0],
+        illiquid_recovery_beta: vec![1.0],
+        liquidation_weights: Vec::new(),
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: vec![0.0],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+    let neg_gamma_sc = vec![SystemicStressScenario {
+        impact_gamma_multipliers: vec![-1.0],
+        ..Default::default()
+    }];
+    assert!(matches!(
+        try_run_systemic_stress_sweep(&zero_gamma_base, &neg_gamma_sc, &cfg, false),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+    let non_pos_price_sc = vec![SystemicStressScenario {
+        initial_price_multipliers: vec![0.0],
+        ..Default::default()
+    }];
+    assert!(matches!(
+        try_run_systemic_stress_sweep(&zero_gamma_base, &non_pos_price_sc, &cfg, false),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+    let nan_gamma_sc = vec![SystemicStressScenario {
+        impact_gamma_multipliers: vec![f64::NAN],
+        ..Default::default()
+    }];
+    assert!(matches!(
+        try_run_systemic_stress_sweep(&zero_gamma_base, &nan_gamma_sc, &cfg, false),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+
+    // 8b. Deterministic lowest-index error reporting under parallel rayon execution:
+    // Scenario 10 hits DegenerateRegimeBoundary (solvency_threshold, index=0) after solving,
+    // while Scenarios 11..64 fail immediately with InvalidInput (negative buffer, clamp=false).
+    let base = base_eisenberg_noe_spec(vec![60.0], vec![vec![0.0]], vec![50.0]);
+    let smooth_cfg = SystemicClearingConfig {
+        require_smooth_regime: true,
+        ..cfg
+    };
+    let mut scenarios = Vec::with_capacity(64);
+    for idx in 0..64 {
+        let shock = if idx < 10 {
+            -1.0 // e = 59 > 50, smooth
+        } else if idx == 10 {
+            -10.0 // e = 50 == l_ext => solvency_threshold kink!
+        } else {
+            -100.0 // e = -40 < 0 => InvalidInput!
+        };
+        scenarios.push(SystemicStressScenario {
+            buffer_shocks: vec![shock],
+            ..Default::default()
+        });
+    }
+    for _ in 0..20 {
+        let err = try_run_systemic_stress_sweep(&base, &scenarios, &smooth_cfg, false).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SystemicClearingError::DegenerateRegimeBoundary {
+                    kind: "solvency_threshold",
+                    index: 0,
+                    ..
+                }
+            ),
+            "expected deterministic lowest-index error from scenario 10, got {err:?}"
+        );
+    }
 }

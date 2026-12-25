@@ -572,4 +572,514 @@ fn qrh_matrix_riccati_rejects_moment_explosion_and_overflowing_rough_lift() {
         res.is_err(),
         "expected Err past Riccati moment explosion, got {res:?}"
     );
+
+    // 3. Mutating pub fields into an invalid state returns Err / NaN without OOB panics.
+    let mut bad_model = model;
+    bad_model.weights.clear();
+    assert!(
+        bad_model
+            .try_ln_char_func(ql_models::Complex::new(0.5, 0.0), 0.5)
+            .is_err()
+    );
+    assert!(bad_model.factor_gaussian_moments(0.5).is_err());
+    assert!(bad_model.vix2_quadratic_coefficients(30.0 / 365.0).is_err());
+    use ql_models::ComplexUnitLogCharFunc;
+    assert!(bad_model.primal_log_return_cumulants_8(0.5)[0].is_nan());
+    assert!(
+        bad_model
+            .primal_ln_char_func_unit_forward(ql_models::Complex::new(0.0, 0.0), 0.0)
+            .re
+            .is_nan()
+    );
+    bad_model.a = 0.0;
+    assert!(bad_model.gaussian_total_variance(0.5).is_none());
+    let mut out_a = Vec::new();
+    bad_model.fill_certified_cos_a_coeffs(0.5, 0.5, -1.0, 4, &mut out_a);
+    assert_eq!(out_a.len(), 4);
+    assert!(out_a.iter().all(|v| v.is_nan()));
+}
+
+#[test]
+fn qrh_matrix_riccati_adjoint_primal_lu_and_cumulants_all_ad_parity() {
+    use ql_models::ComplexUnitLogCharFunc;
+
+    // Test 1F, 2F, 3F, 4F rough lift, and 9F (dynamic fallback) across all AD modes.
+    let specs = [
+        QrhMatrixRiccatiSpec {
+            a: 0.42,
+            b: 0.08,
+            c: 0.014,
+            lambda: 1.1,
+            theta0: 0.02,
+            eta: 0.55,
+            rho: -0.82,
+            factor_weights: vec![1.0],
+            factor_mean_reversions: vec![1.8],
+            initial_factors: vec![0.03],
+        },
+        QrhMatrixRiccatiSpec {
+            a: 0.45,
+            b: -0.08,
+            c: 0.015,
+            lambda: 1.2,
+            theta0: 0.01,
+            eta: 0.45,
+            rho: -0.85,
+            factor_weights: vec![0.55, 0.45],
+            factor_mean_reversions: vec![0.5, 6.0],
+            initial_factors: vec![0.02, -0.01],
+        },
+        QrhMatrixRiccatiSpec::with_rough_lift(
+            0.38, 0.06, 0.012, 1.15, 0.012, 0.48, -0.80, 0.14, 3, 3.0,
+        )
+        .unwrap(),
+        QrhMatrixRiccatiSpec::with_rough_lift(
+            0.40, 0.09, 0.01, 1.3, 0.015, 0.50, -0.78, 0.12, 4, 3.5,
+        )
+        .unwrap(),
+        QrhMatrixRiccatiSpec::with_rough_lift(
+            0.35, 0.07, 0.012, 1.1, 0.01, 0.42, -0.72, 0.15, 9, 2.2,
+        )
+        .unwrap(),
+    ];
+
+    let z_re0 = 3.25_f64;
+    let z_im0 = -0.35_f64;
+    let t0 = 0.35_f64;
+    let h = 1e-5_f64;
+
+    for (idx, base) in specs.iter().enumerate() {
+        let eval_f64 = |x: [f64; 12]| -> Complex<f64> {
+            let mut sp = base.clone();
+            sp.a = x[0];
+            sp.b = x[1];
+            sp.c = x[2];
+            sp.lambda = x[3];
+            sp.theta0 = x[4];
+            sp.eta = x[5];
+            sp.rho = x[6];
+            sp.factor_weights[0] = x[9];
+            sp.factor_mean_reversions[0] = x[10];
+            sp.initial_factors[0] = x[11];
+            let m = QrhMatrixRiccatiModel::try_new(&sp).unwrap();
+            m.try_ln_char_func(Complex::new(x[7], z_im0), x[8]).unwrap()
+        };
+        let x0 = [
+            base.a,
+            base.b,
+            base.c,
+            base.lambda,
+            base.theta0,
+            base.eta,
+            base.rho,
+            z_re0,
+            t0,
+            base.factor_weights[0],
+            base.factor_mean_reversions[0],
+            base.initial_factors[0],
+        ];
+        let v0 = eval_f64(x0);
+
+        // Dual<12> exercises the holomorphic reverse-mode adjoint path across all 12 inputs.
+        let make_dual = |sp_in: &QrhMatrixRiccatiSpec<f64>| {
+            let mut weights: Vec<Dual<12>> = sp_in
+                .factor_weights
+                .iter()
+                .copied()
+                .map(Dual::from_value)
+                .collect();
+            let mut gammas: Vec<Dual<12>> = sp_in
+                .factor_mean_reversions
+                .iter()
+                .copied()
+                .map(Dual::from_value)
+                .collect();
+            let mut init: Vec<Dual<12>> = sp_in
+                .initial_factors
+                .iter()
+                .copied()
+                .map(Dual::from_value)
+                .collect();
+            weights[0] = Dual::variable(sp_in.factor_weights[0], 9);
+            gammas[0] = Dual::variable(sp_in.factor_mean_reversions[0], 10);
+            init[0] = Dual::variable(sp_in.initial_factors[0], 11);
+            QrhMatrixRiccatiModel::try_new(&QrhMatrixRiccatiSpec {
+                a: Dual::variable(sp_in.a, 0),
+                b: Dual::variable(sp_in.b, 1),
+                c: Dual::variable(sp_in.c, 2),
+                lambda: Dual::variable(sp_in.lambda, 3),
+                theta0: Dual::variable(sp_in.theta0, 4),
+                eta: Dual::variable(sp_in.eta, 5),
+                rho: Dual::variable(sp_in.rho, 6),
+                factor_weights: weights,
+                factor_mean_reversions: gammas,
+                initial_factors: init,
+            })
+            .unwrap()
+        };
+        let m_d1 = make_dual(base);
+        let out_d1 = m_d1
+            .try_ln_char_func(
+                Complex::new(Dual::variable(z_re0, 7), Dual::from_value(z_im0)),
+                Dual::variable(t0, 8),
+            )
+            .unwrap();
+        assert!((out_d1.re.val - v0.re).abs() < 1e-13);
+        assert!((out_d1.im.val - v0.im).abs() < 1e-13);
+
+        for lane in 0..12 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[lane] += h;
+            xm[lane] -= h;
+            let fp = eval_f64(xp);
+            let fm = eval_f64(xm);
+            let fd_re = (fp.re - fm.re) / (2.0 * h);
+            let fd_im = (fp.im - fm.im) / (2.0 * h);
+            assert!(
+                (out_d1.re.d[lane] - fd_re).abs() < 1e-7 * (1.0 + fd_re.abs()),
+                "spec {idx} lane {lane} re: ad={} fd={fd_re}",
+                out_d1.re.d[lane]
+            );
+            assert!(
+                (out_d1.im.d[lane] - fd_im).abs() < 1e-7 * (1.0 + fd_im.abs()),
+                "spec {idx} lane {lane} im: ad={} fd={fd_im}",
+                out_d1.im.d[lane]
+            );
+        }
+
+        // Dual2<3> exercises the primal-LU + 2nd-order nilpotent lift path on (a, eta, z_re).
+        let m_d2 = QrhMatrixRiccatiModel::try_new(&QrhMatrixRiccatiSpec {
+            a: Dual2::<3>::variable(base.a, 0),
+            b: Dual2::from_value(base.b),
+            c: Dual2::from_value(base.c),
+            lambda: Dual2::from_value(base.lambda),
+            theta0: Dual2::from_value(base.theta0),
+            eta: Dual2::variable(base.eta, 1),
+            rho: Dual2::from_value(base.rho),
+            factor_weights: base
+                .factor_weights
+                .iter()
+                .copied()
+                .map(Dual2::from_value)
+                .collect(),
+            factor_mean_reversions: base
+                .factor_mean_reversions
+                .iter()
+                .copied()
+                .map(Dual2::from_value)
+                .collect(),
+            initial_factors: base
+                .initial_factors
+                .iter()
+                .copied()
+                .map(Dual2::from_value)
+                .collect(),
+        })
+        .unwrap();
+        let out_d2 = m_d2
+            .try_ln_char_func(
+                Complex::new(Dual2::variable(z_re0, 2), Dual2::from_value(z_im0)),
+                Dual2::from_value(t0),
+            )
+            .unwrap();
+        // Dual vs Dual2 first-order parity to machine precision.
+        assert!((out_d2.re.d1[0] - out_d1.re.d[0]).abs() < 1e-12);
+        assert!((out_d2.re.d1[1] - out_d1.re.d[5]).abs() < 1e-12);
+        assert!((out_d2.re.d1[2] - out_d1.re.d[7]).abs() < 1e-12);
+        assert!((out_d2.im.d1[0] - out_d1.im.d[0]).abs() < 1e-12);
+        assert!((out_d2.im.d1[1] - out_d1.im.d[5]).abs() < 1e-12);
+        assert!((out_d2.im.d1[2] - out_d1.im.d[7]).abs() < 1e-12);
+
+        // Dual2 mixed and diagonal 2nd partials vs central FD.
+        let hs = 2e-4;
+        let map_idx = [0usize, 5usize, 7usize];
+        for i in 0..3 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[map_idx[i]] += hs;
+            xm[map_idx[i]] -= hs;
+            let fp = eval_f64(xp);
+            let fm = eval_f64(xm);
+            let fd_ii_re = (fp.re - 2.0 * v0.re + fm.re) / (hs * hs);
+            let fd_ii_im = (fp.im - 2.0 * v0.im + fm.im) / (hs * hs);
+            assert!(
+                (out_d2.re.d2[i][i] - fd_ii_re).abs() < 5e-5 * (1.0 + fd_ii_re.abs()),
+                "spec {idx} d2[{i}][{i}] re: ad={} fd={fd_ii_re}",
+                out_d2.re.d2[i][i]
+            );
+            assert!(
+                (out_d2.im.d2[i][i] - fd_ii_im).abs() < 5e-5 * (1.0 + fd_ii_im.abs()),
+                "spec {idx} d2[{i}][{i}] im: ad={} fd={fd_ii_im}",
+                out_d2.im.d2[i][i]
+            );
+            for j in (i + 1)..3 {
+                let (mut xpp, mut xpm, mut xmp, mut xmm) = (x0, x0, x0, x0);
+                xpp[map_idx[i]] += hs;
+                xpp[map_idx[j]] += hs;
+                xpm[map_idx[i]] += hs;
+                xpm[map_idx[j]] -= hs;
+                xmp[map_idx[i]] -= hs;
+                xmp[map_idx[j]] += hs;
+                xmm[map_idx[i]] -= hs;
+                xmm[map_idx[j]] -= hs;
+                let (fpp, fpm, fmp, fmm) =
+                    (eval_f64(xpp), eval_f64(xpm), eval_f64(xmp), eval_f64(xmm));
+                let fd_ij_re = (fpp.re - fpm.re - fmp.re + fmm.re) / (4.0 * hs * hs);
+                let fd_ij_im = (fpp.im - fpm.im - fmp.im + fmm.im) / (4.0 * hs * hs);
+                assert!(
+                    (out_d2.re.d2[i][j] - fd_ij_re).abs() < 5e-5 * (1.0 + fd_ij_re.abs()),
+                    "spec {idx} d2[{i}][{j}] re: ad={} fd={fd_ij_re}",
+                    out_d2.re.d2[i][j]
+                );
+                assert!(
+                    (out_d2.im.d2[i][j] - fd_ij_im).abs() < 5e-5 * (1.0 + fd_ij_im.abs()),
+                    "spec {idx} d2[{i}][{j}] im: ad={} fd={fd_ij_im}",
+                    out_d2.im.d2[i][j]
+                );
+            }
+        }
+
+        // Primal vs AD cumulants parity + exact degree-by-degree forward-substitution check.
+        let m_f64 = QrhMatrixRiccatiModel::try_new(base).unwrap();
+        let c_f64 = m_f64.log_return_cumulants_8(t0);
+        let c_primal = m_d1.primal_log_return_cumulants_8(t0);
+        let c_d1 = m_d1.log_return_cumulants_8(Dual::from_value(t0));
+        for k in 0..8 {
+            assert!((c_f64[k] - c_primal[k]).abs() < 1e-14);
+            assert!((c_f64[k] - c_d1[k].val).abs() < 1e-14);
+        }
+    }
+
+    // TapeVar reverse-AD parity on try_price_qrh_matrix_riccati_spx (matches Dual<2> to < 1e-11).
+    let base2 = &specs[1];
+    let sp_d2 = QrhMatrixRiccatiSpec {
+        a: Dual::<2>::variable(base2.a, 0),
+        b: Dual::from_value(base2.b),
+        c: Dual::from_value(base2.c),
+        lambda: Dual::from_value(base2.lambda),
+        theta0: Dual::from_value(base2.theta0),
+        eta: Dual::variable(base2.eta, 1),
+        rho: Dual::from_value(base2.rho),
+        factor_weights: base2
+            .factor_weights
+            .iter()
+            .copied()
+            .map(Dual::from_value)
+            .collect(),
+        factor_mean_reversions: base2
+            .factor_mean_reversions
+            .iter()
+            .copied()
+            .map(Dual::from_value)
+            .collect(),
+        initial_factors: base2
+            .initial_factors
+            .iter()
+            .copied()
+            .map(Dual::from_value)
+            .collect(),
+    };
+    let spx_d2 = try_price_qrh_matrix_riccati_spx(
+        &sp_d2,
+        Dual::from_value(100.0),
+        &[Dual::from_value(95.0), Dual::from_value(100.0)],
+        Dual::from_value(0.02),
+        Dual::from_value(0.01),
+        Dual::from_value(0.25),
+        true,
+        None,
+    )
+    .unwrap();
+
+    let guard = TapeScope::guard_with_capacity(262_144);
+    let a_tv = TapeScope::with_active(|t| t.input(base2.a));
+    let eta_tv = TapeScope::with_active(|t| t.input(base2.eta));
+    let sp_tv = QrhMatrixRiccatiSpec {
+        a: a_tv,
+        b: TapeVar::from_f64(base2.b),
+        c: TapeVar::from_f64(base2.c),
+        lambda: TapeVar::from_f64(base2.lambda),
+        theta0: TapeVar::from_f64(base2.theta0),
+        eta: eta_tv,
+        rho: TapeVar::from_f64(base2.rho),
+        factor_weights: base2
+            .factor_weights
+            .iter()
+            .copied()
+            .map(TapeVar::from_f64)
+            .collect(),
+        factor_mean_reversions: base2
+            .factor_mean_reversions
+            .iter()
+            .copied()
+            .map(TapeVar::from_f64)
+            .collect(),
+        initial_factors: base2
+            .initial_factors
+            .iter()
+            .copied()
+            .map(TapeVar::from_f64)
+            .collect(),
+    };
+    let spx_tv = try_price_qrh_matrix_riccati_spx(
+        &sp_tv,
+        TapeVar::from_f64(100.0),
+        &[TapeVar::from_f64(95.0), TapeVar::from_f64(100.0)],
+        TapeVar::from_f64(0.02),
+        TapeVar::from_f64(0.01),
+        TapeVar::from_f64(0.25),
+        true,
+        None,
+    )
+    .unwrap();
+    for s_idx in 0..2 {
+        let g = TapeScope::gradient_from(spx_tv.option_prices[s_idx]);
+        assert!(
+            (spx_tv.option_prices[s_idx].val() - spx_d2.option_prices[s_idx].val).abs() < 1e-13
+        );
+        assert!((g.gradient(a_tv) - spx_d2.option_prices[s_idx].d[0]).abs() < 1e-11);
+        assert!((g.gradient(eta_tv) - spx_d2.option_prices[s_idx].d[1]).abs() < 1e-11);
+    }
+    drop(guard.stop());
+
+    // All-11-parameter active fill_certified_cos_a_coeffs parity (including expiry & factors)
+    // plus Dual2 fallback parity on try_price_qrh_matrix_riccati_spx.
+    let eval_spx_f64 = |x: [f64; 11]| -> [f64; 2] {
+        let sp = QrhMatrixRiccatiSpec {
+            a: x[0],
+            b: x[1],
+            c: x[2],
+            lambda: x[3],
+            theta0: x[4],
+            eta: x[5],
+            rho: x[6],
+            factor_weights: vec![x[8], base2.factor_weights[1]],
+            factor_mean_reversions: vec![x[9], base2.factor_mean_reversions[1]],
+            initial_factors: vec![x[10], base2.initial_factors[1]],
+        };
+        let r = try_price_qrh_matrix_riccati_spx(
+            &sp,
+            100.0,
+            &[95.0, 100.0],
+            0.02,
+            0.01,
+            x[7],
+            true,
+            None,
+        )
+        .unwrap();
+        [r.option_prices[0], r.option_prices[1]]
+    };
+    let x11 = [
+        base2.a,
+        base2.b,
+        base2.c,
+        base2.lambda,
+        base2.theta0,
+        base2.eta,
+        base2.rho,
+        0.25,
+        base2.factor_weights[0],
+        base2.factor_mean_reversions[0],
+        base2.initial_factors[0],
+    ];
+    let sp11 = QrhMatrixRiccatiSpec {
+        a: Dual::<11>::variable(x11[0], 0),
+        b: Dual::variable(x11[1], 1),
+        c: Dual::variable(x11[2], 2),
+        lambda: Dual::variable(x11[3], 3),
+        theta0: Dual::variable(x11[4], 4),
+        eta: Dual::variable(x11[5], 5),
+        rho: Dual::variable(x11[6], 6),
+        factor_weights: vec![
+            Dual::variable(x11[8], 8),
+            Dual::from_value(base2.factor_weights[1]),
+        ],
+        factor_mean_reversions: vec![
+            Dual::variable(x11[9], 9),
+            Dual::from_value(base2.factor_mean_reversions[1]),
+        ],
+        initial_factors: vec![
+            Dual::variable(x11[10], 10),
+            Dual::from_value(base2.initial_factors[1]),
+        ],
+    };
+    let r11 = try_price_qrh_matrix_riccati_spx(
+        &sp11,
+        Dual::from_value(100.0),
+        &[Dual::from_value(95.0), Dual::from_value(100.0)],
+        Dual::from_value(0.02),
+        Dual::from_value(0.01),
+        Dual::variable(x11[7], 7),
+        true,
+        None,
+    )
+    .unwrap();
+    let p11_0 = eval_spx_f64(x11);
+    for s_idx in 0..2 {
+        assert!((r11.option_prices[s_idx].val - p11_0[s_idx]).abs() < 1e-12);
+    }
+    let h_spx = 1e-5;
+    for lane in 0..11 {
+        let mut xp = x11;
+        let mut xm = x11;
+        xp[lane] += h_spx;
+        xm[lane] -= h_spx;
+        let pp = eval_spx_f64(xp);
+        let pm = eval_spx_f64(xm);
+        for s_idx in 0..2 {
+            let fd = (pp[s_idx] - pm[s_idx]) / (2.0 * h_spx);
+            let ad = r11.option_prices[s_idx].d[lane];
+            assert!(
+                (ad - fd).abs() < 5e-5 * (1.0 + fd.abs()),
+                "SPX 11-param lane {lane} strike {s_idx}: ad={ad} fd={fd}"
+            );
+        }
+    }
+
+    // Dual2 fallback path on try_price_qrh_matrix_riccati_spx matches Dual<11> 1st derivatives.
+    let sp_dual2 = QrhMatrixRiccatiSpec {
+        a: Dual2::<2>::variable(x11[0], 0),
+        b: Dual2::from_value(x11[1]),
+        c: Dual2::from_value(x11[2]),
+        lambda: Dual2::from_value(x11[3]),
+        theta0: Dual2::from_value(x11[4]),
+        eta: Dual2::variable(x11[5], 1),
+        rho: Dual2::from_value(x11[6]),
+        factor_weights: base2
+            .factor_weights
+            .iter()
+            .copied()
+            .map(Dual2::from_value)
+            .collect(),
+        factor_mean_reversions: base2
+            .factor_mean_reversions
+            .iter()
+            .copied()
+            .map(Dual2::from_value)
+            .collect(),
+        initial_factors: base2
+            .initial_factors
+            .iter()
+            .copied()
+            .map(Dual2::from_value)
+            .collect(),
+    };
+    let r_dual2 = try_price_qrh_matrix_riccati_spx(
+        &sp_dual2,
+        Dual2::from_value(100.0),
+        &[Dual2::from_value(95.0), Dual2::from_value(100.0)],
+        Dual2::from_value(0.02),
+        Dual2::from_value(0.01),
+        Dual2::from_value(x11[7]),
+        true,
+        None,
+    )
+    .unwrap();
+    for s_idx in 0..2 {
+        assert!((r_dual2.option_prices[s_idx].val - r11.option_prices[s_idx].val).abs() < 1e-12);
+        assert!((r_dual2.option_prices[s_idx].d1[0] - r11.option_prices[s_idx].d[0]).abs() < 1e-10);
+        assert!((r_dual2.option_prices[s_idx].d1[1] - r11.option_prices[s_idx].d[5]).abs() < 1e-10);
+    }
 }
