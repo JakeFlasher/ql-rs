@@ -1,0 +1,670 @@
+//! Hierarchical Brownian-Bridge Multi-Level Quasi-Monte Carlo (`MLQMC`) Engine.
+//!
+//! Implements Giles & Waterhouse (2009), Giles & Szpruch (2014), and
+//! Kuo–Schwab–Sloan (2015) multilevel randomized quasi-Monte Carlo pricing and
+//! automatic differentiation:
+//!
+//! 1. **Dyadic Hierarchical Sobol Coordinate Tree ([`HierarchicalSobolTree`])**:
+//!    On $M_\ell = M_0 2^\ell$ uniform steps across $d$ independent Brownian
+//!    factors ($D_\ell = d M_\ell \le 21{,}200$), coordinates $[0, d M_0)$ build
+//!    the level-0 coarse bridge and each refinement $k = 1 \dots \ell$ maps
+//!    coordinates $[d M_{k-1}, d M_k)$ to orthogonal conditional midpoints
+//!    $\Delta W_{2j}^{(k)} = \frac{1}{2}\Delta W_j^{(k-1)} + \sqrt{\Delta t_k / 2}\,Z_{k,j}$,
+//!    $\Delta W_{2j+1}^{(k)} = \frac{1}{2}\Delta W_j^{(k-1)} - \sqrt{\Delta t_k / 2}\,Z_{k,j}$.
+//!    Coarse increments at level $\ell$ occupy the exact prefix coordinates
+//!    $[0, d M_{\ell-1})$ of level $\ell - 1$ for machine-exact telescoping and
+//!    $O(1)$ effective dimension.
+//! 2. **Coupled SDE Steppers**:
+//!    - Multi-asset correlated GBM & smooth local-volatility baskets ($d \ge 1$)
+//!      with Giles–Szpruch antithetic fine-pair Milstein coupling
+//!      $\frac{1}{2}(P_\ell^{(+)} + P_\ell^{(-)}) - P_{\ell-1}$.
+//!    - Coupled smooth-$C^2$ Andersen-QE Heston with quintic blending across
+//!      $\psi \in [1.2, 1.8]$, cancellation-free right-tail `norm_cdf(-z_v)`,
+//!      and Simpson/trapezoidal integrated-variance log-spot coupling that
+//!      preserves strict variance non-negativity in Feller-violating regimes.
+//! 3. **Multi-Asset Conditional Pre-Integration (Koksma–Hlawka Smoothing)**:
+//!    Analytically integrates the principal conditional Gaussian direction on
+//!    terminal steps (multi-asset baskets, Margrabe exchange, arithmetic Asians,
+//!    basket/worst-of digitals, Romano–Touzi Heston) and intra-step
+//!    Brownian-bridge survival probabilities for 1D and 2-asset continuous
+//!    knock-out barriers.
+//! 4. **$R$-Replicate Owen-Scrambled Variance & Giles–Waterhouse Allocator**:
+//!    Estimates unbiased RQMC level variance across $R \ge 8$ independent
+//!    Owen-scrambled digital-net replicates of size $N_\ell = 2^{m_\ell}$ and
+//!    greedily doubles $N_{\ell^*} \leftarrow 2 N_{\ell^*}$ on
+//!    $\arg\max_\ell (\hat V_\ell^{\mathrm{RQMC}} / C_\ell(N_\ell))$.
+//! 5. **Generic `<T: Real>` AD & 8-Lane SIMD AAD**:
+//!    Supports `f64`, `Dual`, `Dual2`, and `TapeVar` on fixed or pilot-frozen
+//!    allocations with [`ql_ad::TapeScope::rollback_on_err`], plus prefix-checkpointed
+//!    8-lane `ArenaTape<F64x8>` ([`ql_ad::TapeVar8`], [`ql_ad::SimdTapeScope`],
+//!    [`ql_ad::SimdAdjointAccumulator`]) streaming 8 QMC points per chunk.
+
+pub mod allocator;
+pub mod bridge;
+pub mod gbm_local_vol;
+pub mod heston_qe;
+pub mod simd_aad;
+
+pub use allocator::{
+    MlqmcLevelEvaluator, MlqmcVarianceRatePoint, MlqmcVarianceRateReport, adaptive_mlqmc,
+    adaptive_mlqmc_with_cost, estimate_rqmc_variance_rate,
+};
+pub use bridge::{
+    HierarchicalBrownianIncrements, HierarchicalSobolStream, HierarchicalSobolTree,
+    MlqmcScrambleMode, derive_mlqmc_scramble_seed,
+};
+pub use gbm_local_vol::{
+    GbmLocalVolMlqmcSpec, MlqmcGbmScheme, MlqmcLevelRateStats, MlqmcLocalVol, MlqmcPayoff,
+    MlqmcRateReport, TwoAssetBarrierPayoff, try_estimate_gbm_mlqmc_rates,
+    try_estimate_gbm_rqmc_variance_rate, try_price_gbm_mlqmc, try_price_gbm_mlqmc_real,
+};
+pub use heston_qe::{
+    HestonIntegratedVarRule, HestonMlqmcPayoff, HestonMlqmcSpec, SmoothQeStepResult,
+    try_evaluate_smooth_qe_step_real, try_price_heston_mlqmc, try_price_heston_mlqmc_real,
+};
+pub use simd_aad::{
+    MlqmcGbmSimdAadReport, MlqmcHestonSimdAadReport, try_price_and_greeks_gbm_mlqmc_simd_aad,
+    try_price_and_greeks_heston_mlqmc_simd_aad,
+};
+
+use crate::{BridgeError, MAX_SOBOL_DIMENSION, QmcError, SobolFamily};
+use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+use ql_ad::{F64x8, Real, TapeVar8};
+use thiserror::Error;
+
+/// Maximum supported MLQMC level (bounded by `MAX_SOBOL_DIMENSION = 21_200`).
+pub const MLQMC_MAX_LEVEL_CAP: usize = 14;
+
+/// Minimum number of independent Owen-scrambled replicates required for
+/// unbiased RQMC variance estimation.
+pub const MLQMC_MIN_REPLICATES: usize = 8;
+
+/// Maximum log2 point count per replicate per level (`2^24 = 16,777,216`).
+pub const MLQMC_MAX_LOG2_POINTS: u32 = 24;
+
+/// Typed error boundary for all MLQMC operations.
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum MlqmcError {
+    #[error("invalid MLQMC input: {0}")]
+    InvalidInput(&'static str),
+    #[error("MLQMC dimension mismatch in {context}: expected {expected}, got {actual}")]
+    DimensionMismatch {
+        expected: usize,
+        actual: usize,
+        context: &'static str,
+    },
+    #[error("required Sobol dimension {required} exceeds maximum {max}")]
+    DimensionExceeded { required: usize, max: usize },
+    #[error("correlation matrix is not symmetric unit-diagonal SPD: {0}")]
+    InvalidCorrelation(&'static str),
+    #[error("QMC sequence error: {0}")]
+    Qmc(#[from] QmcError),
+    #[error("Brownian bridge error: {0}")]
+    Bridge(#[from] BridgeError),
+    #[error("MLQMC sample or power-of-two doubling limit exceeded")]
+    SampleLimitExceeded,
+    #[error("SIMD/AD tape error: {0}")]
+    TapeError(&'static str),
+    #[error("numerical failure in MLQMC: {0}")]
+    Numerical(&'static str),
+}
+
+/// Configuration for adaptive Giles–Waterhouse MLQMC estimation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MlqmcConfig {
+    /// Target root-mean-square error $\varepsilon > 0$ (split equally in squared
+    /// error between RQMC sampling variance $\le \varepsilon^2 / 2$ and squared
+    /// weak bias $\le \varepsilon^2 / 2$).
+    pub tolerance: f64,
+    /// Maximum refinement level $L_{\max} \ge 1$ (also constrained by
+    /// $d M_0 2^{L_{\max}} \le 21{,}200$).
+    pub max_level: usize,
+    /// Initial finest level evaluated before bias checks (default `2`, clamped
+    /// to `max_level`).
+    pub initial_max_level: usize,
+    /// Number of independent Owen-scrambled digital-net replicates $R \ge 8$.
+    pub replicates: usize,
+    /// Initial power-of-two exponent $m_0$ per replicate ($N_\ell^{\text{init}} = 2^{m_0}$).
+    pub initial_log2_points: u32,
+    /// Maximum power-of-two exponent $m_{\max}$ per replicate per level.
+    pub max_log2_points: u32,
+    /// Optional fixed weak-convergence order $\alpha > 0$ for bias extrapolation
+    /// $|\hat Y_L| / (2^\alpha - 1)$. When `None`, estimated dynamically with a
+    /// safe `[0.5, 2.0]` clamp and fallback `1.0`.
+    pub weak_order_alpha: Option<f64>,
+    /// Deterministic master seed for independent `(level, replicate)` scrambles.
+    pub seed: u64,
+    /// Sobol direction-number family (default `SobolFamily::JoeKuoD6`).
+    pub sobol_family: SobolFamily,
+    /// Nonzero direction seed used for untabulated dimensions in non-D6 families.
+    pub direction_seed: u32,
+    /// Owen scrambling implementation mode (default `MlqmcScrambleMode::OwenDigitalNet`).
+    pub scramble_mode: MlqmcScrambleMode,
+}
+
+impl Default for MlqmcConfig {
+    fn default() -> Self {
+        Self {
+            tolerance: 1e-3,
+            max_level: 6,
+            initial_max_level: 2,
+            replicates: 16,
+            initial_log2_points: 4,
+            max_log2_points: 18,
+            weak_order_alpha: None,
+            seed: 1,
+            sobol_family: SobolFamily::JoeKuoD6,
+            direction_seed: 1,
+            scramble_mode: MlqmcScrambleMode::OwenDigitalNet,
+        }
+    }
+}
+
+impl MlqmcConfig {
+    /// Validate configuration invariants.
+    pub fn validate(&self) -> Result<(), MlqmcError> {
+        if !self.tolerance.is_finite() || self.tolerance <= 0.0 {
+            return Err(MlqmcError::InvalidInput(
+                "tolerance must be finite and strictly positive",
+            ));
+        }
+        if self.max_level == 0 || self.max_level > MLQMC_MAX_LEVEL_CAP {
+            return Err(MlqmcError::InvalidInput(
+                "max_level must lie in 1..=MLQMC_MAX_LEVEL_CAP",
+            ));
+        }
+        if self.replicates < MLQMC_MIN_REPLICATES {
+            return Err(MlqmcError::InvalidInput(
+                "replicates R must be at least 8 for unbiased RQMC variance",
+            ));
+        }
+        if self.initial_log2_points == 0
+            || self.initial_log2_points > self.max_log2_points
+            || self.max_log2_points > MLQMC_MAX_LOG2_POINTS
+        {
+            return Err(MlqmcError::InvalidInput(
+                "initial_log2_points and max_log2_points must satisfy 1 <= m0 <= mmax <= 24",
+            ));
+        }
+        if let Some(alpha) = self.weak_order_alpha
+            && (!alpha.is_finite() || alpha <= 0.0)
+        {
+            return Err(MlqmcError::InvalidInput(
+                "weak_order_alpha must be finite and strictly positive",
+            ));
+        }
+        if self.direction_seed == 0 && self.sobol_family != SobolFamily::JoeKuoD6 {
+            return Err(MlqmcError::InvalidInput(
+                "direction_seed must be nonzero for non-JoeKuoD6 Sobol families",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check that the required Sobol dimension at `level` fits within `MAX_SOBOL_DIMENSION`.
+    pub fn check_dimension(
+        factors: usize,
+        base_steps: usize,
+        level: usize,
+    ) -> Result<usize, MlqmcError> {
+        let steps = base_steps
+            .checked_shl(level as u32)
+            .ok_or(MlqmcError::DimensionExceeded {
+                required: usize::MAX,
+                max: MAX_SOBOL_DIMENSION,
+            })?;
+        let dim = factors
+            .checked_mul(steps)
+            .ok_or(MlqmcError::DimensionExceeded {
+                required: usize::MAX,
+                max: MAX_SOBOL_DIMENSION,
+            })?;
+        if dim == 0 {
+            return Err(MlqmcError::InvalidInput(
+                "factors and base_steps must be strictly positive",
+            ));
+        }
+        if dim > MAX_SOBOL_DIMENSION {
+            return Err(MlqmcError::DimensionExceeded {
+                required: dim,
+                max: MAX_SOBOL_DIMENSION,
+            });
+        }
+        Ok(dim)
+    }
+}
+
+/// Per-level summary from an adaptive MLQMC run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MlqmcLevelReport {
+    pub level: usize,
+    pub log2_points: u32,
+    pub points_per_replicate: usize,
+    pub replicates: usize,
+    pub mean: f64,
+    /// Unbiased RQMC variance of the level estimator $\hat Y_\ell$:
+    /// $\hat V_\ell^{\mathrm{RQMC}} = \frac{1}{R(R-1)}\sum_{r=1}^R (\bar Y_{\ell,r} - \hat Y_\ell)^2$.
+    pub rqmc_variance: f64,
+    /// Sampling standard error $\sqrt{\hat V_\ell^{\mathrm{RQMC}}}$ of level $\ell$.
+    pub standard_error: f64,
+    /// Total work executed across all $R$ replicates at level $\ell$.
+    pub work: f64,
+    /// Mean work per single coupled QMC point at level $\ell$.
+    pub mean_cost_per_sample: f64,
+}
+
+/// Complete report from an adaptive Giles–Waterhouse MLQMC run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MlqmcReport {
+    pub estimate: f64,
+    /// Total sampling standard error $\sqrt{\sum_\ell \hat V_\ell^{\mathrm{RQMC}}}$.
+    pub standard_error: f64,
+    /// Total RQMC estimator variance $\sum_\ell \hat V_\ell^{\mathrm{RQMC}}$.
+    pub total_rqmc_variance: f64,
+    /// Extrapolated weak discretization bias $|\hat Y_L| / (2^\alpha - 1)$.
+    pub estimated_bias: f64,
+    /// Weak convergence order $\alpha$ used for bias extrapolation.
+    pub estimated_alpha: f64,
+    /// Whether both sampling error and estimated bias are $\le \varepsilon / \sqrt{2}$.
+    pub tolerance_met: bool,
+    /// Cumulative work across all levels and replicates.
+    pub total_work: f64,
+    /// Per-level diagnostics for levels `0..=L`.
+    pub levels: Vec<MlqmcLevelReport>,
+}
+
+impl MlqmcReport {
+    /// Extract a frozen power-of-two allocation matching this adaptive report
+    /// for exact pathwise AD (`Dual`, `Dual2`, `TapeVar`) or 8-lane SIMD AAD.
+    pub fn fixed_allocation(&self, cfg: &MlqmcConfig) -> MlqmcFixedAllocation {
+        MlqmcFixedAllocation {
+            log2_points_per_level: self.levels.iter().map(|l| l.log2_points).collect(),
+            replicates: cfg.replicates,
+            seed: cfg.seed,
+            sobol_family: cfg.sobol_family,
+            direction_seed: cfg.direction_seed,
+            scramble_mode: cfg.scramble_mode,
+        }
+    }
+}
+
+/// Frozen per-level power-of-two QMC allocation for deterministic AD and SIMD AAD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlqmcFixedAllocation {
+    /// Power-of-two exponent $m_\ell$ per replicate for each level $\ell = 0 \dots L$
+    /// ($N_\ell = 2^{m_\ell}$ points per replicate).
+    pub log2_points_per_level: Vec<u32>,
+    /// Number of independent Owen-scrambled replicates $R \ge 1$ (`>= 8` recommended
+    /// when standard errors are needed; `>= 2` for finite standard error).
+    pub replicates: usize,
+    /// Master scramble seed.
+    pub seed: u64,
+    /// Sobol direction family.
+    pub sobol_family: SobolFamily,
+    /// Direction seed for untabulated dimensions.
+    pub direction_seed: u32,
+    /// Scrambling mode.
+    pub scramble_mode: MlqmcScrambleMode,
+}
+
+impl MlqmcFixedAllocation {
+    /// Validate fixed allocation invariants.
+    pub fn validate(&self) -> Result<(), MlqmcError> {
+        if self.log2_points_per_level.is_empty()
+            || self.log2_points_per_level.len() > MLQMC_MAX_LEVEL_CAP + 1
+        {
+            return Err(MlqmcError::InvalidInput(
+                "log2_points_per_level must have length in 1..=MLQMC_MAX_LEVEL_CAP+1",
+            ));
+        }
+        if self.replicates == 0 {
+            return Err(MlqmcError::InvalidInput("replicates must be >= 1"));
+        }
+        if self
+            .log2_points_per_level
+            .iter()
+            .any(|&m| m > MLQMC_MAX_LOG2_POINTS)
+        {
+            return Err(MlqmcError::InvalidInput(
+                "each log2_points_per_level entry must be <= 24",
+            ));
+        }
+        if self.direction_seed == 0 && self.sobol_family != SobolFamily::JoeKuoD6 {
+            return Err(MlqmcError::InvalidInput(
+                "direction_seed must be nonzero for non-JoeKuoD6 Sobol families",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal zero-overhead scalar abstraction unifying `<T: Real>` and `TapeVar8`
+// ---------------------------------------------------------------------------
+
+/// Transparent wrapper allowing a blanket impl of [`MlqmcScalar`] for all
+/// `T: Real` alongside a distinct impl for [`TapeVar8`] with zero overhead.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct RealScalar<T: Real>(pub T);
+
+pub(crate) trait MlqmcScalar:
+    Copy
+    + Clone
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+    + AddAssign
+    + SubAssign
+    + MulAssign
+    + DivAssign
+{
+    type Shock: Copy;
+    const LANES: usize;
+    const NEEDS_SECOND_ORDER: bool;
+
+    fn zero() -> Self;
+    fn one() -> Self;
+    fn from_f64(v: f64) -> Self;
+    fn from_shock(z: Self::Shock) -> Self;
+    fn from_lane_array(arr: [f64; 8]) -> Self;
+    fn to_lane_array(self) -> [f64; 8];
+    fn primal_lanes(self) -> [f64; 8];
+    fn all_lanes_finite(self, valid_lanes: usize) -> bool;
+
+    fn mul_f64(self, c: f64) -> Self;
+    fn add_f64(self, c: f64) -> Self;
+    fn div_f64(self, c: f64) -> Self;
+    fn mul_shock(self, z: Self::Shock) -> Self;
+
+    fn exp(self) -> Self;
+    fn exp_m1(self) -> Self;
+    fn ln(self) -> Self;
+    fn ln_1p(self) -> Self;
+    fn sqrt(self) -> Self;
+    fn tanh(self) -> Self;
+    fn powf(self, p: f64) -> Self;
+    fn max_val(self, other: Self) -> Self;
+    fn min_val(self, other: Self) -> Self;
+    fn norm_cdf(self) -> Self;
+    fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self;
+    fn select_ge_zero(self, if_ge: Self, if_lt: Self) -> Self;
+}
+
+impl<T: Real> Add for RealScalar<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}
+impl<T: Real> Sub for RealScalar<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 - rhs.0)
+    }
+}
+impl<T: Real> Mul for RealScalar<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        Self(self.0 * rhs.0)
+    }
+}
+impl<T: Real> Div for RealScalar<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        Self(self.0 / rhs.0)
+    }
+}
+impl<T: Real> Neg for RealScalar<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self(-self.0)
+    }
+}
+impl<T: Real> AddAssign for RealScalar<T> {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        self.0 += rhs.0;
+    }
+}
+impl<T: Real> SubAssign for RealScalar<T> {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.0 -= rhs.0;
+    }
+}
+impl<T: Real> MulAssign for RealScalar<T> {
+    #[inline(always)]
+    fn mul_assign(&mut self, rhs: Self) {
+        self.0 *= rhs.0;
+    }
+}
+impl<T: Real> DivAssign for RealScalar<T> {
+    #[inline(always)]
+    fn div_assign(&mut self, rhs: Self) {
+        self.0 /= rhs.0;
+    }
+}
+
+impl<T: Real> MlqmcScalar for RealScalar<T> {
+    type Shock = f64;
+    const LANES: usize = 1;
+    const NEEDS_SECOND_ORDER: bool = true;
+
+    #[inline(always)]
+    fn zero() -> Self {
+        Self(T::zero())
+    }
+    #[inline(always)]
+    fn one() -> Self {
+        Self(T::one())
+    }
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        Self(T::from_f64(v))
+    }
+    #[inline(always)]
+    fn from_shock(z: f64) -> Self {
+        Self(T::from_f64(z))
+    }
+    #[inline(always)]
+    fn from_lane_array(arr: [f64; 8]) -> Self {
+        Self(T::from_f64(arr[0]))
+    }
+    #[inline(always)]
+    fn to_lane_array(self) -> [f64; 8] {
+        [self.0.val(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+    #[inline(always)]
+    fn primal_lanes(self) -> [f64; 8] {
+        self.to_lane_array()
+    }
+    #[inline(always)]
+    fn all_lanes_finite(self, _valid_lanes: usize) -> bool {
+        self.0.all_lanes_finite()
+    }
+    #[inline(always)]
+    fn mul_f64(self, c: f64) -> Self {
+        Self(self.0 * c)
+    }
+    #[inline(always)]
+    fn add_f64(self, c: f64) -> Self {
+        Self(self.0 + c)
+    }
+    #[inline(always)]
+    fn div_f64(self, c: f64) -> Self {
+        Self(self.0 / c)
+    }
+    #[inline(always)]
+    fn mul_shock(self, z: f64) -> Self {
+        Self(self.0 * z)
+    }
+    #[inline(always)]
+    fn exp(self) -> Self {
+        Self(self.0.exp())
+    }
+    #[inline(always)]
+    fn exp_m1(self) -> Self {
+        Self(self.0.exp_m1())
+    }
+    #[inline(always)]
+    fn ln(self) -> Self {
+        Self(self.0.ln())
+    }
+    #[inline(always)]
+    fn ln_1p(self) -> Self {
+        Self(self.0.ln_1p())
+    }
+    #[inline(always)]
+    fn sqrt(self) -> Self {
+        Self(self.0.sqrt())
+    }
+    #[inline(always)]
+    fn tanh(self) -> Self {
+        Self(self.0.tanh())
+    }
+    #[inline(always)]
+    fn powf(self, p: f64) -> Self {
+        Self(self.0.powf(p))
+    }
+    #[inline(always)]
+    fn max_val(self, other: Self) -> Self {
+        Self(self.0.max_val(other.0))
+    }
+    #[inline(always)]
+    fn min_val(self, other: Self) -> Self {
+        Self(self.0.min_val(other.0))
+    }
+    #[inline(always)]
+    fn norm_cdf(self) -> Self {
+        Self(self.0.norm_cdf())
+    }
+    #[inline(always)]
+    fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self {
+        Self(self.0.smooth_heaviside_c2(threshold.0, half_width))
+    }
+    #[inline(always)]
+    fn select_ge_zero(self, if_ge: Self, if_lt: Self) -> Self {
+        Self(self.0.select_ge_zero(if_ge.0, if_lt.0))
+    }
+}
+
+impl MlqmcScalar for TapeVar8 {
+    type Shock = F64x8;
+    const LANES: usize = 8;
+    const NEEDS_SECOND_ORDER: bool = false;
+
+    #[inline(always)]
+    fn zero() -> Self {
+        Self::zero()
+    }
+    #[inline(always)]
+    fn one() -> Self {
+        Self::one()
+    }
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        Self::from_f64(v)
+    }
+    #[inline(always)]
+    fn from_shock(z: F64x8) -> Self {
+        Self::from_simd(z)
+    }
+    #[inline(always)]
+    fn from_lane_array(arr: [f64; 8]) -> Self {
+        Self::from_array(arr)
+    }
+    #[inline(always)]
+    fn to_lane_array(self) -> [f64; 8] {
+        self.to_array()
+    }
+    #[inline(always)]
+    fn primal_lanes(self) -> [f64; 8] {
+        self.to_array()
+    }
+    #[inline(always)]
+    fn all_lanes_finite(self, valid_lanes: usize) -> bool {
+        let arr = self.to_array();
+        arr[..valid_lanes.min(8)].iter().all(|v| v.is_finite())
+    }
+    #[inline(always)]
+    fn mul_f64(self, c: f64) -> Self {
+        self * c
+    }
+    #[inline(always)]
+    fn add_f64(self, c: f64) -> Self {
+        self + c
+    }
+    #[inline(always)]
+    fn div_f64(self, c: f64) -> Self {
+        self / c
+    }
+    #[inline(always)]
+    fn mul_shock(self, z: F64x8) -> Self {
+        self * z
+    }
+    #[inline(always)]
+    fn exp(self) -> Self {
+        Self::exp(self)
+    }
+    #[inline(always)]
+    fn exp_m1(self) -> Self {
+        Self::exp_m1(self)
+    }
+    #[inline(always)]
+    fn ln(self) -> Self {
+        Self::ln(self)
+    }
+    #[inline(always)]
+    fn ln_1p(self) -> Self {
+        Self::ln_1p(self)
+    }
+    #[inline(always)]
+    fn sqrt(self) -> Self {
+        Self::sqrt(self)
+    }
+    #[inline(always)]
+    fn tanh(self) -> Self {
+        Self::tanh(self)
+    }
+    #[inline(always)]
+    fn powf(self, p: f64) -> Self {
+        Self::powf(self, p)
+    }
+    #[inline(always)]
+    fn max_val(self, other: Self) -> Self {
+        Self::max_val(self, other)
+    }
+    #[inline(always)]
+    fn min_val(self, other: Self) -> Self {
+        Self::min_val(self, other)
+    }
+    #[inline(always)]
+    fn norm_cdf(self) -> Self {
+        Self::norm_cdf(self)
+    }
+    #[inline(always)]
+    fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self {
+        Self::smooth_heaviside_c2(self, threshold, half_width)
+    }
+    #[inline(always)]
+    fn select_ge_zero(self, if_ge: Self, if_lt: Self) -> Self {
+        Self::select_ge_zero(self, if_ge, if_lt)
+    }
+}
+
+/// Branchless lane-safe check for whether any active lane satisfies `x <= threshold`.
+#[inline]
+pub(crate) fn any_active_lane_le<S: MlqmcScalar>(x: S, threshold: f64, valid_lanes: usize) -> bool {
+    let arr = x.primal_lanes();
+    arr[..valid_lanes.min(S::LANES)]
+        .iter()
+        .any(|&v| !v.is_finite() || v <= threshold)
+}

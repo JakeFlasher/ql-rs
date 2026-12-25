@@ -1390,6 +1390,7 @@ pub trait Real:
     }
 
     /// Conservative derivative-order demand for local analytic kernels.
+    #[inline(always)]
     fn needs_second_order() -> bool {
         true
     }
@@ -1398,17 +1399,21 @@ pub trait Real:
     fn val(self) -> f64;
     /// Forward scalars override this to inspect every stored derivative lane.
     /// For reverse scalars the default checks only the stored primal.
+    #[inline(always)]
     fn all_lanes_finite(&self) -> bool {
         self.val().is_finite()
     }
     /// Optional proof of a shared recorded AD node, never inferred from
     /// matching primal values. This does not replace tape lifetime checks.
+    #[inline(always)]
     fn shares_recorded_node(&self, _other: &Self) -> bool {
         false
     }
+    #[inline(always)]
     fn has_nonzero_derivative_lanes(&self) -> bool {
         false
     }
+    #[inline(always)]
     fn nonzero_derivative_lane_mask(&self) -> u64 {
         if self.has_nonzero_derivative_lanes() {
             u64::MAX
@@ -1416,12 +1421,15 @@ pub trait Real:
             0
         }
     }
+    #[inline(always)]
     fn to_f64(self) -> f64 {
         self.val()
     }
+    #[inline(always)]
     fn zero() -> Self {
         Self::from_f64(0.0)
     }
+    #[inline(always)]
     fn one() -> Self {
         Self::from_f64(1.0)
     }
@@ -1464,6 +1472,7 @@ pub trait Real:
     /// Evaluate the primal as a fused multiply-add, retaining product and sum derivatives.
     fn mul_add(self, a: Self, b: Self) -> Self;
     fn erf(self) -> Self;
+    #[inline]
     fn erfc(self) -> Self {
         Self::one() - self.erf()
     }
@@ -1471,9 +1480,11 @@ pub trait Real:
     fn norm_pdf(self) -> Self;
     fn min_val(self, other: Self) -> Self;
     fn max_val(self, other: Self) -> Self;
+    #[inline(always)]
     fn select_ge_zero(self, if_true: Self, if_false: Self) -> Self {
         if self.val() >= 0.0 { if_true } else { if_false }
     }
+    #[inline]
     fn smooth_heaviside(self, threshold: Self, half_width: f64) -> Self {
         let diff = self - threshold;
         if half_width <= 0.0 {
@@ -1596,6 +1607,7 @@ pub trait SimdReal: Copy + Clone + Send + Sync + Debug {
 pub type F64x4 = Simd<f64, 4>;
 pub type F64x8 = Simd<f64, 8>;
 
+#[inline(always)]
 fn norm_cdf_f64(x: f64) -> f64 {
     0.5 * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
 }
@@ -1608,7 +1620,7 @@ impl Real for f64 {
     fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
         crate::products::primal(terms)
     }
-    #[inline]
+    #[inline(always)]
     fn needs_second_order() -> bool {
         false
     }
@@ -1639,75 +1651,99 @@ impl Real for f64 {
         value
     }
 
+    #[inline(always)]
     fn from_f64(v: f64) -> Self {
         v
     }
+    #[inline(always)]
     fn val(self) -> f64 {
         self
     }
+    #[inline(always)]
     fn abs(self) -> Self {
         self.abs()
     }
+    #[inline(always)]
     fn sqrt(self) -> Self {
         self.sqrt()
     }
+    #[inline(always)]
     fn exp(self) -> Self {
         self.exp()
     }
+    #[inline(always)]
     fn ln(self) -> Self {
         self.ln()
     }
+    #[inline(always)]
     fn exp_m1(self) -> Self {
         self.exp_m1()
     }
+    #[inline(always)]
     fn ln_1p(self) -> Self {
         self.ln_1p()
     }
+    #[inline(always)]
     fn sin(self) -> Self {
         self.sin()
     }
+    #[inline(always)]
     fn cos(self) -> Self {
         self.cos()
     }
+    #[inline(always)]
     fn tan(self) -> Self {
         self.tan()
     }
+    #[inline(always)]
     fn atan(self) -> Self {
         self.atan()
     }
+    #[inline(always)]
     fn sinh(self) -> Self {
         self.sinh()
     }
+    #[inline(always)]
     fn cosh(self) -> Self {
         self.cosh()
     }
+    #[inline(always)]
     fn tanh(self) -> Self {
         self.tanh()
     }
+    #[inline(always)]
     fn powf(self, p: f64) -> Self {
         self.powf(p)
     }
+    #[inline(always)]
     fn pow(self, p: Self) -> Self {
         self.powf(p)
     }
+    #[inline(always)]
     fn mul_add(self, a: Self, b: Self) -> Self {
         self.mul_add(a, b)
     }
+    #[inline(always)]
     fn erf(self) -> Self {
         libm::erf(self)
     }
+    #[inline(always)]
     fn erfc(self) -> Self {
         libm::erfc(self)
     }
+    #[inline(always)]
     fn norm_cdf(self) -> Self {
         norm_cdf_f64(self)
     }
+    #[inline(always)]
     fn norm_pdf(self) -> Self {
         norm_pdf_f64(self)
     }
+    #[inline(always)]
     fn min_val(self, o: Self) -> Self {
         self.min(o)
     }
+    #[inline(always)]
     fn max_val(self, o: Self) -> Self {
         self.max(o)
     }

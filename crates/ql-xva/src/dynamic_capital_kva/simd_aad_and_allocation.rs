@@ -1,0 +1,1992 @@
+//! Pass-1 Reverse-Mode Adjoint Sweep (`FrozenSurrogate` & Exact Cholesky `FullRegressionVjp`)
+//! and 8-Lane `ArenaTape<F64x8>` Prefix-Checkpointed SIMD AAD Engine for
+//! [`crate::dynamic_capital_kva`].
+
+use super::*;
+use crate::cg_xva_checkpoint::{
+    BermudanFoldedOmegas, CgXvaParPullback, date_window_lo, fold_bermudan_cotangents_f64,
+    lookup_state_at_time, try_pullback_cg_xva_gradients_to_par_quotes, validate_pullback,
+};
+use crate::cg_xva_extensions::{
+    CgXvaSwaptionVegaParCurrencySpec, LinearizedScalar, TradeVolJacEntry, VolParamLayout,
+    compute_prefix_vol_corr_jacobians_ext, try_convert_ir_par_swaption_vegas_ext,
+};
+use crate::cg_xva_sensi::fit_conditional_dim_regression_weighted_f64;
+use crate::cg_xva_simd_aad::{
+    CG_XVA_SIMD_LANES, ChunkSweepCtx, SimdChunkScratch, SimdPass2Prefix,
+    collect_berm_exercise_seeds_simd, eval_berm_physical_simd_step,
+    extract_extended_gradient_bundle_from_simd, propagate_chunk_metric,
+};
+use ql_ad::{CONST_IDX, F64x8, SimdAdjointAccumulator, SimdAdjointResult, SimdTapeScope, TapeVar8};
+
+// ===========================================================================
+// 4. Pass-1 Reverse-Mode Adjoint Cache & Exact Unfolding
+// ===========================================================================
+
+#[derive(Clone, Debug)]
+pub(crate) struct SaccrNodeCache {
+    pub(crate) d_ead_d_exp: f64,
+    pub(crate) d_ead_d_addon: f64,
+    pub(crate) d_em_d_exp: f64,
+    pub(crate) d_em_d_addon: f64,
+    pub(crate) d_rc_d_th_mta_nica: f64,
+    pub(crate) d_addon_d_fx_state: Vec<f64>,
+    pub(crate) d_addon_d_opt_fwd: Vec<(usize, f64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CapFloorNodeCache {
+    pub(crate) d_kreq_d_rwa_model: f64,
+    pub(crate) d_kreq_d_rwa_sa: f64,
+    pub(crate) d_kreq_d_em_lr: f64,
+    pub(crate) d_kreq_d_cet1: f64,
+    pub(crate) d_kreq_d_floor: f64,
+    pub(crate) d_kreq_d_lr_min: f64,
+    pub(crate) ead: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KvaRecStepCache {
+    pub(crate) w_kva: Vec<f64>,
+    pub(crate) coeffs: Vec<f64>,
+    pub(crate) raw_cont: Vec<f64>,
+    pub(crate) kva_cont: Vec<f64>,
+    pub(crate) c_risk: Vec<f64>,
+    pub(crate) d_cont_draw: Vec<f64>,
+    pub(crate) d_crisk_dkreq: Vec<f64>,
+    pub(crate) d_crisk_dcont: Vec<f64>,
+}
+
+pub(crate) type CsProjCacheStep = ([Vec<f64>; 5], [Vec<f64>; 5]);
+
+pub(crate) struct Pass1ReverseCache {
+    pub(crate) dts: Vec<f64>,
+    pub(crate) c_all: Vec<f64>,
+    pub(crate) exp_net: Vec<f64>,
+    pub(crate) csa_th: Vec<f64>,
+    pub(crate) csa_dmta: Vec<f64>,
+    pub(crate) csa_vlag: Vec<f64>,
+    pub(crate) csa_icall: Vec<bool>,
+    pub(crate) saccr_cache: Vec<SaccrNodeCache>,
+    pub(crate) y_cva: Vec<f64>,
+    pub(crate) z_cva: Vec<f64>,
+    pub(crate) cs_labels: Vec<f64>,
+    pub(crate) surr_fits: Vec<Option<DiffSurrogateFit<f64>>>,
+    pub(crate) cs_proj_cache: Vec<CsProjCacheStep>,
+    pub(crate) sa_cva_grad_cache: Vec<(Vec<f64>, Vec<f64>)>,
+    pub(crate) ba_cva_cache: Vec<(f64, f64)>,
+    pub(crate) cap_floor_cache: Vec<CapFloorNodeCache>,
+    pub(crate) kva_rec_cache: Vec<KvaRecStepCache>,
+    pub(crate) cva_hat_all: Vec<f64>,
+    pub(crate) kva_res_all: Vec<f64>,
+    pub(crate) legacy_addon_dfx: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct DynMetricCotangents {
+    alpha_v: Vec<f64>,
+    cf_cot: Vec<f64>,
+    cf_date_cot: Vec<f64>,
+    beta_n0: Vec<f64>,
+    d_sc_path: Vec<f64>,
+    d_sb_path: Vec<f64>,
+    gamma_state: Vec<f64>,
+    d_sc0: Vec<f64>,
+    d_sb0: Vec<f64>,
+    d_df0: Vec<f64>,
+    alpha_t0: f64,
+    d_borrow: f64,
+    d_lend: f64,
+    d_im: f64,
+    d_fx_addon: Vec<f64>,
+    /// Flattened `[nt * n_opt_obs][n_paths]` cotangent wrt option forwards for SA-CCR delta.
+    bar_opt_fwd_flat: Vec<f64>,
+    /// Flattened `[nt * dim][n_paths]` cotangent wrt `dv_dx_all` for `FullRegressionVjp`.
+    bar_dv_dx_flat: Vec<f64>,
+    /// Flattened `[n_reset_slots][n_paths]` cotangent wrt past-reset derivatives.
+    bar_reset_flat: Vec<f64>,
+    csa: CgXvaCsaGradients,
+    capital: DynamicCapitalParamGradients,
+}
+
+impl DynMetricCotangents {
+    fn zeros(
+        nt: usize,
+        np: usize,
+        dim: usize,
+        n_fx: usize,
+        n_opt: usize,
+        n_reset_slots: usize,
+    ) -> Self {
+        let len = nt * np;
+        Self {
+            alpha_v: vec![0.0; len],
+            cf_cot: vec![0.0; len],
+            cf_date_cot: vec![0.0; len],
+            beta_n0: vec![0.0; len],
+            d_sc_path: vec![0.0; len],
+            d_sb_path: vec![0.0; len],
+            gamma_state: vec![0.0; len * dim],
+            d_sc0: vec![0.0; nt],
+            d_sb0: vec![0.0; nt],
+            d_df0: vec![0.0; nt],
+            alpha_t0: 0.0,
+            d_borrow: 0.0,
+            d_lend: 0.0,
+            d_im: 0.0,
+            d_fx_addon: vec![0.0; n_fx],
+            bar_opt_fwd_flat: vec![0.0; nt * n_opt * np],
+            bar_dv_dx_flat: vec![0.0; nt * dim * np],
+            bar_reset_flat: vec![0.0; n_reset_slots * np],
+            csa: CgXvaCsaGradients::default(),
+            capital: DynamicCapitalParamGradients::default(),
+        }
+    }
+}
+
+/// Fixed deterministic reset-derivative descriptor slot for Pass-2 SIMD tape seeding.
+#[derive(Clone, Copy, Debug)]
+struct ResetSlotDesc {
+    m: usize,
+    reset_time: f64,
+    state_idx: usize,
+}
+
+fn build_reset_slot_table(
+    resets_all: &[Vec<TradeResetDeriv<f64>>],
+    nt: usize,
+    np: usize,
+) -> Vec<ResetSlotDesc> {
+    let mut slots = Vec::new();
+    for m in 0..nt {
+        let sample = &resets_all[m * np];
+        for r in sample {
+            slots.push(ResetSlotDesc {
+                m,
+                reset_time: r.reset_time,
+                state_idx: r.state_idx,
+            });
+        }
+    }
+    slots
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetMetric {
+    Cva,
+    Kva,
+    TotalXva,
+}
+
+/// Exact Pass-1 reverse sweep producing all pathwise and prefix cotangents for one target metric
+/// (`CVA`, `KVA`, or `TotalXVA`) under either `FrozenSurrogate` or `FullRegressionVjp`.
+#[allow(clippy::too_many_arguments)]
+fn compute_metric_cotangents_pass1(
+    metric: TargetMetric,
+    config: &CgXvaConfig,
+    market: &CgXvaMarketInputs<f64>,
+    options: &DynamicCapitalKvaOptions<f64>,
+    primal: &DynPrimalPathData<f64>,
+    cache: &Pass1ReverseCache,
+    reset_slots: &[ResetSlotDesc],
+    times: &[f64],
+) -> DynResult<DynMetricCotangents> {
+    let (nt, np, dim) = (times.len(), config.n_paths, primal.cam.state_dim());
+    let n_fx = market.fx_spots.len();
+    let n_opt = primal.saccr_layout.n_opt_obs;
+    let inv_p = 1.0 / np as f64;
+    let spec = &options.capital;
+    let mode = spec.smooth_mode;
+    let adj_mode = options.surrogate_adjoint_mode;
+    let has_csa = options.csa.is_some();
+    let csa_sp = options.csa.as_ref().map_or(0.0, |c| c.csa_spread);
+    let net_hurdle = spec.hurdle_rate - spec.capital_funding_spread;
+    let gamma_fung = spec.fungible_reserve_fraction;
+
+    let mut cot = DynMetricCotangents::zeros(nt, np, dim, n_fx, n_opt, reset_slots.len());
+    let mut bar_exp_net = vec![0.0; nt * np];
+    let mut bar_c_all = vec![0.0; nt * np];
+    let mut bar_v_direct = vec![0.0; nt * np];
+    let mut bar_c_risk = vec![0.0; nt * np];
+    let mut bar_kva_res = vec![0.0; nt * np];
+    let mut bar_cva_hat = vec![0.0; nt * np];
+
+    // Step Rev 7: Seed from XVA sums (CVA, DVA, Coupled FCA, FBA, ColVA, MVA, KVA).
+    let (w_m_cva, w_m_dva, w_m_fca, w_m_fba, w_m_col, w_m_mva, w_m_kva) = match metric {
+        TargetMetric::Cva => (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        TargetMetric::Kva => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+        TargetMetric::TotalXva => (1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0),
+    };
+
+    for m in 0..nt {
+        let dt = cache.dts[m];
+        if dt <= 0.0 {
+            continue;
+        }
+        let idt = inv_p * dt;
+        for p in 0..np {
+            let idx = m * np + p;
+            let (exp, n0f, cvf) = (cache.exp_net[idx], primal.n0[idx], cache.c_all[idx]);
+            let (in0, in02) = (1.0 / n0f, 1.0 / (n0f * n0f));
+            let (scc, sbc) = (primal.sc[idx], primal.sb[idx]);
+            let (scp, sbp) = if m == 0 {
+                (1.0, 1.0)
+            } else {
+                (primal.sc[(m - 1) * np + p], primal.sb[(m - 1) * np + p])
+            };
+            let (scsb, dsc, dsb) = (scc * sbc, scp - scc, sbp - sbc);
+            let (ep, dep, _) = spos_mode(exp, mode);
+            let (en, den, _) = spos_mode(-exp, mode);
+
+            // CVA
+            if w_m_cva != 0.0 {
+                let s = w_m_cva * inv_p * market.lgd_counterparty;
+                bar_exp_net[idx] += s * sbp * dsc * in0 * dep;
+                cot.beta_n0[idx] -= s * sbp * dsc * ep * in02;
+                cot.d_sc_path[idx] -= s * sbp * ep * in0;
+                if m > 0 {
+                    let pi = (m - 1) * np + p;
+                    cot.d_sc_path[pi] += s * sbp * ep * in0;
+                    cot.d_sb_path[pi] += s * dsc * ep * in0;
+                }
+            }
+            // DVA (sign w_m_dva = -1 in TotalXva)
+            if w_m_dva != 0.0 {
+                let s = w_m_dva * inv_p * market.lgd_own;
+                bar_exp_net[idx] -= s * scp * dsb * in0 * den;
+                cot.beta_n0[idx] -= s * scp * dsb * en * in02;
+                cot.d_sb_path[idx] -= s * scp * en * in0;
+                if m > 0 {
+                    let pi = (m - 1) * np + p;
+                    cot.d_sb_path[pi] += s * scp * en * in0;
+                    cot.d_sc_path[pi] += s * dsb * en * in0;
+                }
+            }
+            // Coupled FCA
+            if w_m_fca != 0.0 {
+                let (cva_rp, dcva_rp, _) = spos_mode(cache.cva_hat_all[idx], mode);
+                let (kva_rp, dkva_rp, _) = spos_mode(cache.kva_res_all[idx], mode);
+                let e_fund = exp
+                    - spec.fca_cva_deduction_weight * cva_rp
+                    - spec.fca_kva_deduction_weight * kva_rp;
+                let (efp, defp, _) = spos_mode(e_fund, mode);
+                let wf = w_m_fca * idt * market.funding_borrow_spread;
+                let bef = wf * scsb * in0 * defp;
+                bar_exp_net[idx] += bef;
+                bar_cva_hat[idx] -= bef * spec.fca_cva_deduction_weight * dcva_rp;
+                bar_kva_res[idx] -= bef * spec.fca_kva_deduction_weight * dkva_rp;
+                cot.capital.d_fca_cva_deduction_weight -= bef * cva_rp;
+                cot.capital.d_fca_kva_deduction_weight -= bef * kva_rp;
+                cot.d_borrow += w_m_fca * idt * scsb * efp * in0;
+                cot.beta_n0[idx] -= wf * scsb * efp * in02;
+                cot.d_sc_path[idx] += wf * sbc * efp * in0;
+                cot.d_sb_path[idx] += wf * scc * efp * in0;
+            }
+            // FBA (sign w_m_fba = -1 in TotalXva)
+            if w_m_fba != 0.0 {
+                let wf = w_m_fba * idt * market.funding_lend_spread;
+                bar_exp_net[idx] -= wf * scsb * in0 * den;
+                cot.d_lend += w_m_fba * idt * scsb * en * in0;
+                cot.beta_n0[idx] -= wf * scsb * en * in02;
+                cot.d_sc_path[idx] += wf * sbc * en * in0;
+                cot.d_sb_path[idx] += wf * scc * en * in0;
+            }
+            // ColVA
+            if w_m_col != 0.0 && has_csa {
+                let wc = w_m_col * idt * csa_sp;
+                bar_c_all[idx] += wc * scsb * in0;
+                cot.csa.d_csa_spread += w_m_col * idt * scsb * cvf * in0;
+                cot.beta_n0[idx] -= wc * scsb * cvf * in02;
+                cot.d_sc_path[idx] += wc * sbc * cvf * in0;
+                cot.d_sb_path[idx] += wc * scc * cvf * in0;
+            }
+            // KVA
+            if w_m_kva != 0.0 {
+                let cr = cache.kva_rec_cache[m].c_risk[p];
+                let wk = w_m_kva * idt * net_hurdle;
+                bar_c_risk[idx] += wk * scsb * in0;
+                let dnh = w_m_kva * idt * scsb * cr * in0;
+                cot.capital.d_hurdle_rate += dnh;
+                cot.capital.d_capital_funding_spread -= dnh;
+                cot.beta_n0[idx] -= wk * scsb * cr * in02;
+                cot.d_sc_path[idx] += wk * sbc * cr * in0;
+                cot.d_sb_path[idx] += wk * scc * cr * in0;
+            }
+        }
+
+        // MVA cotangents (TotalXva only)
+        if w_m_mva != 0.0 && config.mpor_years > 0.0 {
+            let dsc = Q_99 * (config.mpor_years / dt).sqrt();
+            let mut dv_buf = vec![0.0; np];
+            let mut sw_buf = vec![0.0; np];
+            let mut sdv = 0.0;
+            for p in 0..np {
+                let idx = m * np + p;
+                let dv = primal.v_all[idx] + primal.cf_all[idx]
+                    - if m == 0 {
+                        primal.t0_mtm
+                    } else {
+                        primal.v_all[(m - 1) * np + p]
+                    };
+                dv_buf[p] = dv;
+                sdv += dv;
+                sw_buf[p] = primal.sc[idx] * primal.sb[idx];
+            }
+            match config.dim_mode {
+                MvaDimMode::UnconditionalGaussian => {
+                    let mdv = sdv * inv_p;
+                    let var = dv_buf.iter().map(|&d| (d - mdv) * (d - mdv)).sum::<f64>() * inv_p;
+                    let sig = if var > 0.0 { var.sqrt() } else { 0.0 };
+                    let dim_m = dsc * sig;
+                    let sc0 = market.cpty_hazard.survival_probability(times[m]);
+                    let sb0 = market.own_hazard.survival_probability(times[m]);
+                    let df0 = primal.curves[0].discount_factor(times[m]);
+                    let w0 = sc0 * sb0;
+                    let cv_c = if options.wwr.is_active() {
+                        (0..np)
+                            .map(|p| (sw_buf[p] - w0) / primal.n0[m * np + p])
+                            .sum::<f64>()
+                            * inv_p
+                    } else {
+                        0.0
+                    };
+                    let ds = df0 * w0 + cv_c;
+                    let bds = w_m_mva * market.im_funding_spread * dt * dim_m;
+                    cot.d_im += w_m_mva * dt * ds * dim_m;
+                    cot.d_df0[m] += bds * w0;
+                    let in0_m = if options.wwr.is_active() {
+                        (0..np).map(|p| 1.0 / primal.n0[m * np + p]).sum::<f64>() * inv_p
+                    } else {
+                        0.0
+                    };
+                    cot.d_sc0[m] += bds * (df0 - in0_m) * sb0;
+                    cot.d_sb0[m] += bds * (df0 - in0_m) * sc0;
+                    if options.wwr.is_active() {
+                        for (p, &sw) in sw_buf.iter().enumerate() {
+                            let idx = m * np + p;
+                            let n0f = primal.n0[idx];
+                            let i0 = inv_p / n0f;
+                            cot.d_sc_path[idx] += bds * primal.sb[idx] * i0;
+                            cot.d_sb_path[idx] += bds * primal.sc[idx] * i0;
+                            cot.beta_n0[idx] -= bds * (sw - w0) * i0 / n0f;
+                        }
+                    }
+                    if sig > 0.0 {
+                        let mc = w_m_mva * market.im_funding_spread * dt * ds * dsc * inv_p / sig;
+                        let mg = dv_buf.iter().map(|&d| mc * (d - mdv)).sum::<f64>() * inv_p;
+                        for (p, &d) in dv_buf.iter().enumerate() {
+                            let g = mc * (d - mdv) - mg;
+                            cot.alpha_v[m * np + p] += g;
+                            cot.cf_cot[m * np + p] += g;
+                            if m > 0 && primal.grid.exp_to_sim[m - 1] != 0 {
+                                cot.alpha_v[(m - 1) * np + p] -= g;
+                            } else {
+                                cot.alpha_t0 -= g;
+                            }
+                        }
+                    }
+                }
+                MvaDimMode::ConditionalRegression {
+                    regression_degree: deg,
+                    basis_kind: bk,
+                    ridge_lambda: rl,
+                } => {
+                    let mw = w_m_mva * market.im_funding_spread * dt;
+                    let st_sl = &primal.exp_states[m * np * dim..(m + 1) * np * dim];
+                    let n0_sl = &primal.n0[m * np..(m + 1) * np];
+                    let reg = fit_conditional_dim_regression_weighted_f64(
+                        st_sl,
+                        np,
+                        dim,
+                        &dv_buf,
+                        None,
+                        n0_sl,
+                        Some(&sw_buf),
+                        dsc,
+                        mw,
+                        deg,
+                        bk,
+                        rl,
+                    )?;
+                    cot.d_im += w_m_mva * dt * reg.disc_eim;
+                    for p in 0..np {
+                        let idx = m * np + p;
+                        let g = reg.d_dv[p];
+                        cot.alpha_v[idx] += g;
+                        cot.cf_cot[idx] += g;
+                        if m > 0 && primal.grid.exp_to_sim[m - 1] != 0 {
+                            cot.alpha_v[(m - 1) * np + p] -= g;
+                        } else {
+                            cot.alpha_t0 -= g;
+                        }
+                        cot.beta_n0[idx] += reg.d_n0[p];
+                        let id = reg.im_path[p] / n0_sl[p];
+                        cot.d_sc_path[idx] += inv_p * mw * primal.sb[idx] * id;
+                        cot.d_sb_path[idx] += inv_p * mw * primal.sc[idx] * id;
+                    }
+                    for i in 0..(np * dim) {
+                        cot.gamma_state[m * np * dim + i] += reg.d_state[i];
+                    }
+                }
+            }
+        }
+    }
+
+    // Step Rev 6: Forward sweep (adjoint of backward Albanese–Crépey KVA recursion).
+    let mut bar_k_req = vec![0.0; nt * np];
+    let need_kva_proj = gamma_fung > 0.0 || spec.fca_kva_deduction_weight > 0.0;
+    let mut bar_running_tail = vec![0.0; np];
+
+    for m in 0..nt {
+        let dt = cache.dts[m];
+        let kc_step = &cache.kva_rec_cache[m];
+        let mut bar_raw_cont = vec![0.0; np];
+        for p in 0..np {
+            let idx = m * np + p;
+            // running_tail accumulated from step m:
+            let brt = bar_running_tail[p];
+            if brt != 0.0 && dt > 0.0 {
+                let (scc, sbc, n0f, cr) = (
+                    primal.sc[idx],
+                    primal.sb[idx],
+                    primal.n0[idx],
+                    kc_step.c_risk[p],
+                );
+                let scsb = scc * sbc;
+                let in0 = 1.0 / n0f;
+                bar_c_risk[idx] += brt * net_hurdle * scsb * dt * in0;
+                let dnh = brt * scsb * dt * cr * in0;
+                cot.capital.d_hurdle_rate += dnh;
+                cot.capital.d_capital_funding_spread -= dnh;
+                cot.beta_n0[idx] -= brt * net_hurdle * scsb * dt * cr * in0 * in0;
+                cot.d_sc_path[idx] += brt * net_hurdle * sbc * dt * cr * in0;
+                cot.d_sb_path[idx] += brt * net_hurdle * scc * dt * cr * in0;
+            }
+            // kva_res = kva_cont + net_hurdle * c_risk * dt
+            let bkr = bar_kva_res[idx];
+            let mut bar_kc = bkr;
+            if bkr != 0.0 {
+                bar_c_risk[idx] += bkr * net_hurdle * dt;
+                let dnh = bkr * kc_step.c_risk[p] * dt;
+                cot.capital.d_hurdle_rate += dnh;
+                cot.capital.d_capital_funding_spread -= dnh;
+            }
+            // c_risk = smax(k_req - gamma_fung * kva_cont, 0)
+            let bcr = bar_c_risk[idx];
+            if bcr != 0.0 {
+                bar_k_req[idx] += bcr * kc_step.d_crisk_dkreq[p];
+                bar_kc += bcr * kc_step.d_crisk_dcont[p] * gamma_fung;
+                cot.capital.d_fungible_reserve_fraction +=
+                    bcr * kc_step.d_crisk_dcont[p] * kc_step.kva_cont[p];
+            }
+            bar_raw_cont[p] = bar_kc * kc_step.d_cont_draw[p];
+        }
+
+        if m + 1 < nt
+            && need_kva_proj
+            && bar_raw_cont.iter().any(|&x| x != 0.0)
+            && let Some(fit) = cache.surr_fits[m].as_ref()
+        {
+            let mut bar_w_kva = vec![0.0; np];
+            vjp_primal_projection_f64(
+                fit,
+                np,
+                dim,
+                spec.surrogate.degree,
+                &kc_step.w_kva,
+                &kc_step.coeffs,
+                &kc_step.raw_cont,
+                adj_mode,
+                &bar_raw_cont,
+                &mut bar_w_kva,
+                &mut cot.gamma_state[m * np * dim..(m + 1) * np * dim],
+            );
+            for p in 0..np {
+                let bw = bar_w_kva[p];
+                if bw == 0.0 {
+                    continue;
+                }
+                let idx = m * np + p;
+                let (scc, sbc, n0f) = (primal.sc[idx], primal.sb[idx], primal.n0[idx]);
+                let den = scc * sbc;
+                if den > 1e-18 {
+                    let tail_m = kc_step.w_kva[p] * den / n0f;
+                    bar_running_tail[p] += bw * (n0f / den);
+                    cot.beta_n0[idx] += bw * (tail_m / den);
+                    cot.d_sc_path[idx] -= bw * kc_step.w_kva[p] / scc;
+                    cot.d_sb_path[idx] -= bw * kc_step.w_kva[p] / sbc;
+                }
+            }
+        }
+    }
+
+    // Step Rev 5: Output Floor & Leverage Ratio -> (bar_ead, bar_em_lr, bar_k_sa_cva, bar_k_ba_cva).
+    let mut bar_ead = vec![0.0; nt * np];
+    let mut bar_em_lr = vec![0.0; nt * np];
+    let mut bar_k_sa_cva = vec![0.0; nt * np];
+    let mut bar_k_ba_cva = vec![0.0; nt * np];
+
+    for m in 0..nt {
+        let m_eff_m = primal.fmap.m_eff[m + 1];
+        for p in 0..np {
+            let idx = m * np + p;
+            let bk = bar_k_req[idx];
+            if bk == 0.0 {
+                continue;
+            }
+            let cf = cache.cap_floor_cache[idx];
+            cot.capital.d_cet1_plus_buffers_ratio += bk * cf.d_kreq_d_cet1;
+            cot.capital.d_output_floor_ratio += bk * cf.d_kreq_d_floor;
+            cot.capital.d_leverage_ratio_min += bk * cf.d_kreq_d_lr_min;
+            bar_em_lr[idx] += bk * cf.d_kreq_d_em_lr;
+
+            let b_rwa_sa = bk * cf.d_kreq_d_rwa_sa;
+            let b_rwa_mod = bk * cf.d_kreq_d_rwa_model;
+            let mut b_rwa_cva = b_rwa_sa;
+
+            // RWA_SA = ccr_sa_rw * EAD + RWA_CVA
+            bar_ead[idx] += b_rwa_sa * spec.ccr_sa_risk_weight;
+            cot.capital.d_ccr_sa_risk_weight += b_rwa_sa * cf.ead;
+
+            match spec.internal_model_rwa {
+                DynamicInternalModelRwaSpec::StandardizedOnly => {
+                    bar_ead[idx] += b_rwa_mod * spec.ccr_sa_risk_weight;
+                    cot.capital.d_ccr_sa_risk_weight += b_rwa_mod * cf.ead;
+                    b_rwa_cva += b_rwa_mod;
+                }
+                DynamicInternalModelRwaSpec::ExplicitRiskWeight {
+                    ccr_rw_model,
+                    cva_rwa_scale,
+                } => {
+                    bar_ead[idx] += b_rwa_mod * ccr_rw_model;
+                    b_rwa_cva += b_rwa_mod * cva_rwa_scale;
+                }
+                DynamicInternalModelRwaSpec::IrbVasicek {
+                    pd,
+                    lgd,
+                    ead_imm_scale,
+                    include_cva_rwa,
+                } => {
+                    let rw_irb = irb_vasicek_risk_weight(pd, lgd, m_eff_m);
+                    bar_ead[idx] += b_rwa_mod * rw_irb * ead_imm_scale;
+                    if include_cva_rwa {
+                        b_rwa_cva += b_rwa_mod;
+                    }
+                }
+            }
+
+            match spec.cva_capital_method {
+                DynamicCvaCapitalMethod::SaCva => {
+                    bar_k_sa_cva[idx] += b_rwa_cva * 12.5;
+                }
+                DynamicCvaCapitalMethod::BaCva => {
+                    bar_k_ba_cva[idx] += b_rwa_cva * 12.5;
+                }
+                DynamicCvaCapitalMethod::StaticRiskWeightOnEad => {
+                    bar_ead[idx] += b_rwa_cva * spec.cva_static_risk_weight;
+                    cot.capital.d_cva_static_risk_weight += b_rwa_cva * cf.ead;
+                }
+            }
+        }
+    }
+
+    // Step Rev 4: BA-CVA + MAR50 SA-CVA + Differential Surrogate VJP -> (bar_Y, bar_Z, bar_CS).
+    let mut bar_y_cva = vec![0.0; nt * np];
+    let mut bar_z_cva = vec![0.0; nt * np * dim];
+    let mut bar_cs_lbl = vec![0.0; nt * np * 5];
+
+    for m in 0..nt {
+        let mut bar_g_hat_m = vec![0.0; np * dim];
+        let mut bar_cs_fit_m = [
+            vec![0.0; np],
+            vec![0.0; np],
+            vec![0.0; np],
+            vec![0.0; np],
+            vec![0.0; np],
+        ];
+        let mut any_sacva = false;
+
+        for p in 0..np {
+            let idx = m * np + p;
+            if bar_k_ba_cva[idx] != 0.0 {
+                let (dk_dead, dk_drw) = cache.ba_cva_cache[idx];
+                bar_ead[idx] += bar_k_ba_cva[idx] * dk_dead;
+                cot.capital.d_cva_ba_risk_weight += bar_k_ba_cva[idx] * dk_drw;
+            }
+            let bsa = bar_k_sa_cva[idx];
+            if bsa == 0.0 {
+                continue;
+            }
+            any_sacva = true;
+            let (d_cva_s, d_h_s) = &cache.sa_cva_grad_cache[idx];
+            let mut tot_dcva = d_cva_s.clone();
+            for h in &spec.cva_hedges {
+                match h {
+                    DynamicCvaHedgeSpec::SingleNameCdsDeltaRatio { ratio, .. } => {
+                        for &fi in &primal.sa_cva_layout.cr_factor_indices {
+                            tot_dcva[fi] += ratio * d_h_s[fi];
+                        }
+                    }
+                    DynamicCvaHedgeSpec::InterestRateDeltaRatio { ccy_idx, ratio } => {
+                        for &fi in &primal.sa_cva_layout.ir_factor_indices[*ccy_idx] {
+                            tot_dcva[fi] += ratio * d_h_s[fi];
+                        }
+                    }
+                    DynamicCvaHedgeSpec::FxDeltaRatio {
+                        foreign_ccy_idx,
+                        ratio,
+                    } => {
+                        if let Some(fi) =
+                            primal.sa_cva_layout.fx_factor_indices[*foreign_ccy_idx - 1]
+                        {
+                            tot_dcva[fi] += ratio * d_h_s[fi];
+                        }
+                    }
+                    DynamicCvaHedgeSpec::SingleNameCdsFixed { .. } => {}
+                }
+            }
+            // Pull back MAR50 factor cotangents into (bar_g_hat_m, bar_cs_fit_m).
+            for c in 0..primal.cam.num_currencies() {
+                let jac = primal.fmap.ir_state_to_rate_jac[m + 1][c];
+                let mut g_ir = 0.0;
+                for (&fi, &w) in primal.sa_cva_layout.ir_factor_indices[c]
+                    .iter()
+                    .zip(&primal.fmap.ir_tenor_weights[m + 1][c])
+                {
+                    g_ir += bsa * tot_dcva[fi] * w * jac;
+                }
+                bar_g_hat_m[p * dim + primal.cam.ir_state_idx(c)] += g_ir;
+                if let Some(inf_fi) = primal.sa_cva_layout.inf_factor_indices[c] {
+                    let g_inf = bsa * tot_dcva[inf_fi];
+                    for (ii, ic) in primal.cam.inf.iter().enumerate() {
+                        if ic.currency_idx() == c {
+                            let (zi, _) = primal.cam.inf_state_indices(ii);
+                            bar_g_hat_m[p * dim + zi] += g_inf;
+                        }
+                    }
+                }
+            }
+            for f in 0..n_fx {
+                if let Some(fi) = primal.sa_cva_layout.fx_factor_indices[f] {
+                    bar_g_hat_m[p * dim + primal.cam.fx_state_idx(f)] += bsa * tot_dcva[fi];
+                }
+            }
+            for b in 0..5 {
+                let fi = primal.sa_cva_layout.cr_factor_indices[b];
+                bar_cs_fit_m[b][p] += bsa * tot_dcva[fi];
+            }
+        }
+
+        let bar_y_hat_m = &bar_cva_hat[m * np..(m + 1) * np];
+        let any_y_hat = bar_y_hat_m.iter().any(|&x| x != 0.0);
+        if (any_sacva || any_y_hat)
+            && let Some(fit) = cache.surr_fits[m].as_ref()
+        {
+            let (by_m, bz_m, bx_m) = vjp_diff_surrogate_f64(
+                fit,
+                np,
+                dim,
+                &cache.y_cva[m * np..(m + 1) * np],
+                &cache.z_cva[m * np * dim..(m + 1) * np * dim],
+                &spec.surrogate,
+                adj_mode,
+                bar_y_hat_m,
+                &bar_g_hat_m,
+            );
+            for p in 0..np {
+                bar_y_cva[m * np + p] += by_m[p];
+                for d in 0..dim {
+                    bar_z_cva[(m * np + p) * dim + d] += bz_m[p * dim + d];
+                    cot.gamma_state[(m * np + p) * dim + d] += bx_m[p * dim + d];
+                }
+            }
+            if any_sacva {
+                for b in 0..5 {
+                    if bar_cs_fit_m[b].iter().any(|&x| x != 0.0) {
+                        let lbl_b: Vec<f64> = (0..np)
+                            .map(|p| cache.cs_labels[(m * np + p) * 5 + b])
+                            .collect();
+                        let mut bar_lbl_b = vec![0.0; np];
+                        vjp_primal_projection_f64(
+                            fit,
+                            np,
+                            dim,
+                            spec.surrogate.degree,
+                            &lbl_b,
+                            &cache.cs_proj_cache[m].0[b],
+                            &cache.cs_proj_cache[m].1[b],
+                            adj_mode,
+                            &bar_cs_fit_m[b],
+                            &mut bar_lbl_b,
+                            &mut cot.gamma_state[m * np * dim..(m + 1) * np * dim],
+                        );
+                        for p in 0..np {
+                            bar_cs_lbl[(m * np + p) * 5 + b] += bar_lbl_b[p];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Unfold bar_y_cva, bar_cs_lbl, and bar_z_cva into (bar_exp_net, beta_n0, d_sc_path, d_sb_path,
+    // bar_dv_dx_flat, bar_reset_flat).
+    if bar_y_cva.iter().any(|&x| x != 0.0)
+        || bar_cs_lbl.iter().any(|&x| x != 0.0)
+        || bar_z_cva.iter().any(|&x| x != 0.0)
+    {
+        unfold_cva_label_cotangents(
+            market,
+            options,
+            primal,
+            cache,
+            reset_slots,
+            times,
+            &bar_y_cva,
+            &bar_z_cva,
+            &bar_cs_lbl,
+            &mut bar_exp_net,
+            &mut cot,
+        );
+    }
+
+    // Step Rev 3: Pathwise SA-CCR & LEV30 -> (bar_exp_net, bar_v_direct, gamma_state, bar_opt_fwd, csa/capital).
+    for m in 0..nt {
+        for p in 0..np {
+            let idx = m * np + p;
+            let (be, bem) = (bar_ead[idx], bar_em_lr[idx]);
+            if be == 0.0 && bem == 0.0 {
+                continue;
+            }
+            let sc_n = &cache.saccr_cache[idx];
+            bar_exp_net[idx] += be * sc_n.d_ead_d_exp;
+            if matches!(
+                spec.leverage_exposure_mode,
+                DynamicLeverageExposureMode::Lev30SaCcr {
+                    recognize_cash_vm: false,
+                    ..
+                }
+            ) && spec.saccr_mode == DynamicSaCcrMode::PathwiseCre52
+            {
+                bar_v_direct[idx] += bem * sc_n.d_em_d_exp;
+            } else {
+                bar_exp_net[idx] += bem * sc_n.d_em_d_exp;
+            }
+            let b_addon = be * sc_n.d_ead_d_addon + bem * sc_n.d_em_d_addon;
+            if spec.saccr_mode == DynamicSaCcrMode::StaticAddonLegacy {
+                for f in 0..n_fx {
+                    cot.d_fx_addon[f] += b_addon * cache.legacy_addon_dfx[m * n_fx + f];
+                }
+            } else {
+                for f in 0..n_fx {
+                    let dfx = sc_n.d_addon_d_fx_state[f];
+                    if dfx != 0.0 {
+                        cot.gamma_state[idx * dim + primal.cam.fx_state_idx(f)] += b_addon * dfx;
+                    }
+                }
+                for &(opt_slot, dopt) in &sc_n.d_addon_d_opt_fwd {
+                    if dopt != 0.0 {
+                        cot.bar_opt_fwd_flat[(m * n_opt + opt_slot) * np + p] += b_addon * dopt;
+                    }
+                }
+                let b_rc_fl = be * sc_n.d_rc_d_th_mta_nica;
+                if b_rc_fl != 0.0 {
+                    cot.capital.d_saccr_nica -= b_rc_fl;
+                    if options.csa.is_some() {
+                        cot.csa.d_threshold_call += b_rc_fl;
+                        cot.csa.d_mta_call += b_rc_fl;
+                    }
+                }
+            }
+        }
+    }
+
+    // Step Rev 2: Unfold MPoR-CSA collateral & unpaid cashflow gap into (alpha_v, cf_cot, cf_date_cot, beta_n0, alpha_t0, csa).
+    for i in 0..(nt * np) {
+        cot.alpha_v[i] += bar_v_direct[i];
+    }
+    unfold_csa_cotangents_dyn(
+        market,
+        options,
+        primal,
+        cache,
+        &bar_exp_net,
+        &bar_c_all,
+        &mut cot,
+    );
+
+    Ok(cot)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unfold_cva_label_cotangents(
+    market: &CgXvaMarketInputs<f64>,
+    options: &DynamicCapitalKvaOptions<f64>,
+    primal: &DynPrimalPathData<f64>,
+    cache: &Pass1ReverseCache,
+    reset_slots: &[ResetSlotDesc],
+    times: &[f64],
+    bar_y: &[f64],
+    bar_z: &[f64],
+    bar_cs: &[f64],
+    bar_exp_net: &mut [f64],
+    cot: &mut DynMetricCotangents,
+) {
+    let (nt, np, dim) = (
+        times.len(),
+        primal.n0.len() / times.len(),
+        primal.cam.state_dim(),
+    );
+    let mode = options.capital.smooth_mode;
+    let z0_i = primal.cam.ir_state_idx(0);
+    let lgdc = market.lgd_counterparty;
+    let csa_lag = options.csa.as_ref().map_or(0, |c| c.mpor_steps);
+
+    // Precompute J_{k | m} for m = 0..nt and k = m..nt.
+    let mut j_cum: Vec<Vec<Vec<f64>>> = Vec::with_capacity(nt);
+    for m in 0..nt {
+        let mut row = vec![vec![0.0; dim * dim]; nt];
+        let mut cur = vec![0.0; dim * dim];
+        for i in 0..dim {
+            cur[i * dim + i] = 1.0;
+        }
+        row[m] = cur.clone();
+        for k in (m + 1)..nt {
+            cur = mat_mul_sq(&primal.j_step[k], &cur, dim);
+            row[k] = cur.clone();
+        }
+        j_cum.push(row);
+    }
+
+    let cr_h_vec = |cr_opt: Option<usize>, t: f64| -> Vec<f64> {
+        let mut h = vec![0.0; dim];
+        if let Some(k) = cr_opt {
+            let (zi, yi) = primal.cam.cr_state_indices(k);
+            h[zi] = -primal.cam.cr[k].h(t);
+            h[yi] = 1.0;
+        }
+        h
+    };
+    let h0_t: Vec<f64> = times.iter().map(|&t| primal.cam.ir[0].h(t)).collect();
+    let hc_t: Vec<Vec<f64>> = times
+        .iter()
+        .map(|&t| cr_h_vec(options.wwr.cpty_cr_idx, t))
+        .collect();
+    let hb_t: Vec<Vec<f64>> = times
+        .iter()
+        .map(|&t| cr_h_vec(options.wwr.own_cr_idx, t))
+        .collect();
+
+    let mut csa_dv = vec![0.0; if options.csa.is_some() { nt * np } else { 0 }];
+    if let Some(csa) = &options.csa {
+        for i in 0..(nt * np) {
+            csa_dv[i] = csa_partials_dyn(cache.csa_vlag[i], csa).0;
+        }
+    }
+
+    // Index reset slots by exposure step m for O(1) lookup.
+    let mut slot_offsets = vec![0usize; nt + 1];
+    for s in reset_slots {
+        slot_offsets[s.m + 1] += 1;
+    }
+    for m in 0..nt {
+        slot_offsets[m + 1] += slot_offsets[m];
+    }
+
+    let mut grad_v = vec![0.0; nt * dim];
+    let mut grad_c = vec![0.0; nt * dim];
+    let mut grad_e = vec![0.0; nt * dim];
+    let mut bar_grad_e = vec![0.0; nt * dim];
+    let mut bar_grad_v = vec![0.0; nt * dim];
+    let mut bar_grad_c = vec![0.0; nt * dim];
+
+    for p in 0..np {
+        for m in 0..nt {
+            let idx_m = m * np + p;
+            let by_m = bar_y[idx_m];
+            let bz_m = &bar_z[idx_m * dim..(idx_m + 1) * dim];
+            let bcs_m = &bar_cs[idx_m * 5..(idx_m + 1) * 5];
+            let any_z = bz_m.iter().any(|&x| x != 0.0);
+            let any_cs = bcs_m.iter().any(|&x| x != 0.0);
+            if by_m == 0.0 && !any_z && !any_cs {
+                continue;
+            }
+            let (n0_m, sc_m, sb_m) = (primal.n0[idx_m], primal.sc[idx_m], primal.sb[idx_m]);
+            let den_m = sc_m * sb_m;
+            if den_m <= 1e-18 {
+                continue;
+            }
+            let scale_m = n0_m / den_m;
+            let t_now = times[m];
+
+            // Scale factor (n0_m / (sc_m * sb_m)) adjoints from y_m, z_m, cs_m.
+            let mut b_scale = by_m * (cache.y_cva[idx_m] / scale_m);
+            if any_z {
+                for d in 0..dim {
+                    b_scale += bz_m[d] * (cache.z_cva[idx_m * dim + d] / scale_m);
+                }
+            }
+            if any_cs {
+                for b in 0..5 {
+                    b_scale += bcs_m[b] * (cache.cs_labels[idx_m * 5 + b] / scale_m);
+                }
+            }
+            cot.beta_n0[idx_m] += b_scale / den_m;
+            cot.d_sc_path[idx_m] -= b_scale * scale_m / sc_m;
+            cot.d_sb_path[idx_m] -= b_scale * scale_m / sb_m;
+
+            let mut b_u = by_m * scale_m;
+            let mut b_gu = vec![0.0; dim];
+            if any_z {
+                for d in 0..dim {
+                    let bnd = (if d == z0_i { h0_t[m] } else { 0.0 }) - hc_t[m][d] - hb_t[m][d];
+                    b_u += bz_m[d] * scale_m * bnd;
+                    b_gu[d] = bz_m[d] * scale_m;
+                }
+            }
+
+            // Recompute forward grad_v, grad_e on k = (m+1)..nt only if any_z.
+            if any_z {
+                for k in (m + 1)..nt {
+                    let idx_k = k * np + p;
+                    let j_mat = &j_cum[m][k];
+                    let dv_k = &primal.dv_dx_all[idx_k * dim..(idx_k + 1) * dim];
+                    for c in 0..dim {
+                        let mut s = 0.0;
+                        for r in 0..dim {
+                            s += j_mat[r * dim + c] * dv_k[r];
+                        }
+                        grad_v[k * dim + c] = s;
+                    }
+                    for rst in &primal.resets_all[idx_k] {
+                        if rst.reset_time >= t_now - time_tol(rst.reset_time.max(t_now)) {
+                            grad_v[k * dim + rst.state_idx] += rst.deriv;
+                        }
+                    }
+                }
+                if options.csa.is_some() {
+                    for k in (m + 1)..nt {
+                        let idx_k = k * np + p;
+                        let th = cache.csa_th[idx_k];
+                        let dv = csa_dv[idx_k];
+                        let om_th = 1.0 - th;
+                        let has_prev = k > m + 1;
+                        let has_lag = k >= csa_lag && (k - csa_lag) > m;
+                        for d in 0..dim {
+                            let mut gc = 0.0;
+                            if has_prev {
+                                gc += om_th * grad_c[(k - 1) * dim + d];
+                            }
+                            if has_lag {
+                                gc += th * dv * grad_v[(k - csa_lag) * dim + d];
+                            }
+                            grad_c[k * dim + d] = gc;
+                            grad_e[k * dim + d] = grad_v[k * dim + d] - gc;
+                        }
+                    }
+                } else if let Some(h) = market.csa_threshold {
+                    for k in (m + 1)..nt {
+                        let active = primal.v_all[k * np + p].abs() <= h;
+                        for d in 0..dim {
+                            grad_e[k * dim + d] = if active { grad_v[k * dim + d] } else { 0.0 };
+                        }
+                    }
+                } else {
+                    for k in (m + 1)..nt {
+                        for d in 0..dim {
+                            grad_e[k * dim + d] = grad_v[k * dim + d];
+                        }
+                    }
+                }
+                bar_grad_e.fill(0.0);
+            }
+
+            // Propagate b_u, b_gu, and bcs_m across future steps k = (m+1)..nt.
+            for k in (m + 1)..nt {
+                if cache.dts[k] <= 0.0 {
+                    continue;
+                }
+                let idx_k = k * np + p;
+                let idx_p = (k - 1) * np + p;
+                let (ep, dep, d2ep) = spos_mode(cache.exp_net[idx_k], mode);
+                let (sc_p, sb_p) = (primal.sc[idx_p], primal.sb[idx_p]);
+                let (sc_c, n0_k) = (primal.sc[idx_k], primal.n0[idx_k]);
+                let in0 = 1.0 / n0_k;
+                let dsc = sc_p - sc_c;
+                let w_k = lgdc * sb_p * dsc * in0;
+
+                // Accumulate scalar bar_du_k from b_u and numeraire/own-WWR terms in b_gu.
+                let mut b_du = b_u;
+                if any_z {
+                    b_du -= b_gu[z0_i] * h0_t[k];
+                    if options.wwr.own_cr_idx.is_some() {
+                        for d in 0..dim {
+                            let h_p_d = if k > m + 1 {
+                                let jp = &j_cum[m][k - 1];
+                                (0..dim)
+                                    .map(|r| jp[r * dim + d] * hb_t[k - 1][r])
+                                    .sum::<f64>()
+                            } else {
+                                hb_t[m][d]
+                            };
+                            b_du += b_gu[d] * h_p_d;
+                        }
+                    }
+                }
+                if b_du != 0.0 {
+                    bar_exp_net[idx_k] += b_du * w_k * dep;
+                    cot.beta_n0[idx_k] -= b_du * w_k * ep * in0;
+                    cot.d_sb_path[idx_p] += b_du * lgdc * dsc * ep * in0;
+                    cot.d_sc_path[idx_p] += b_du * lgdc * sb_p * ep * in0;
+                    cot.d_sc_path[idx_k] -= b_du * lgdc * sb_p * ep * in0;
+                }
+
+                // Exposure-gradient term in b_gu: w_k * dep * dot(b_gu, grad_e[k]).
+                if any_z {
+                    let dot_ge: f64 = (0..dim).map(|d| b_gu[d] * grad_e[k * dim + d]).sum();
+                    if dot_ge != 0.0 {
+                        let b_wg = dot_ge;
+                        // wg = w_k * dep
+                        bar_exp_net[idx_k] += b_wg * w_k * d2ep;
+                        let b_wk = b_wg * dep;
+                        cot.beta_n0[idx_k] -= b_wk * w_k * in0;
+                        cot.d_sb_path[idx_p] += b_wk * lgdc * dsc * in0;
+                        cot.d_sc_path[idx_p] += b_wk * lgdc * sb_p * in0;
+                        cot.d_sc_path[idx_k] -= b_wk * lgdc * sb_p * in0;
+                    }
+                    let wg = w_k * dep;
+                    for d in 0..dim {
+                        bar_grad_e[k * dim + d] += b_gu[d] * wg;
+                    }
+
+                    // WWR counterparty survival gradient term in b_gu.
+                    if options.wwr.cpty_cr_idx.is_some() {
+                        let jk = &j_cum[m][k];
+                        let (mut dot_hp, mut dot_hk) = (0.0, 0.0);
+                        for d in 0..dim {
+                            let h_k_d: f64 = (0..dim).map(|r| jk[r * dim + d] * hc_t[k][r]).sum();
+                            let h_p_d = if k > m + 1 {
+                                let jp = &j_cum[m][k - 1];
+                                (0..dim)
+                                    .map(|r| jp[r * dim + d] * hc_t[k - 1][r])
+                                    .sum::<f64>()
+                            } else {
+                                hc_t[m][d]
+                            };
+                            dot_hp += b_gu[d] * h_p_d;
+                            dot_hk += b_gu[d] * h_k_d;
+                        }
+                        let comb = sc_p * dot_hp - sc_c * dot_hk;
+                        let base = lgdc * sb_p * ep * in0;
+                        bar_exp_net[idx_k] += lgdc * sb_p * in0 * dep * comb;
+                        cot.beta_n0[idx_k] -= base * in0 * comb;
+                        cot.d_sb_path[idx_p] += lgdc * ep * in0 * comb;
+                        cot.d_sc_path[idx_p] += base * dot_hp;
+                        cot.d_sc_path[idx_k] -= base * dot_hk;
+                    }
+                }
+
+                // Credit-spread label term bcs_m:
+                if any_cs {
+                    let om_k = &primal.fmap.cr_omega[m + 1][k];
+                    let om_p = if k > m + 1 {
+                        primal.fmap.cr_omega[m + 1][k - 1]
+                    } else {
+                        [0.0; 5]
+                    };
+                    let mut sum_om_k = 0.0;
+                    let mut sum_om_p = 0.0;
+                    for b in 0..5 {
+                        let wb = bcs_m[b] * scale_m;
+                        sum_om_k += wb * om_k[b];
+                        sum_om_p += wb * om_p[b];
+                    }
+                    let term = sum_om_k * sc_c - sum_om_p * sc_p;
+                    let csw = sb_p * in0;
+                    bar_exp_net[idx_k] += csw * dep * term;
+                    cot.beta_n0[idx_k] -= csw * ep * in0 * term;
+                    cot.d_sb_path[idx_p] += ep * in0 * term;
+                    cot.d_sc_path[idx_k] += csw * ep * sum_om_k;
+                    cot.d_sc_path[idx_p] -= csw * ep * sum_om_p;
+                }
+            }
+
+            // Unfold bar_grad_e -> bar_grad_v -> (bar_dv_dx_flat, bar_reset_flat).
+            if any_z {
+                bar_grad_v.fill(0.0);
+                if options.csa.is_some() {
+                    bar_grad_c.fill(0.0);
+                    for k in ((m + 1)..nt).rev() {
+                        let idx_k = k * np + p;
+                        let th = cache.csa_th[idx_k];
+                        let dv = csa_dv[idx_k];
+                        let om_th = 1.0 - th;
+                        let has_prev = k > m + 1;
+                        let has_lag = k >= csa_lag && (k - csa_lag) > m;
+                        for d in 0..dim {
+                            let bge = bar_grad_e[k * dim + d];
+                            bar_grad_v[k * dim + d] += bge;
+                            let bgc = bar_grad_c[k * dim + d] - bge;
+                            if has_prev {
+                                bar_grad_c[(k - 1) * dim + d] += bgc * om_th;
+                            }
+                            if has_lag {
+                                bar_grad_v[(k - csa_lag) * dim + d] += bgc * th * dv;
+                            }
+                        }
+                    }
+                } else if let Some(h) = market.csa_threshold {
+                    for k in (m + 1)..nt {
+                        if primal.v_all[k * np + p].abs() <= h {
+                            for d in 0..dim {
+                                bar_grad_v[k * dim + d] += bar_grad_e[k * dim + d];
+                            }
+                        }
+                    }
+                } else {
+                    for k in (m + 1)..nt {
+                        for d in 0..dim {
+                            bar_grad_v[k * dim + d] += bar_grad_e[k * dim + d];
+                        }
+                    }
+                }
+
+                for k in (m + 1)..nt {
+                    let jk = &j_cum[m][k];
+                    for r in 0..dim {
+                        let mut s = 0.0;
+                        for c in 0..dim {
+                            s += jk[r * dim + c] * bar_grad_v[k * dim + c];
+                        }
+                        if s != 0.0 {
+                            cot.bar_dv_dx_flat[(k * dim + r) * np + p] += s;
+                        }
+                    }
+                    for slot_i in slot_offsets[k]..slot_offsets[k + 1] {
+                        let sl = reset_slots[slot_i];
+                        if sl.reset_time >= t_now - time_tol(sl.reset_time.max(t_now)) {
+                            cot.bar_reset_flat[slot_i * np + p] +=
+                                bar_grad_v[k * dim + sl.state_idx];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn unfold_csa_cotangents_dyn(
+    market: &CgXvaMarketInputs<f64>,
+    options: &DynamicCapitalKvaOptions<f64>,
+    primal: &DynPrimalPathData<f64>,
+    cache: &Pass1ReverseCache,
+    bar_e: &[f64],
+    bar_c: &[f64],
+    cot: &mut DynMetricCotangents,
+) {
+    let nt = cache.dts.len();
+    let np = primal.n0.len() / nt;
+    if let Some(csa) = &options.csa {
+        let (lag, inc_cf) = (csa.mpor_steps, csa.include_mpor_cashflow_gap);
+        for p in 0..np {
+            for m in 0..nt {
+                let idx = m * np + p;
+                let be = bar_e[idx];
+                if be == 0.0 {
+                    continue;
+                }
+                cot.alpha_v[idx] += be;
+                if inc_cf && lag == 0 {
+                    cot.cf_date_cot[idx] += be;
+                } else if inc_cf {
+                    let n0m = primal.n0[idx];
+                    for j in (m + 1).saturating_sub(lag)..=m {
+                        let ji = j * np + p;
+                        if j == m {
+                            cot.cf_cot[ji] += be;
+                        } else {
+                            let (n0j, cfj) = (primal.n0[ji], primal.cf_all[ji]);
+                            let r = n0m / n0j;
+                            cot.cf_cot[ji] += be * r;
+                            cot.beta_n0[idx] += be * (cfj / n0j);
+                            cot.beta_n0[ji] -= be * (cfj * r / n0j);
+                        }
+                    }
+                }
+            }
+            let mut apply_csa = |v: f64, w: f64, dst: Option<usize>| {
+                if w == 0.0 {
+                    return;
+                }
+                let (dv, dhc, dhp, dia) = csa_partials_dyn(v, csa);
+                cot.csa.d_threshold_call += w * dhc;
+                cot.csa.d_threshold_post += w * dhp;
+                cot.csa.d_independent_amount += w * dia;
+                if let Some(i) = dst {
+                    cot.alpha_v[i] += w * dv;
+                } else {
+                    cot.alpha_t0 += w * dv;
+                }
+            };
+            let mut carry = 0.0;
+            for m in (0..nt).rev() {
+                let idx = m * np + p;
+                let bc = bar_c[idx] - bar_e[idx] + carry;
+                let (bt, dm) = (bc * cache.csa_th[idx], cache.csa_dmta[idx]);
+                carry = bc * (1.0 - cache.csa_th[idx]);
+                if dm != 0.0 {
+                    if cache.csa_icall[idx] {
+                        cot.csa.d_mta_call += bc * dm;
+                    } else {
+                        cot.csa.d_mta_post += bc * dm;
+                    }
+                }
+                apply_csa(
+                    cache.csa_vlag[idx],
+                    bt,
+                    (m >= lag).then(|| (m - lag) * np + p),
+                );
+            }
+            apply_csa(primal.t0_mtm, carry, None);
+        }
+    } else if let Some(h) = market.csa_threshold {
+        for i in 0..(nt * np) {
+            if primal.v_all[i].abs() <= h {
+                cot.alpha_v[i] += bar_e[i];
+            }
+        }
+    } else {
+        for i in 0..(nt * np) {
+            cot.alpha_v[i] += bar_e[i];
+        }
+    }
+    for (is_none, dst, src) in [
+        (
+            options.wwr.cpty_cr_idx.is_none(),
+            &mut cot.d_sc0,
+            &mut cot.d_sc_path,
+        ),
+        (
+            options.wwr.own_cr_idx.is_none(),
+            &mut cot.d_sb0,
+            &mut cot.d_sb_path,
+        ),
+    ] {
+        if is_none {
+            for m in 0..nt {
+                dst[m] += src[m * np..(m + 1) * np].iter().sum::<f64>();
+            }
+            src.fill(0.0);
+        }
+    }
+}
+
+// ===========================================================================
+// 6. 8-Lane `ArenaTape<F64x8>` Prefix-Checkpointed SIMD AAD Engine
+// ===========================================================================
+
+impl DynamicCapitalSimdAadReport {
+    /// Pulls back `cva`, `kva`, `total_xva`, and `t0_mtm` gradients into par-quote sensitivities
+    /// via [`ql_ad::IftSystemSensitivity::vjp`].
+    pub fn try_pullback_to_par_quotes(
+        &self,
+        market: &CgXvaMarketInputs<f64>,
+        pullback: CgXvaParPullback<'_>,
+    ) -> DynResult<DynamicCapitalParQuoteSensitivities> {
+        let pb = |g: &DynamicCapitalGradientBundle| {
+            try_pullback_cg_xva_gradients_to_par_quotes(&g.ext.base, market, pullback)
+        };
+        Ok(DynamicCapitalParQuoteSensitivities {
+            d_cva_d_par_quotes: pb(&self.cva_gradients)?,
+            d_kva_d_par_quotes: pb(&self.kva_gradients)?,
+            d_total_xva_d_par_quotes: pb(&self.total_xva_gradients)?,
+            d_t0_mtm_d_par_quotes: pb(&self.t0_mtm_gradients)?,
+        })
+    }
+
+    /// Converts model IR step-alpha (or 1-pillar HW) sensitivities into market par swaption vegas.
+    pub fn try_convert_ir_par_swaption_vegas(
+        &self,
+        market: &CgXvaMarketInputs<f64>,
+        extensions: &CgXvaMarketExtensions<f64>,
+        specs: &[CgXvaSwaptionVegaParCurrencySpec],
+    ) -> DynResult<CgXvaParSwaptionVegaReport> {
+        Ok(try_convert_ir_par_swaption_vegas_ext(
+            market,
+            extensions,
+            &self.cva_gradients.ext,
+            &self.total_xva_gradients.ext,
+            &self.t0_mtm_gradients.ext,
+            specs,
+        )?)
+    }
+}
+
+/// Evaluates the full Dynamic Pathwise Basel III / Endgame Capital-Integrated XVA Engine and
+/// computes exact 8-lane `ArenaTape<F64x8>` prefix-checkpointed SIMD AAD gradients for
+/// `cva`, `kva`, `total_xva`, and `t0_mtm`, supporting both `FrozenSurrogate` and exact
+/// Cholesky `FullRegressionVjp`, plus optional [`CgXvaParPullback`] quote projection.
+///
+/// Wraps execution in [`SimdTapeScope::rollback_on_err`] and scopes Pass 2 inside
+/// [`SimdTapeScope::guard`], guaranteeing zero leaked SIMD tape nodes on success or error.
+pub fn try_compute_dynamic_capital_kva_simd_aad(
+    config: &CgXvaConfig,
+    market: &CgXvaMarketInputs<f64>,
+    extensions: &CgXvaMarketExtensions<f64>,
+    options: &DynamicCapitalKvaOptions<f64>,
+    trades: &[CgXvaTradeSpec],
+    exposure_times: &[f64],
+    pullback: Option<CgXvaParPullback<'_>>,
+) -> DynResult<DynamicCapitalSimdAadReport> {
+    SimdTapeScope::rollback_on_err(|| {
+        if options.inf_jy.is_some() {
+            return Err(DynamicCapitalKvaError::InvalidConfig(
+                "8-lane SIMD AAD does not currently differentiate DynamicInfJyOverlay; use try_evaluate_dynamic_capital_kva::<Dual<_>> or ::<TapeVar<f64>>".into(),
+            ));
+        }
+        if let Some(pb) = pullback {
+            validate_pullback(market, pb)?;
+        }
+        let layout = VolParamLayout::build(market, extensions);
+        let mut primal = evaluate_dynamic_primal_bundle(
+            config,
+            market,
+            extensions,
+            options,
+            trades,
+            exposure_times,
+            true,
+        )?;
+        let cache = primal.pass1_cache.take().ok_or_else(|| {
+            DynamicCapitalKvaError::InvalidConfig("missing Pass-1 reverse cache".into())
+        })?;
+        let (nt, np, dim) = (exposure_times.len(), config.n_paths, primal.cam.state_dim());
+        let reset_slots = build_reset_slot_table(&primal.resets_all, nt, np);
+
+        let mut cot_cva = compute_metric_cotangents_pass1(
+            TargetMetric::Cva,
+            config,
+            market,
+            options,
+            &primal,
+            &cache,
+            &reset_slots,
+            exposure_times,
+        )?;
+        let mut cot_kva = compute_metric_cotangents_pass1(
+            TargetMetric::Kva,
+            config,
+            market,
+            options,
+            &primal,
+            &cache,
+            &reset_slots,
+            exposure_times,
+        )?;
+        let mut cot_tot = compute_metric_cotangents_pass1(
+            TargetMetric::TotalXva,
+            config,
+            market,
+            options,
+            &primal,
+            &cache,
+            &reset_slots,
+            exposure_times,
+        )?;
+
+        // Fold Bermudan AMC stopping-time & continuation cotangents for cva, kva, total_xva, t0.
+        let fold_berm =
+            |c1: &mut DynMetricCotangents, c2: &mut DynMetricCotangents| -> BermudanFoldedOmegas {
+                let (mut t0_1, mut t0_2) = (c1.alpha_t0, c2.alpha_t0);
+                for (m, &t_m) in exposure_times.iter().enumerate() {
+                    if t_m <= time_tol(0.0) {
+                        t0_1 += c1.alpha_v[m * np..(m + 1) * np].iter().sum::<f64>();
+                        t0_2 += c2.alpha_v[m * np..(m + 1) * np].iter().sum::<f64>();
+                    }
+                }
+                fold_bermudan_cotangents_f64(
+                    &primal.berm_policies,
+                    exposure_times,
+                    &primal.grid.exp_to_sim,
+                    np,
+                    &primal.n0,
+                    t0_1,
+                    t0_2,
+                    &c1.alpha_v,
+                    &c2.alpha_v,
+                    Some(&c1.cf_cot),
+                    &c2.cf_cot,
+                    Some(&c1.cf_date_cot),
+                    Some(&c2.cf_date_cot),
+                    &mut c1.beta_n0,
+                    &mut c2.beta_n0,
+                )
+            };
+        let omegas_cva_tot = fold_berm(&mut cot_cva, &mut cot_tot);
+        let mut dummy_cot = DynMetricCotangents::zeros(nt, np, dim, market.fx_spots.len(), 0, 0);
+        let omegas_kva = fold_berm(&mut cot_kva, &mut dummy_cot);
+
+        // Compute prefix vol + correlation + WWR convexity Jacobians once in Dual<1>.
+        let inc_corr = options.compute_correlation_sensitivities || options.wwr.is_active();
+        let corr_f = extensions.resolved_correlation(market)?;
+        let (mut corr_pairs, mut corr_primals) = (Vec::new(), Vec::new());
+        if inc_corr {
+            for (i, r) in corr_f.iter().enumerate() {
+                for (j, &v) in r.iter().enumerate().skip(i + 1) {
+                    corr_pairs.push((i, j));
+                    corr_primals.push(v);
+                }
+            }
+        }
+        let init_vd = |opt: Option<usize>| -> Vec<LinearizedScalar> {
+            opt.map_or_else(Vec::new, |k| {
+                exposure_times
+                    .iter()
+                    .map(|&t| LinearizedScalar::from_primal(compute_cr_v_dom(&primal.cam, k, t)))
+                    .collect()
+            })
+        };
+        let (mut v_dom_c, mut v_dom_b) = (
+            init_vd(options.wwr.cpty_cr_idx),
+            init_vd(options.wwr.own_cr_idx),
+        );
+        let pjac = compute_prefix_vol_corr_jacobians_ext(
+            market,
+            extensions,
+            &layout,
+            &primal.cam,
+            trades,
+            &primal.grid.times,
+            exposure_times,
+            &corr_pairs,
+            true,
+            |pi, cam_d| {
+                for (idx, dst) in [
+                    (options.wwr.cpty_cr_idx, &mut v_dom_c),
+                    (options.wwr.own_cr_idx, &mut v_dom_b),
+                ] {
+                    if let Some(k) = idx {
+                        for (m, &t) in exposure_times.iter().enumerate() {
+                            dst[m].push_deriv(pi, compute_cr_v_dom(cam_d, k, t).d[0]);
+                        }
+                    }
+                }
+            },
+        )?;
+
+        // Pass 2: 8-lane SIMD prefix-checkpointed sweep on ArenaTape<F64x8>.
+        let (g_cva, g_kva, g_tot, g_t0, diagnostics) = run_dynamic_pass2_simd(
+            market,
+            extensions,
+            options,
+            &layout,
+            &primal,
+            trades,
+            exposure_times,
+            np,
+            &pjac.prop,
+            &pjac.trade_jacs,
+            corr_f.len(),
+            &corr_pairs,
+            &corr_primals,
+            &v_dom_c,
+            &v_dom_b,
+            &reset_slots,
+            &cot_cva,
+            &cot_kva,
+            &cot_tot,
+            &omegas_cva_tot.cva,
+            &omegas_kva.cva,
+            &omegas_cva_tot.tot,
+            &omegas_cva_tot.t0,
+        )?;
+
+        let mut report = DynamicCapitalSimdAadReport {
+            valuation: primal.valuation,
+            cva_gradients: g_cva,
+            kva_gradients: g_kva,
+            total_xva_gradients: g_tot,
+            t0_mtm_gradients: g_t0,
+            par_quote_sensitivities: None,
+            par_swaption_vegas: None,
+            diagnostics,
+            surrogate_adjoint_mode: options.surrogate_adjoint_mode,
+        };
+        if let Some(pb) = pullback {
+            report.par_quote_sensitivities = Some(report.try_pullback_to_par_quotes(market, pb)?);
+        }
+        if !extensions.swaption_vega_par_specs.is_empty() {
+            report.par_swaption_vegas = Some(report.try_convert_ir_par_swaption_vegas(
+                market,
+                extensions,
+                &extensions.swaption_vega_par_specs,
+            )?);
+        }
+        Ok(report)
+    })
+}
+
+type DynPass2Out = (
+    DynamicCapitalGradientBundle,
+    DynamicCapitalGradientBundle,
+    DynamicCapitalGradientBundle,
+    DynamicCapitalGradientBundle,
+    CgXvaSimdAadDiagnostics,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn run_dynamic_pass2_simd(
+    market: &CgXvaMarketInputs<f64>,
+    extensions: &CgXvaMarketExtensions<f64>,
+    options: &DynamicCapitalKvaOptions<f64>,
+    layout: &VolParamLayout,
+    primal: &DynPrimalPathData<f64>,
+    trades: &[CgXvaTradeSpec],
+    times: &[f64],
+    np: usize,
+    prop_jacs: &crate::cg_xva_checkpoint::PropagatorVolJacobians,
+    trade_jacs: &[TradeVolJacEntry],
+    corr_dim: usize,
+    corr_pairs: &[(usize, usize)],
+    corr_primals: &[f64],
+    v_dom_c: &[LinearizedScalar],
+    v_dom_b: &[LinearizedScalar],
+    reset_slots: &[ResetSlotDesc],
+    cot_cva: &DynMetricCotangents,
+    cot_kva: &DynMetricCotangents,
+    cot_tot: &DynMetricCotangents,
+    omega_cva: &[Vec<f64>],
+    omega_kva: &[Vec<f64>],
+    omega_tot: &[Vec<f64>],
+    omega_t0: &[Vec<f64>],
+) -> DynResult<DynPass2Out> {
+    let guard = SimdTapeScope::guard();
+    let res = SimdTapeScope::rollback_on_err(|| {
+        let (grid, cam) = (&primal.grid, &primal.cam);
+        let n_chunks = np.div_ceil(CG_XVA_SIMD_LANES);
+        let (n_sim, nt, state_dim, z0_idx) = (
+            grid.times.len(),
+            times.len(),
+            cam.state_dim(),
+            cam.ir_state_idx(0),
+        );
+        let n_opt = primal.saccr_layout.n_opt_obs;
+        let need_cfd = options.need_cf_date();
+
+        let any_opt_fwd = [cot_cva, cot_kva, cot_tot]
+            .iter()
+            .any(|c| c.bar_opt_fwd_flat.iter().any(|&x| x != 0.0));
+        let any_dv_dx = [cot_cva, cot_kva, cot_tot]
+            .iter()
+            .any(|c| c.bar_dv_dx_flat.iter().any(|&x| x != 0.0));
+        let any_reset = [cot_cva, cot_kva, cot_tot]
+            .iter()
+            .any(|c| c.bar_reset_flat.iter().any(|&x| x != 0.0));
+
+        let pfx = SimdPass2Prefix::build(
+            market,
+            extensions,
+            cam,
+            &primal.curves,
+            layout,
+            grid,
+            trades,
+            &primal.berm_policies,
+            times,
+            corr_primals,
+            prop_jacs,
+            trade_jacs,
+        )?;
+        let pricing = pfx.pricing(cam);
+        let vc_8: Vec<TapeVar8> = v_dom_c
+            .iter()
+            .map(|l| l.to_tape_var8(&pfx.p_deltas))
+            .collect();
+        let vb_8: Vec<TapeVar8> = v_dom_b
+            .iter()
+            .map(|l| l.to_tape_var8(&pfx.p_deltas))
+            .collect();
+        let cr_h = |o: Option<usize>| -> Vec<f64> {
+            o.map_or_else(Vec::new, |k| {
+                times.iter().map(|&t| cam.cr[k].h(t)).collect()
+            })
+        };
+        let (hc_c, hc_b) = (cr_h(options.wwr.cpty_cr_idx), cr_h(options.wwr.own_cr_idx));
+
+        // Prefix checkpoint mark + 4 SimdAdjointAccumulators (cva, kva, tot, t0).
+        SimdTapeScope::set_mark();
+        let prefix_tape_ops = SimdTapeScope::with_active(|tape| tape.mark());
+        let mut peak_tape_ops = prefix_tape_ops;
+
+        let [mut acc_cva, mut acc_kva, mut acc_tot, mut acc_t0] =
+            [0; 4].map(|_| SimdAdjointAccumulator::new());
+        SimdTapeScope::with_active(|tape| {
+            acc_cva.reset_for_mark(tape);
+            acc_kva.reset_for_mark(tape);
+            acc_tot.reset_for_mark(tape);
+            acc_t0.reset_for_mark(tape);
+        });
+
+        let mut scratch = SimdChunkScratch::new(n_sim, state_dim, grid.max_rank);
+        let [mut v_chunk, mut cf_chunk] = [0; 2].map(|_| vec![TapeVar8::zero(); nt]);
+        let mut n0_chunk = vec![TapeVar8::one(); nt];
+        let mut cfd_chunk = vec![TapeVar8::zero(); if need_cfd { nt } else { 0 }];
+        let mut sc_chunk = vec![
+            TapeVar8::one();
+            if options.wwr.cpty_cr_idx.is_some() {
+                nt
+            } else {
+                0
+            }
+        ];
+        let mut sb_chunk = vec![
+            TapeVar8::one();
+            if options.wwr.own_cr_idx.is_some() {
+                nt
+            } else {
+                0
+            }
+        ];
+        let mut opt_fwd_chunk = vec![TapeVar8::zero(); if any_opt_fwd { nt * n_opt } else { 0 }];
+        let mut dv_dx_chunk = vec![
+            TapeVar8::zero();
+            if any_dv_dx || any_reset {
+                nt * state_dim
+            } else {
+                0
+            }
+        ];
+        let mut reset_chunk = Vec::with_capacity(if any_reset { reset_slots.len() } else { 0 });
+        let [mut seeds_cva, mut seeds_kva, mut seeds_tot, mut seeds_t0] =
+            [0; 4].map(|_| Vec::new());
+
+        for b in 0..n_chunks {
+            let base_path = b * CG_XVA_SIMD_LANES;
+            let valid_lanes = (np - base_path).min(CG_XVA_SIMD_LANES);
+            let mut active_arr = [0.0; CG_XVA_SIMD_LANES];
+            active_arr[..valid_lanes].fill(1.0);
+            let active_seed = F64x8::from_array(active_arr);
+
+            scratch.advance(&pfx, grid, z0_idx, base_path, valid_lanes);
+            let (states_chunk, num_chunk) = (&scratch.states, &scratch.nums);
+            let state_at =
+                |idx, ts| lookup_state_at_time(&grid.times, states_chunk, state_dim, idx, ts);
+            reset_chunk.clear();
+
+            let mut prev_t_chunk = 0.0_f64;
+            for (m, (&t_m, &sim_k)) in times.iter().zip(&grid.exp_to_sim).enumerate() {
+                let dt = t_m - prev_t_chunk;
+                let n0_m = num_chunk[sim_k];
+                n0_chunk[m] = n0_m;
+                let st = &states_chunk[sim_k * state_dim..(sim_k + 1) * state_dim];
+                if let Some(k) = options.wwr.cpty_cr_idx {
+                    let (zi, yi) = cam.cr_state_indices(k);
+                    sc_chunk[m] = pfx.sc_8[m] * (st[zi] * (-hc_c[m]) + st[yi] - vc_8[m]).exp();
+                }
+                if let Some(k) = options.wwr.own_cr_idx {
+                    let (zi, yi) = cam.cr_state_indices(k);
+                    sb_chunk[m] = pfx.sb_8[m] * (st[zi] * (-hc_b[m]) + st[yi] - vb_8[m]).exp();
+                }
+                if any_opt_fwd {
+                    eval_option_fwds_simd_step(
+                        &pricing,
+                        trades,
+                        &primal.saccr_layout,
+                        t_m,
+                        st,
+                        &mut opt_fwd_chunk[m * n_opt..(m + 1) * n_opt],
+                    );
+                }
+                if any_dv_dx || any_reset {
+                    dv_dx_chunk[m * state_dim..(m + 1) * state_dim].fill(TapeVar8::zero());
+                }
+                let t_dlo = need_cfd
+                    .then(|| date_window_lo(t_m, prev_t_chunk))
+                    .flatten();
+                let (mut v, mut cf, mut cfd) =
+                    (TapeVar8::zero(), TapeVar8::zero(), TapeVar8::zero());
+                for (ti, tr) in trades.iter().enumerate() {
+                    v += pricing.eval_trade(ti, tr, m + 1, t_m, st, state_at);
+                    let cf_at = |lo| {
+                        pricing.eval_trade_cashflows_in_interval(
+                            ti,
+                            tr,
+                            lo,
+                            t_m,
+                            &grid.times,
+                            states_chunk,
+                            num_chunk,
+                            n0_m,
+                        )
+                    };
+                    if dt > 0.0 {
+                        cf += cf_at(prev_t_chunk);
+                    }
+                    if let Some(tl) = t_dlo {
+                        cfd += cf_at(tl);
+                    }
+                    if any_dv_dx || any_reset {
+                        eval_trade_state_grad_simd(
+                            &pricing,
+                            tr,
+                            ti,
+                            m + 1,
+                            t_m,
+                            st,
+                            state_at,
+                            &mut dv_dx_chunk[m * state_dim..(m + 1) * state_dim],
+                            &mut reset_chunk,
+                        );
+                    }
+                }
+                eval_berm_physical_simd_step(
+                    &pricing,
+                    &primal.berm_policies,
+                    &grid.times,
+                    states_chunk,
+                    num_chunk,
+                    sim_k,
+                    base_path,
+                    valid_lanes,
+                    prev_t_chunk,
+                    t_m,
+                    t_dlo,
+                    n0_m,
+                    &mut v,
+                    &mut cf,
+                    need_cfd.then_some(&mut cfd),
+                );
+                v_chunk[m] = v;
+                cf_chunk[m] = cf;
+                if need_cfd {
+                    cfd_chunk[m] = cfd;
+                }
+                prev_t_chunk = t_m;
+            }
+
+            collect_berm_exercise_seeds_simd(
+                &pricing,
+                &primal.berm_policies,
+                omega_cva,
+                omega_tot,
+                omega_t0,
+                np,
+                base_path,
+                valid_lanes,
+                states_chunk,
+                num_chunk,
+                &mut seeds_cva,
+                &mut seeds_tot,
+                &mut seeds_t0,
+            );
+            let mut dummy_t = Vec::new();
+            let mut dummy_0 = Vec::new();
+            collect_berm_exercise_seeds_simd(
+                &pricing,
+                &primal.berm_policies,
+                omega_kva,
+                omega_tot,
+                omega_t0,
+                np,
+                base_path,
+                valid_lanes,
+                states_chunk,
+                num_chunk,
+                &mut seeds_kva,
+                &mut dummy_t,
+                &mut dummy_0,
+            );
+
+            let chunk_base_len = SimdTapeScope::with_active(|tape| tape.len());
+            peak_tape_ops = peak_tape_ops.max(chunk_base_len);
+            let sweep_ctx = ChunkSweepCtx {
+                chunk_base_len,
+                mark: prefix_tape_ops,
+                base_path,
+                valid_lanes,
+                n_paths: np,
+                active_seed,
+            };
+
+            let prop_one = |acc: &mut SimdAdjointAccumulator,
+                            cot: &DynMetricCotangents,
+                            bm: &[(TapeVar8, F64x8)],
+                            pk: &mut usize|
+             -> DynResult<()> {
+                let extra: [(&[TapeVar8], &[f64]); 6] = [
+                    (&cfd_chunk, &cot.cf_date_cot),
+                    (&sc_chunk, &cot.d_sc_path),
+                    (&sb_chunk, &cot.d_sb_path),
+                    (&opt_fwd_chunk, &cot.bar_opt_fwd_flat),
+                    (&dv_dx_chunk, &cot.bar_dv_dx_flat),
+                    (
+                        if reset_chunk.len() == reset_slots.len() {
+                            &reset_chunk
+                        } else {
+                            &[]
+                        },
+                        &cot.bar_reset_flat,
+                    ),
+                ];
+                propagate_chunk_metric(
+                    acc,
+                    &sweep_ctx,
+                    pk,
+                    &v_chunk,
+                    &cf_chunk,
+                    &n0_chunk,
+                    states_chunk,
+                    &grid.exp_to_sim,
+                    state_dim,
+                    Some((&cot.alpha_v, &cot.beta_n0)),
+                    Some(&cot.cf_cot),
+                    &extra,
+                    Some(&cot.gamma_state),
+                    bm,
+                )?;
+                Ok(())
+            };
+
+            prop_one(&mut acc_cva, cot_cva, &seeds_cva, &mut peak_tape_ops)?;
+            prop_one(&mut acc_kva, cot_kva, &seeds_kva, &mut peak_tape_ops)?;
+            prop_one(&mut acc_tot, cot_tot, &seeds_tot, &mut peak_tape_ops)?;
+            if !seeds_t0.is_empty() {
+                propagate_chunk_metric(
+                    &mut acc_t0,
+                    &sweep_ctx,
+                    &mut peak_tape_ops,
+                    &v_chunk,
+                    &cf_chunk,
+                    &n0_chunk,
+                    states_chunk,
+                    &grid.exp_to_sim,
+                    state_dim,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    &seeds_t0,
+                )?;
+            }
+            SimdTapeScope::rewind_to_mark();
+        }
+
+        // Prefix-level seeds in lane 0 + mark-to-start sweep.
+        let lane0_seed = |w: f64| F64x8::from_array([w, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        SimdTapeScope::with_active(|tape| -> DynResult<()> {
+            let seed_prefix =
+                |acc: &mut SimdAdjointAccumulator, var: TapeVar8, w: f64| -> DynResult<()> {
+                    if w != 0.0 && var.idx != CONST_IDX {
+                        acc.try_propagate_to_mark_with_seed(tape, var, lane0_seed(w))
+                            .map_err(|e| DynamicCapitalKvaError::InvalidConfig(e.to_string()))?;
+                    }
+                    Ok(())
+                };
+            for (acc, cot) in [
+                (&mut acc_cva, cot_cva),
+                (&mut acc_kva, cot_kva),
+                (&mut acc_tot, cot_tot),
+            ] {
+                for m in 0..nt {
+                    seed_prefix(acc, pfx.df0_8[m], cot.d_df0[m])?;
+                    seed_prefix(acc, pfx.sc_8[m], cot.d_sc0[m])?;
+                    seed_prefix(acc, pfx.sb_8[m], cot.d_sb0[m])?;
+                }
+                for (v, w) in [
+                    (pfx.t0_8, cot.alpha_t0),
+                    (pfx.handles.funding_borrow_spread, cot.d_borrow),
+                    (pfx.handles.funding_lend_spread, cot.d_lend),
+                    (pfx.handles.im_funding_spread, cot.d_im),
+                ] {
+                    seed_prefix(acc, v, w)?;
+                }
+                for (f, &w) in cot.d_fx_addon.iter().enumerate() {
+                    seed_prefix(acc, pfx.handles.fx_spots[f], w)?;
+                }
+            }
+            seed_prefix(&mut acc_t0, pfx.t0_8, 1.0)?;
+
+            acc_cva.propagate_mark_to_start(tape);
+            acc_kva.propagate_mark_to_start(tape);
+            acc_tot.propagate_mark_to_start(tape);
+            acc_t0.propagate_mark_to_start(tape);
+            Ok(())
+        })?;
+
+        let extract_corr = |adj: &SimdAdjointResult| -> DynResult<Vec<Vec<f64>>> {
+            if corr_pairs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut dc = vec![vec![0.0; corr_dim]; corr_dim];
+            for (&(i, j), &var) in corr_pairs.iter().zip(&pfx.extra_vars) {
+                let g = adj.reduce_lanes_to_f64(var.idx);
+                if !g.is_finite() {
+                    return Err(DynamicCapitalKvaError::NonFinite(
+                        "correlation adjoint".into(),
+                    ));
+                }
+                (dc[i][j], dc[j][i]) = (g, g);
+            }
+            Ok(dc)
+        };
+        let check_fin = |c: &DynMetricCotangents| -> DynResult<()> {
+            let csa_ok = [
+                c.csa.d_threshold_call,
+                c.csa.d_threshold_post,
+                c.csa.d_mta_call,
+                c.csa.d_mta_post,
+                c.csa.d_independent_amount,
+                c.csa.d_csa_spread,
+            ]
+            .iter()
+            .all(|x| x.is_finite());
+            if !csa_ok || !c.capital.all_finite() {
+                return Err(DynamicCapitalKvaError::NonFinite(
+                    "CSA or capital parameter gradient".into(),
+                ));
+            }
+            Ok(())
+        };
+        check_fin(cot_cva)?;
+        check_fin(cot_kva)?;
+        check_fin(cot_tot)?;
+
+        let (r_cva, r_kva, r_tot, r_t0) = (
+            acc_cva.into_result(),
+            acc_kva.into_result(),
+            acc_tot.into_result(),
+            acc_t0.into_result(),
+        );
+        let mk_bundle = |r: &SimdAdjointResult,
+                         csa: CgXvaCsaGradients,
+                         capital: DynamicCapitalParamGradients|
+         -> DynResult<DynamicCapitalGradientBundle> {
+            Ok(DynamicCapitalGradientBundle {
+                ext: extract_extended_gradient_bundle_from_simd(r, &pfx.handles)?,
+                d_correlation: extract_corr(r)?,
+                csa,
+                capital,
+            })
+        };
+        Ok((
+            mk_bundle(&r_cva, cot_cva.csa, cot_cva.capital)?,
+            mk_bundle(&r_kva, cot_kva.csa, cot_kva.capital)?,
+            mk_bundle(&r_tot, cot_tot.csa, cot_tot.capital)?,
+            mk_bundle(
+                &r_t0,
+                CgXvaCsaGradients::default(),
+                DynamicCapitalParamGradients::default(),
+            )?,
+            CgXvaSimdAadDiagnostics {
+                simd_lanes: CG_XVA_SIMD_LANES,
+                n_simd_chunks: n_chunks,
+                prefix_tape_ops,
+                peak_tape_ops,
+            },
+        ))
+    });
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+    res
+}

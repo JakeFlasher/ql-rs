@@ -59,6 +59,9 @@ pub use dodgson_kainth::*;
 pub mod dated_jy3f;
 pub use dated_jy3f::*;
 
+pub mod sv_jy_inflation;
+pub use sv_jy_inflation::*;
+
 pub type ZeroInflationFixings = MonthlyCpiHistory;
 pub type MonthlyZeroInflationCurve<T = f64> = MonthlyZeroCurve<T>;
 

@@ -1,0 +1,1351 @@
+use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar, try_ift_lift_1d};
+use ql_math::brent_solve;
+use ql_portfolio::{
+    CcpWaterfallSpec, ClearingEquilibriumBranch, LiquidationDriver, MAX_SYSTEMIC_ASSETS,
+    MAX_SYSTEMIC_INSTITUTIONS, NodeRegime, PriceImpactModel, SystemicClearingConfig,
+    SystemicClearingError, SystemicClearingSpec, SystemicStressScenario, VmghPlacement,
+    try_compute_differential_debtrank, try_run_systemic_stress_sweep,
+    try_solve_systemic_clearing_branch, try_solve_systemic_clearing_firesale,
+};
+
+fn base_eisenberg_noe_spec(
+    e: Vec<f64>,
+    l: Vec<Vec<f64>>,
+    l_ext: Vec<f64>,
+) -> SystemicClearingSpec<f64> {
+    let n = e.len();
+    SystemicClearingSpec {
+        liquid_buffers: e,
+        illiquid_holdings: Vec::new(),
+        initial_prices: Vec::new(),
+        interbank_liabilities: l,
+        external_liabilities: l_ext,
+        liquid_recovery_alpha: vec![1.0; n],
+        illiquid_recovery_beta: vec![1.0; n],
+        liquidation_weights: Vec::new(),
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: Vec::new(),
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    }
+}
+
+/// Independent textbook Eisenberg--Noe (2001) finite-N Fictitious Default Algorithm
+/// using nalgebra dense LU for exact cross-verification.
+fn reference_eisenberg_noe_fda(e: &[f64], l: &[Vec<f64>], l_ext: &[f64]) -> Vec<f64> {
+    let n = e.len();
+    let bar_p: Vec<f64> = (0..n)
+        .map(|i| l[i].iter().sum::<f64>() + l_ext[i])
+        .collect();
+    let mut pi = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        if bar_p[i] > 0.0 {
+            for j in 0..n {
+                pi[i][j] = l[i][j] / bar_p[i];
+            }
+        }
+    }
+
+    let mut p = bar_p.clone();
+    let mut default_set = vec![false; n];
+    for _ in 0..=n {
+        let mut new_defaults = false;
+        for i in 0..n {
+            if !default_set[i] {
+                let inflow: f64 = e[i] + (0..n).map(|k| pi[k][i] * p[k]).sum::<f64>();
+                if inflow < bar_p[i] - 1e-15 {
+                    default_set[i] = true;
+                    new_defaults = true;
+                }
+            }
+        }
+        if !new_defaults {
+            break;
+        }
+        let def_idx: Vec<usize> = (0..n).filter(|&i| default_set[i]).collect();
+        let d = def_idx.len();
+        let mut a = nalgebra::DMatrix::<f64>::zeros(d, d);
+        let mut b = nalgebra::DVector::<f64>::zeros(d);
+        for (r, &i) in def_idx.iter().enumerate() {
+            let mut rhs = e[i];
+            for k in 0..n {
+                if !default_set[k] {
+                    rhs += pi[k][i] * bar_p[k];
+                }
+            }
+            b[r] = rhs;
+            for (c, &k) in def_idx.iter().enumerate() {
+                a[(r, c)] = if r == c { 1.0 } else { 0.0 } - pi[k][i];
+            }
+        }
+        let sol = a.lu().solve(&b).expect("reference FDA LU must succeed");
+        for (r, &i) in def_idx.iter().enumerate() {
+            p[i] = sol[r];
+        }
+    }
+    p
+}
+
+fn convert_spec<T: Real, F: Fn(f64) -> T>(
+    s: &SystemicClearingSpec<f64>,
+    f: F,
+) -> SystemicClearingSpec<T> {
+    SystemicClearingSpec {
+        liquid_buffers: s.liquid_buffers.iter().copied().map(&f).collect(),
+        illiquid_holdings: s
+            .illiquid_holdings
+            .iter()
+            .map(|r| r.iter().copied().map(&f).collect())
+            .collect(),
+        initial_prices: s.initial_prices.iter().copied().map(&f).collect(),
+        interbank_liabilities: s
+            .interbank_liabilities
+            .iter()
+            .map(|r| r.iter().copied().map(&f).collect())
+            .collect(),
+        external_liabilities: s.external_liabilities.iter().copied().map(&f).collect(),
+        liquid_recovery_alpha: s.liquid_recovery_alpha.iter().copied().map(&f).collect(),
+        illiquid_recovery_beta: s.illiquid_recovery_beta.iter().copied().map(&f).collect(),
+        liquidation_weights: s
+            .liquidation_weights
+            .iter()
+            .map(|r| r.iter().copied().map(&f).collect())
+            .collect(),
+        leverage_caps: s.leverage_caps.iter().map(|opt| opt.map(&f)).collect(),
+        interbank_risk_weight: f(s.interbank_risk_weight),
+        impact_model: s.impact_model,
+        impact_gamma: s.impact_gamma.iter().copied().map(&f).collect(),
+        linear_price_floor_fraction: f(s.linear_price_floor_fraction),
+        ccp_waterfall: s.ccp_waterfall.as_ref().map(|c| CcpWaterfallSpec {
+            member_default_loss: c.member_default_loss.iter().copied().map(&f).collect(),
+            initial_margin: c.initial_margin.iter().copied().map(&f).collect(),
+            default_fund: c.default_fund.iter().copied().map(&f).collect(),
+            vmgh_eligible_gains: c.vmgh_eligible_gains.iter().copied().map(&f).collect(),
+            vmgh_haircut_cap: f(c.vmgh_haircut_cap),
+            skin_in_the_game: f(c.skin_in_the_game),
+            assessment_caps: c.assessment_caps.iter().copied().map(&f).collect(),
+            vmgh_placement: c.vmgh_placement,
+        }),
+    }
+}
+
+/// Independent check of the exact flow-of-funds conservation identity:
+/// sum_i E_i^* + sum_i p_i^{ext,*} + sum_{i in D} [(1-alpha_i) inflow_i + (1-beta_i) V_i(S^*)]
+/// == sum_i e_i + sum_{i,m} X_{im} S_m^*.
+fn assert_flow_of_funds_conservation(
+    spec: &SystemicClearingSpec<f64>,
+    eq: &ql_portfolio::SystemicClearingEquilibrium<f64>,
+    tol: f64,
+) {
+    let n = spec.liquid_buffers.len();
+    let m = spec.initial_prices.len();
+    let sum_eq: f64 = eq.equities.iter().sum();
+    let sum_ext: f64 = eq.external_payments.iter().sum();
+    let mut sum_dw = 0.0;
+    for i in 0..n {
+        if eq.regimes[i] == NodeRegime::Defaulting {
+            let inflow_i = eq.effective_buffers[i] + eq.interbank_inflows[i];
+            let v_i: f64 = (0..m)
+                .map(|a| spec.illiquid_holdings[i][a] * eq.clearing_prices[a])
+                .sum();
+            sum_dw += (1.0 - spec.liquid_recovery_alpha[i]) * inflow_i
+                + (1.0 - spec.illiquid_recovery_beta[i]) * v_i;
+        }
+    }
+    let lhs = sum_eq + sum_ext + sum_dw;
+    let sum_e: f64 = spec.liquid_buffers.iter().sum();
+    let sum_xs: f64 = (0..n)
+        .map(|i| {
+            (0..m)
+                .map(|a| spec.illiquid_holdings[i][a] * eq.clearing_prices[a])
+                .sum::<f64>()
+        })
+        .sum();
+    let rhs = sum_e + sum_xs;
+    let err = (lhs - rhs).abs();
+    assert!(
+        err < tol,
+        "flow-of-funds conservation failed: lhs={lhs:.15}, rhs={rhs:.15}, err={err:.3e}"
+    );
+    assert!(
+        eq.flow_of_funds_residual.abs() < tol,
+        "reported flow_of_funds_residual too large: {:.3e}",
+        eq.flow_of_funds_residual
+    );
+}
+
+// ============================================================================
+// Test 1: Pure Eisenberg-Noe Limit (gamma = 0, alpha = beta = 1)
+// ============================================================================
+
+#[test]
+fn test_1_pure_eisenberg_noe_ring_complete_and_asymmetric_fda() {
+    let cfg = SystemicClearingConfig::default();
+
+    // 1a. Closed-form symmetric N=5 ring: L_{i, (i+1)%N} = 100, l_ext = 25, e = 15.
+    // Every bank defaults with exact closed-form p_i = e / (1 - 100/125) = 15 / 0.2 = 75.
+    let n_ring = 5;
+    let mut l_ring = vec![vec![0.0; n_ring]; n_ring];
+    for i in 0..n_ring {
+        l_ring[i][(i + 1) % n_ring] = 100.0;
+    }
+    let spec_ring = base_eisenberg_noe_spec(vec![15.0; n_ring], l_ring.clone(), vec![25.0; n_ring]);
+    let rep_ring = try_solve_systemic_clearing_firesale(&spec_ring, &cfg).unwrap();
+    assert!(!rep_ring.has_multiple_equilibria);
+    assert!(
+        rep_ring.multiplicity_gap_l1 < 1e-13,
+        "ring p* != p_*: gap={:.3e}",
+        rep_ring.multiplicity_gap_l1
+    );
+    for i in 0..n_ring {
+        assert!((rep_ring.greatest.payments[i] - 75.0).abs() < 1e-13);
+        assert!((rep_ring.least.payments[i] - 75.0).abs() < 1e-13);
+        assert_eq!(rep_ring.greatest.regimes[i], NodeRegime::Defaulting);
+    }
+    assert_flow_of_funds_conservation(&spec_ring, &rep_ring.greatest, 1e-12);
+
+    // 1b. Complete graph K_6 with mixed solvent & defaulting banks:
+    // Each bank owes 20 to each other bank (100 interbank) + 20 external (bar_p = 120).
+    // Banks 0,1,2 have large buffers (solvent); banks 3,4,5 have small buffers (defaulting).
+    // Closed-form for defaulting cluster D={3,4,5}:
+    // Each j in D receives 3 * 20 = 60 from solvent banks + (1/6)*sum_{k in D, k != j} p_k.
+    // With symmetric e_D = [4.0, 4.0, 4.0]: p_D = 4 + 60 + (2/6) p_D => (2/3) p_D = 64 => p_D = 96.
+    let n_k6 = 6;
+    let mut l_k6 = vec![vec![20.0; n_k6]; n_k6];
+    for (i, row) in l_k6.iter_mut().enumerate() {
+        row[i] = 0.0;
+    }
+    let e_k6 = vec![40.0, 45.0, 50.0, 4.0, 4.0, 4.0];
+    let l_ext_k6 = vec![20.0; n_k6];
+    let spec_k6 = base_eisenberg_noe_spec(e_k6.clone(), l_k6.clone(), l_ext_k6.clone());
+    let rep_k6 = try_solve_systemic_clearing_firesale(&spec_k6, &cfg).unwrap();
+    let ref_k6 = reference_eisenberg_noe_fda(&e_k6, &l_k6, &l_ext_k6);
+
+    assert!(!rep_k6.has_multiple_equilibria);
+    assert!(rep_k6.multiplicity_gap_l1 < 1e-13);
+    for i in 0..n_k6 {
+        let expected = if i < 3 { 120.0 } else { 96.0 };
+        assert!((rep_k6.greatest.payments[i] - expected).abs() < 1e-13);
+        assert!((rep_k6.least.payments[i] - expected).abs() < 1e-13);
+        assert!((rep_k6.greatest.payments[i] - ref_k6[i]).abs() < 1e-13);
+    }
+    assert_flow_of_funds_conservation(&spec_k6, &rep_k6.greatest, 1e-12);
+
+    // 1c. Asymmetric 8-bank multi-wave cascade with positive illiquid holdings at gamma = 0:
+    // Must match exact finite-N FDA (with effective buffer e_i + sum_m X_{im} S_{m,0}) to < 1e-13.
+    let e_asym = vec![1.0, 5.0, 8.0, 22.0, 3.0, 12.0, 35.0, 2.0];
+    let x_asym = vec![
+        vec![2.0, 1.0],
+        vec![1.5, 0.5],
+        vec![0.0, 3.0],
+        vec![4.0, 2.0],
+        vec![1.0, 0.0],
+        vec![2.0, 2.0],
+        vec![5.0, 1.0],
+        vec![0.5, 0.5],
+    ];
+    let s0_asym = vec![10.0, 8.0];
+    let l_asym = vec![
+        vec![0.0, 40.0, 25.0, 10.0, 0.0, 15.0, 0.0, 10.0],
+        vec![15.0, 0.0, 35.0, 20.0, 10.0, 0.0, 5.0, 0.0],
+        vec![5.0, 10.0, 0.0, 30.0, 25.0, 15.0, 0.0, 5.0],
+        vec![0.0, 5.0, 15.0, 0.0, 10.0, 20.0, 10.0, 0.0],
+        vec![20.0, 0.0, 10.0, 15.0, 0.0, 25.0, 10.0, 15.0],
+        vec![10.0, 20.0, 0.0, 10.0, 15.0, 0.0, 20.0, 5.0],
+        vec![0.0, 0.0, 10.0, 15.0, 5.0, 10.0, 0.0, 10.0],
+        vec![30.0, 15.0, 10.0, 0.0, 20.0, 5.0, 0.0, 0.0],
+    ];
+    let l_ext_asym = vec![20.0, 15.0, 12.0, 18.0, 10.0, 14.0, 25.0, 16.0];
+    let e_total_asym: Vec<f64> = (0..8)
+        .map(|i| e_asym[i] + x_asym[i][0] * s0_asym[0] + x_asym[i][1] * s0_asym[1])
+        .collect();
+    let ref_asym = reference_eisenberg_noe_fda(&e_total_asym, &l_asym, &l_ext_asym);
+
+    let spec_asym = SystemicClearingSpec {
+        liquid_buffers: e_asym,
+        illiquid_holdings: x_asym,
+        initial_prices: s0_asym,
+        interbank_liabilities: l_asym,
+        external_liabilities: l_ext_asym,
+        liquid_recovery_alpha: vec![1.0; 8],
+        illiquid_recovery_beta: vec![1.0; 8],
+        liquidation_weights: Vec::new(),
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: vec![0.0, 0.0],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+    let rep_asym = try_solve_systemic_clearing_firesale(&spec_asym, &cfg).unwrap();
+    assert!(!rep_asym.has_multiple_equilibria);
+    assert!(
+        rep_asym.multiplicity_gap_l1 < 1e-13,
+        "asymmetric EN gap={:.3e}",
+        rep_asym.multiplicity_gap_l1
+    );
+    for i in 0..8 {
+        assert!(
+            (rep_asym.greatest.payments[i] - ref_asym[i]).abs() < 1e-13,
+            "node {i}: got {}, ref {}",
+            rep_asym.greatest.payments[i],
+            ref_asym[i]
+        );
+        assert!((rep_asym.least.payments[i] - ref_asym[i]).abs() < 1e-13);
+    }
+    assert_flow_of_funds_conservation(&spec_asym, &rep_asym.greatest, 1e-12);
+}
+
+// ============================================================================
+// Test 2: Flow-of-Funds Conservation Across Arbitrary Topologies, Impact Models,
+// All 4 Regimes (S_0, S_liq, S_1, D_+), and All CCP Waterfall Modes
+// ============================================================================
+
+fn build_rich_coupled_spec(vmgh_placement: VmghPlacement) -> SystemicClearingSpec<f64> {
+    // 5-bank, 2-asset network engineered to populate ALL 4 active regimes simultaneously:
+    // - Node 0: Defaulting (D_+) with alpha=0.80, beta=0.75, generating CCP loss c_0 = 85.0
+    // - Node 1: Solvent interior partial liquidation driven by CashShortfall (S_liq(cash))
+    // - Node 2: Solvent interior partial liquidation driven by LeverageCap (S_liq(leverage))
+    // - Node 3: Solvent full liquidation forced by tight LeverageCap (S_1)
+    // - Node 4: Solvent zero liquidation cash-rich bank (S_0)
+    let l = vec![
+        vec![0.0, 25.0, 20.0, 15.0, 10.0], // bar_p_0 = 70 + 50 = 120
+        vec![5.0, 0.0, 30.0, 10.0, 15.0],  // bar_p_1 = 60 + 40 = 100
+        vec![0.0, 15.0, 0.0, 40.0, 20.0],  // bar_p_2 = 75 + 25 = 100
+        vec![0.0, 10.0, 50.0, 0.0, 15.0],  // bar_p_3 = 75 + 20 = 95
+        vec![0.0, 20.0, 35.0, 55.0, 0.0],  // bar_p_4 = 110 + 10 = 120
+    ];
+    let l_ext = vec![50.0, 40.0, 25.0, 20.0, 10.0];
+    let e = vec![10.0, 30.0, 42.0, 25.0, 140.0];
+    let x = vec![
+        vec![2.0, 1.5], // Node 0: ~35 value at S0=[10,10], far insolvent vs bar_p=120
+        vec![3.0, 2.0], // Node 1: cash shortfall ~20, liquidates interior fraction
+        vec![2.5, 2.0], // Node 2: ib_inflow ~125 > bar_p=100 (no cash shortfall!), leverage binds interior
+        vec![1.5, 1.0], // Node 3: ib_inflow ~115, equity ~45, tight leverage cap forces theta=1 (S_1)
+        vec![2.0, 1.0], // Node 4: huge cash buffer e_4=140, theta=0 (S_0)
+    ];
+
+    SystemicClearingSpec {
+        liquid_buffers: e,
+        illiquid_holdings: x,
+        initial_prices: vec![10.0, 10.0],
+        interbank_liabilities: l,
+        external_liabilities: l_ext,
+        liquid_recovery_alpha: vec![0.80, 0.90, 0.85, 0.88, 0.95],
+        illiquid_recovery_beta: vec![0.75, 0.85, 0.80, 0.82, 0.90],
+        liquidation_weights: vec![
+            vec![1.0, 1.0],
+            vec![0.9, 0.8],
+            vec![1.0, 0.85],
+            vec![0.95, 1.0],
+            vec![1.0, 1.0],
+        ],
+        leverage_caps: vec![None, None, Some(1.60), Some(1.30), Some(10.0)],
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: vec![0.025, 0.030],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: Some(CcpWaterfallSpec {
+            member_default_loss: vec![85.0, 20.0, 15.0, 15.0, 10.0],
+            initial_margin: vec![25.0, 15.0, 12.0, 12.0, 10.0],
+            default_fund: vec![12.0, 6.0, 5.0, 5.0, 4.0],
+            vmgh_eligible_gains: vec![5.0, 4.0, 3.0, 2.0, 2.0],
+            vmgh_haircut_cap: 0.75,
+            skin_in_the_game: 8.0,
+            assessment_caps: vec![10.0, 5.0, 4.0, 4.0, 3.0],
+            vmgh_placement,
+        }),
+    }
+}
+
+#[test]
+fn test_2_flow_of_funds_conservation_across_topologies_regimes_and_ccp() {
+    let cfg = SystemicClearingConfig::default();
+
+    // 2a. Verify all 3 VMGH waterfall placements AND all 4 active regimes simultaneously.
+    for placement in [
+        VmghPlacement::AfterDefaulterIm,
+        VmghPlacement::BeforeMutualization,
+        VmghPlacement::AfterAssessmentCalls,
+    ] {
+        let spec = build_rich_coupled_spec(placement);
+        let rep = try_solve_systemic_clearing_firesale(&spec, &cfg).unwrap();
+
+        assert_flow_of_funds_conservation(&spec, &rep.greatest, 1e-12);
+        assert_flow_of_funds_conservation(&spec, &rep.least, 1e-12);
+
+        // Verify all 4 regimes appear in the Greatest equilibrium.
+        assert_eq!(rep.greatest.regimes[0], NodeRegime::Defaulting);
+        assert_eq!(
+            rep.greatest.regimes[1],
+            NodeRegime::SolventPartialLiquidation {
+                driver: LiquidationDriver::CashShortfall
+            }
+        );
+        assert_eq!(
+            rep.greatest.regimes[2],
+            NodeRegime::SolventPartialLiquidation {
+                driver: LiquidationDriver::LeverageCap
+            }
+        );
+        assert_eq!(rep.greatest.regimes[3], NodeRegime::SolventFullLiquidation);
+        assert_eq!(rep.greatest.regimes[4], NodeRegime::SolventNoLiquidation);
+
+        // Verify CCP waterfall accounting identity:
+        // total_defaulter_loss == IM + VMGH + def_DF + SITG + surv_DF + assess + uncovered.
+        let ccp = rep.greatest.ccp_outcome.as_ref().unwrap();
+        let ccp_sum = ccp.defaulter_im_used
+            + ccp.vmgh_used
+            + ccp.defaulter_df_used
+            + ccp.ccp_sitg_used
+            + ccp.surviving_df_mutualized
+            + ccp.assessment_calls_used
+            + ccp.uncovered_ccp_loss;
+        assert!(
+            (ccp.total_defaulter_loss - ccp_sum).abs() < 1e-12,
+            "CCP waterfall accounting mismatch for {placement:?}: {} vs {}",
+            ccp.total_defaulter_loss,
+            ccp_sum
+        );
+        assert!(ccp.surviving_df_mutualized > 0.0);
+        assert!(ccp.assessment_calls_used > 0.0);
+        assert!(ccp.vmgh_used > 0.0);
+    }
+
+    // 2b. Extreme CCP cascade where surviving member CCP call EXCEEDS liquid buffer (tau_j > e_j)
+    // and triggers a second-round member default! Conservation must STILL hold to < 1e-12.
+    let mut extreme = build_rich_coupled_spec(VmghPlacement::AfterDefaulterIm);
+    extreme.liquid_buffers[1] = 2.0; // smaller than CCP charge => tau_debt > 0!
+    extreme.ccp_waterfall.as_mut().unwrap().member_default_loss[0] = 180.0;
+    extreme.ccp_waterfall.as_mut().unwrap().assessment_caps = vec![40.0; 5];
+    let rep_ext = try_solve_systemic_clearing_firesale(&extreme, &cfg).unwrap();
+    assert_flow_of_funds_conservation(&extreme, &rep_ext.greatest, 1e-12);
+    assert_flow_of_funds_conservation(&extreme, &rep_ext.least, 1e-12);
+    // Confirm second-round default occurred beyond Node 0.
+    let def_count = rep_ext
+        .greatest
+        .regimes
+        .iter()
+        .filter(|&&r| r == NodeRegime::Defaulting)
+        .count();
+    assert!(
+        def_count >= 2,
+        "expected CCP-triggered cascade default, got {def_count}"
+    );
+
+    // 2c. Clipped-linear impact model with one unclipped asset and one floor-clipped asset.
+    let mut linear = build_rich_coupled_spec(VmghPlacement::BeforeMutualization);
+    linear.impact_model = PriceImpactModel::ClippedLinear;
+    linear.linear_price_floor_fraction = 0.25;
+    linear.impact_gamma = vec![0.03, 0.35]; // Asset 1 hits 0.25 floor!
+    let rep_lin = try_solve_systemic_clearing_firesale(&linear, &cfg).unwrap();
+    assert!(
+        (rep_lin.greatest.clearing_prices[1] - 2.5).abs() < 1e-12,
+        "asset 1 should clip at floor 0.25 * 10 = 2.5, got {}",
+        rep_lin.greatest.clearing_prices[1]
+    );
+    assert_flow_of_funds_conservation(&linear, &rep_lin.greatest, 1e-12);
+    assert_flow_of_funds_conservation(&linear, &rep_lin.least, 1e-12);
+
+    // 2d. Dual2 conservation: primal AND 1st/2nd derivatives of flow_of_funds_residual are 0!
+    let base = build_rich_coupled_spec(VmghPlacement::AfterDefaulterIm);
+    let mut d2_spec: SystemicClearingSpec<Dual2<3>> = convert_spec(&base, Dual2::from_f64);
+    d2_spec.liquid_buffers[1] = Dual2::variable(base.liquid_buffers[1], 0);
+    d2_spec.impact_gamma[0] = Dual2::variable(base.impact_gamma[0], 1);
+    d2_spec.ccp_waterfall.as_mut().unwrap().initial_margin[0] =
+        Dual2::variable(base.ccp_waterfall.as_ref().unwrap().initial_margin[0], 2);
+    let rep_d2 = try_solve_systemic_clearing_firesale(&d2_spec, &cfg).unwrap();
+    let res = rep_d2.greatest.flow_of_funds_residual;
+    assert!(res.val().abs() < 1e-12);
+    for k in 0..3 {
+        assert!(res.d1[k].abs() < 1e-11, "d1[{k}] = {:.3e}", res.d1[k]);
+        for (l, &d2_kl) in res.d2[k].iter().enumerate() {
+            assert!(d2_kl.abs() < 1e-10, "d2[{k}][{l}] = {d2_kl:.3e}");
+        }
+    }
+}
+
+// ============================================================================
+// Test 3: Rogers-Veraart Bistable Multiplicity & L = 0 Single-Asset 1D Brent/IFT
+// ============================================================================
+
+#[test]
+fn test_3_rogers_veraart_bistable_multiplicity_and_1d_brent_ift_reduction() {
+    let cfg = SystemicClearingConfig::default();
+
+    // 3a. Exact analytical 2-bank Rogers-Veraart bistable cycle:
+    // L_{01} = L_{10} = 100, l_ext = [20, 20] => bar_p = 120, Pi = 5/6.
+    // e = [25, 25], alpha = [0.5, 0.5].
+    // Greatest equilibrium: both solvent, p^* = [120, 120].
+    // Least equilibrium: both default, p_* = alpha * e / (1 - alpha * 5/6) = 12.5 / (7/12) = 150/7.
+    let rv_spec = SystemicClearingSpec {
+        liquid_buffers: vec![25.0, 25.0],
+        illiquid_holdings: Vec::new(),
+        initial_prices: Vec::new(),
+        interbank_liabilities: vec![vec![0.0, 100.0], vec![100.0, 0.0]],
+        external_liabilities: vec![20.0, 20.0],
+        liquid_recovery_alpha: vec![0.5, 0.5],
+        illiquid_recovery_beta: vec![1.0, 1.0],
+        liquidation_weights: Vec::new(),
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: Vec::new(),
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+    let rep_rv = try_solve_systemic_clearing_firesale(&rv_spec, &cfg).unwrap();
+    let p_least_exact = 150.0 / 7.0;
+    let gap_exact = 2.0 * (120.0 - p_least_exact);
+
+    assert!(rep_rv.has_multiple_equilibria);
+    for i in 0..2 {
+        assert!((rep_rv.greatest.payments[i] - 120.0).abs() < 1e-13);
+        assert!((rep_rv.least.payments[i] - p_least_exact).abs() < 1e-13);
+        assert_eq!(rep_rv.greatest.regimes[i], NodeRegime::SolventNoLiquidation);
+        assert_eq!(rep_rv.least.regimes[i], NodeRegime::Defaulting);
+    }
+    assert!((rep_rv.multiplicity_gap_l1 - gap_exact).abs() < 1e-12);
+    assert_flow_of_funds_conservation(&rv_spec, &rep_rv.greatest, 1e-12);
+    assert_flow_of_funds_conservation(&rv_spec, &rep_rv.least, 1e-12);
+
+    // Check analytical 1st & 2nd derivatives of the Least equilibrium wrt symmetric (e, alpha):
+    // p_*(e, alpha) = alpha * e / (1 - (5/6)*alpha).
+    let mut rv_d2: SystemicClearingSpec<Dual2<2>> = convert_spec(&rv_spec, Dual2::from_f64);
+    rv_d2.liquid_buffers = vec![Dual2::variable(25.0, 0); 2];
+    rv_d2.liquid_recovery_alpha = vec![Dual2::variable(0.5, 1); 2];
+    let rep_rv_d2 = try_solve_systemic_clearing_firesale(&rv_d2, &cfg).unwrap();
+    let pi = 5.0 / 6.0;
+    let denom = 1.0 - 0.5 * pi; // 7/12
+    let dp_de = 0.5 / denom; // 6/7
+    let dp_da = 25.0 / (denom * denom); // 3600/49
+    let d2p_de_da = 1.0 / (denom * denom); // 144/49
+    let d2p_da2 = 2.0 * 25.0 * pi / (denom * denom * denom);
+    let p0_least = rep_rv_d2.least.payments[0];
+    assert!((p0_least.d1[0] - dp_de).abs() < 1e-12);
+    assert!((p0_least.d1[1] - dp_da).abs() < 1e-12);
+    assert!((p0_least.d2[0][0]).abs() < 1e-12);
+    assert!((p0_least.d2[0][1] - d2p_de_da).abs() < 1e-11);
+    assert!((p0_least.d2[1][1] - d2p_da2).abs() < 1e-10);
+    // Greatest equilibrium is locally constant wrt alpha and e (solvent), so multiplicity_gap_l1
+    // has exact opposite derivatives of 2 * p_least!
+    assert!((rep_rv_d2.multiplicity_gap_l1.d1[0] + 2.0 * dp_de).abs() < 1e-12);
+    assert!((rep_rv_d2.multiplicity_gap_l1.d1[1] + 2.0 * dp_da).abs() < 1e-11);
+
+    // 3b. Fire-sale-induced multiplicity (overlapping portfolio + Rogers-Veraart):
+    // At high price S^* both banks stay solvent; at depressed price S_* both default & dump 100%.
+    let fs_bistable = SystemicClearingSpec {
+        liquid_buffers: vec![2.0, 2.0],
+        illiquid_holdings: vec![vec![5.0], vec![5.0]],
+        initial_prices: vec![10.0],
+        interbank_liabilities: vec![vec![0.0, 50.0], vec![50.0, 0.0]],
+        external_liabilities: vec![15.0, 15.0],
+        liquid_recovery_alpha: vec![0.6, 0.6],
+        illiquid_recovery_beta: vec![0.6, 0.6],
+        liquidation_weights: Vec::new(),
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: vec![0.12],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+    let rep_fs_bi = try_solve_systemic_clearing_firesale(&fs_bistable, &cfg).unwrap();
+    assert!(rep_fs_bi.has_multiple_equilibria);
+    assert!(rep_fs_bi.greatest.clearing_prices[0] > rep_fs_bi.least.clearing_prices[0] + 1.0);
+    assert!(rep_fs_bi.greatest.payments[0] > rep_fs_bi.least.payments[0] + 10.0);
+    assert_flow_of_funds_conservation(&fs_bistable, &rep_fs_bi.greatest, 1e-12);
+    assert_flow_of_funds_conservation(&fs_bistable, &rep_fs_bi.least, 1e-12);
+
+    // 3c. L = 0 single-asset multi-bank fire-sale reduction matching independent 1D Brent + try_ift_lift_1d!
+    // 3 institutions with L = 0:
+    // - Bank 0: Defaulting (e_0=5, l_ext=40, X_0=2 => max assets 5+20=25 < 40 => theta_0 = 1)
+    // - Bank 1: Interior cash-shortfall liquidating (e_1=10, l_ext=22, X_1=3 => shortfall=12, theta_1 = 12/(3*S))
+    // - Bank 2: Interior cash-shortfall liquidating (e_2=8, l_ext=17, X_2=2.5 => shortfall=9, theta_2 = 9/(2.5*S))
+    // Aggregate liquidated volume Q(S) = X_0 + (l_ext_1 - e_1)/S + (l_ext_2 - e_2)/S.
+    // 1D fixed-point equation: f(S) = S - S_0 * exp(-gamma * Q(S)) = 0.
+    let l0_spec = SystemicClearingSpec {
+        liquid_buffers: vec![5.0, 10.0, 8.0],
+        illiquid_holdings: vec![vec![2.0], vec![3.0], vec![2.5]],
+        initial_prices: vec![10.0],
+        interbank_liabilities: vec![vec![0.0; 3]; 3],
+        external_liabilities: vec![40.0, 22.0, 17.0],
+        liquid_recovery_alpha: vec![0.85, 1.0, 1.0],
+        illiquid_recovery_beta: vec![0.80, 1.0, 1.0],
+        liquidation_weights: Vec::new(),
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: vec![0.06],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+
+    // Solve 1D scalar equation independently via ql_math::brent_solve + ql_ad::try_ift_lift_1d in Dual2<4>
+    // seeded on (e_1, X_0, S_0, gamma).
+    let s0_f = 10.0_f64;
+    let g_f = 0.06_f64;
+    let x0_f = 2.0_f64;
+    let delta_f = (22.0 - 10.0) + (17.0 - 8.0); // 21.0
+    let s_brent = brent_solve(
+        |s| s - s0_f * (-g_f * (x0_f + delta_f / s)).exp(),
+        4.0,
+        s0_f,
+        1e-14,
+        100,
+    )
+    .expect("1D Brent root must converge");
+
+    let e1_d2 = Dual2::<4>::variable(10.0, 0);
+    let x0_d2 = Dual2::<4>::variable(2.0, 1);
+    let s0_d2 = Dual2::<4>::variable(10.0, 2);
+    let g_d2 = Dual2::<4>::variable(0.06, 3);
+    let delta_d2 = (Dual2::from_f64(22.0) - e1_d2) + Dual2::from_f64(17.0 - 8.0);
+
+    // f(S) = S - S_0 * exp(-gamma * (X_0 + delta / S))
+    // f'(S) = 1 - S_0 * exp(-gamma * Q) * (gamma * delta / S^2)
+    // f''(S) = S_0 * exp(-gamma * Q) * (gamma * delta / S^3) * (2 - gamma * delta / S)
+    let s_const = Dual2::<4>::from_f64(s_brent);
+    let q_at = x0_d2 + delta_d2 / s_const;
+    let p_at = s0_d2 * (-g_d2 * q_at).exp();
+    let f_s = Dual2::one() - p_at * (g_d2 * delta_d2 / (s_const * s_const));
+    let f_ss = p_at.val()
+        * (g_f * delta_f / (s_brent * s_brent * s_brent))
+        * (2.0 - g_f * delta_f / s_brent);
+    let s_ift_1d = try_ift_lift_1d(
+        s_brent,
+        |s| s - s0_d2 * (-g_d2 * (x0_d2 + delta_d2 / s)).exp(),
+        f_s,
+        f_ss,
+    )
+    .expect("1D IFT lift must succeed");
+
+    // Solve with our full multi-asset network Active-Regime Newton-IFT engine in Dual2<4>.
+    let mut l0_d2: SystemicClearingSpec<Dual2<4>> = convert_spec(&l0_spec, Dual2::from_f64);
+    l0_d2.liquid_buffers[1] = e1_d2;
+    l0_d2.illiquid_holdings[0][0] = x0_d2;
+    l0_d2.initial_prices[0] = s0_d2;
+    l0_d2.impact_gamma[0] = g_d2;
+
+    let rep_l0 = try_solve_systemic_clearing_firesale(&l0_d2, &cfg).unwrap();
+    let s_net = rep_l0.greatest.clearing_prices[0];
+
+    assert!((s_net.val() - s_ift_1d.val()).abs() < 1e-13);
+    for k in 0..4 {
+        assert!(
+            (s_net.d1[k] - s_ift_1d.d1[k]).abs() < 1e-12,
+            "1D IFT d1[{k}] mismatch: net={}, 1d={}",
+            s_net.d1[k],
+            s_ift_1d.d1[k]
+        );
+        for l in 0..4 {
+            assert!(
+                (s_net.d2[k][l] - s_ift_1d.d2[k][l]).abs() < 1e-11,
+                "1D IFT d2[{k}][{l}] mismatch: net={}, 1d={}",
+                s_net.d2[k][l],
+                s_ift_1d.d2[k][l]
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Test 4: Dual, Dual2, TapeVar Active-Regime IFT vs Central FD Across All
+// Parameters (e, L, X, S_0, gamma, alpha, beta, IM, DF), Differential DebtRank,
+// DegenerateRegimeBoundary Detection, and TapeScope::rollback_on_err Zero-Leak
+// ============================================================================
+
+#[test]
+fn test_4_dual_dual2_tapevar_ift_vs_central_fd_all_parameters() {
+    let cfg = SystemicClearingConfig::default();
+    let base = build_rich_coupled_spec(VmghPlacement::AfterDefaulterIm);
+
+    // 10-parameter vector spanning ALL required families:
+    // 0: e_1 (buffer of CashShortfall liquidator)
+    // 1: L_{0,2} (interbank liability from defaulter to LeverageCap liquidator)
+    // 2: X_{2,0} (overlapping illiquid holding)
+    // 3: S_{0,0} (pre-shock asset price)
+    // 4: gamma_0 (fire-sale impact coefficient)
+    // 5: alpha_0 (Rogers-Veraart liquid recovery efficiency)
+    // 6: beta_0  (Rogers-Veraart illiquid recovery efficiency)
+    // 7: IM_0    (CCP defaulter initial margin)
+    // 8: DF_0    (CCP defaulter default fund)
+    // 9: DF_1    (CCP surviving member default fund)
+    let mutate_param = |spec: &mut SystemicClearingSpec<f64>, p_idx: usize, delta: f64| match p_idx
+    {
+        0 => spec.liquid_buffers[1] += delta,
+        1 => spec.interbank_liabilities[0][2] += delta,
+        2 => spec.illiquid_holdings[2][0] += delta,
+        3 => spec.initial_prices[0] += delta,
+        4 => spec.impact_gamma[0] += delta,
+        5 => spec.liquid_recovery_alpha[0] += delta,
+        6 => spec.illiquid_recovery_beta[0] += delta,
+        7 => spec.ccp_waterfall.as_mut().unwrap().initial_margin[0] += delta,
+        8 => spec.ccp_waterfall.as_mut().unwrap().default_fund[0] += delta,
+        9 => spec.ccp_waterfall.as_mut().unwrap().default_fund[1] += delta,
+        _ => unreachable!(),
+    };
+
+    let seed_dual = |base_s: &SystemicClearingSpec<f64>| -> SystemicClearingSpec<Dual<10>> {
+        let mut s = convert_spec(base_s, Dual::from_f64);
+        s.liquid_buffers[1] = Dual::variable(base_s.liquid_buffers[1], 0);
+        s.interbank_liabilities[0][2] = Dual::variable(base_s.interbank_liabilities[0][2], 1);
+        s.illiquid_holdings[2][0] = Dual::variable(base_s.illiquid_holdings[2][0], 2);
+        s.initial_prices[0] = Dual::variable(base_s.initial_prices[0], 3);
+        s.impact_gamma[0] = Dual::variable(base_s.impact_gamma[0], 4);
+        s.liquid_recovery_alpha[0] = Dual::variable(base_s.liquid_recovery_alpha[0], 5);
+        s.illiquid_recovery_beta[0] = Dual::variable(base_s.illiquid_recovery_beta[0], 6);
+        let c0 = base_s.ccp_waterfall.as_ref().unwrap();
+        let c = s.ccp_waterfall.as_mut().unwrap();
+        c.initial_margin[0] = Dual::variable(c0.initial_margin[0], 7);
+        c.default_fund[0] = Dual::variable(c0.default_fund[0], 8);
+        c.default_fund[1] = Dual::variable(c0.default_fund[1], 9);
+        s
+    };
+
+    let seed_dual2 = |base_s: &SystemicClearingSpec<f64>| -> SystemicClearingSpec<Dual2<10>> {
+        let mut s = convert_spec(base_s, Dual2::from_f64);
+        s.liquid_buffers[1] = Dual2::variable(base_s.liquid_buffers[1], 0);
+        s.interbank_liabilities[0][2] = Dual2::variable(base_s.interbank_liabilities[0][2], 1);
+        s.illiquid_holdings[2][0] = Dual2::variable(base_s.illiquid_holdings[2][0], 2);
+        s.initial_prices[0] = Dual2::variable(base_s.initial_prices[0], 3);
+        s.impact_gamma[0] = Dual2::variable(base_s.impact_gamma[0], 4);
+        s.liquid_recovery_alpha[0] = Dual2::variable(base_s.liquid_recovery_alpha[0], 5);
+        s.illiquid_recovery_beta[0] = Dual2::variable(base_s.illiquid_recovery_beta[0], 6);
+        let c0 = base_s.ccp_waterfall.as_ref().unwrap();
+        let c = s.ccp_waterfall.as_mut().unwrap();
+        c.initial_margin[0] = Dual2::variable(c0.initial_margin[0], 7);
+        c.default_fund[0] = Dual2::variable(c0.default_fund[0], 8);
+        c.default_fund[1] = Dual2::variable(c0.default_fund[1], 9);
+        s
+    };
+
+    // Evaluate Dual<10> and Dual2<10>.
+    let rep_d1 = try_solve_systemic_clearing_firesale(&seed_dual(&base), &cfg).unwrap();
+    let rep_d2 = try_solve_systemic_clearing_firesale(&seed_dual2(&base), &cfg).unwrap();
+
+    // Evaluate reverse-mode TapeVar<f64> (1st-order gradient).
+    let (tape_loss_val, tape_grad) = {
+        let _guard = TapeScope::guard();
+        let mut s_tape: SystemicClearingSpec<TapeVar<f64>> = convert_spec(&base, TapeVar::from_f64);
+        let vars = TapeScope::with_active(|t| {
+            let c0 = base.ccp_waterfall.as_ref().unwrap();
+            let v0 = t.input(base.liquid_buffers[1]);
+            let v1 = t.input(base.interbank_liabilities[0][2]);
+            let v2 = t.input(base.illiquid_holdings[2][0]);
+            let v3 = t.input(base.initial_prices[0]);
+            let v4 = t.input(base.impact_gamma[0]);
+            let v5 = t.input(base.liquid_recovery_alpha[0]);
+            let v6 = t.input(base.illiquid_recovery_beta[0]);
+            let v7 = t.input(c0.initial_margin[0]);
+            let v8 = t.input(c0.default_fund[0]);
+            let v9 = t.input(c0.default_fund[1]);
+            [v0, v1, v2, v3, v4, v5, v6, v7, v8, v9]
+        });
+        s_tape.liquid_buffers[1] = vars[0];
+        s_tape.interbank_liabilities[0][2] = vars[1];
+        s_tape.illiquid_holdings[2][0] = vars[2];
+        s_tape.initial_prices[0] = vars[3];
+        s_tape.impact_gamma[0] = vars[4];
+        s_tape.liquid_recovery_alpha[0] = vars[5];
+        s_tape.illiquid_recovery_beta[0] = vars[6];
+        {
+            let c = s_tape.ccp_waterfall.as_mut().unwrap();
+            c.initial_margin[0] = vars[7];
+            c.default_fund[0] = vars[8];
+            c.default_fund[1] = vars[9];
+        }
+        let rep_t = try_solve_systemic_clearing_firesale(&s_tape, &cfg).unwrap();
+        let adj = TapeScope::gradient_from(rep_t.greatest.total_systemic_loss);
+        let grad: Vec<f64> = vars.iter().map(|&v| adj.gradient(v)).collect();
+        (rep_t.greatest.total_systemic_loss.val(), grad)
+    };
+
+    // Evaluate reverse-mode TapeVar<f64> with Hessian enabled (2nd-order).
+    let (tape_h_grad, tape_hess) = {
+        let _guard = TapeScope::guard_with_hessian();
+        let mut s_tape: SystemicClearingSpec<TapeVar<f64>> = convert_spec(&base, TapeVar::from_f64);
+        let vars = TapeScope::with_active(|t| {
+            let c0 = base.ccp_waterfall.as_ref().unwrap();
+            vec![
+                t.input(base.liquid_buffers[1]),
+                t.input(base.impact_gamma[0]),
+                t.input(base.liquid_recovery_alpha[0]),
+                t.input(c0.default_fund[1]),
+            ]
+        });
+        s_tape.liquid_buffers[1] = vars[0];
+        s_tape.impact_gamma[0] = vars[1];
+        s_tape.liquid_recovery_alpha[0] = vars[2];
+        s_tape.ccp_waterfall.as_mut().unwrap().default_fund[1] = vars[3];
+        let rep_t = try_solve_systemic_clearing_firesale(&s_tape, &cfg).unwrap();
+        let (_, g, h) = TapeScope::with_active(|t| {
+            t.value_grad_and_hessian(&rep_t.greatest.total_systemic_loss, &vars)
+        });
+        (g, h)
+    };
+
+    let loss_d1 = rep_d1.greatest.total_systemic_loss;
+    let loss_d2 = rep_d2.greatest.total_systemic_loss;
+    let p0_d2 = rep_d2.greatest.payments[0];
+    let s0_d2 = rep_d2.greatest.clearing_prices[0];
+    assert!((tape_loss_val - loss_d1.val()).abs() < 1e-13);
+
+    // Compare ALL 10 1st derivatives (Dual == Dual2 == TapeVar == Central FD) and diagonal 2nd derivatives.
+    let h_steps = [1e-4, 1e-4, 1e-4, 1e-4, 1e-5, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4];
+    let f0 = try_solve_systemic_clearing_firesale(&base, &cfg)
+        .unwrap()
+        .greatest;
+    for k in 0..10 {
+        let h = h_steps[k];
+        let mut sp = base.clone();
+        let mut sm = base.clone();
+        mutate_param(&mut sp, k, h);
+        mutate_param(&mut sm, k, -h);
+        let rp = try_solve_systemic_clearing_firesale(&sp, &cfg)
+            .unwrap()
+            .greatest;
+        let rm = try_solve_systemic_clearing_firesale(&sm, &cfg)
+            .unwrap()
+            .greatest;
+
+        let fd1_loss = (rp.total_systemic_loss - rm.total_systemic_loss) / (2.0 * h);
+        let fd2_loss = (rp.total_systemic_loss - 2.0 * f0.total_systemic_loss
+            + rm.total_systemic_loss)
+            / (h * h);
+        let fd1_s0 = (rp.clearing_prices[0] - rm.clearing_prices[0]) / (2.0 * h);
+        let fd1_p0 = (rp.payments[0] - rm.payments[0]) / (2.0 * h);
+
+        let scale1 = 1.0_f64.max(fd1_loss.abs());
+        assert!(
+            (loss_d1.d[k] - loss_d2.d1[k]).abs() < 1e-12 * scale1,
+            "param {k}: Dual vs Dual2 mismatch"
+        );
+        assert!(
+            (tape_grad[k] - loss_d2.d1[k]).abs() < 1e-12 * scale1,
+            "param {k}: TapeVar vs Dual2 mismatch: tape={}, d2={}",
+            tape_grad[k],
+            loss_d2.d1[k]
+        );
+        assert!(
+            (loss_d2.d1[k] - fd1_loss).abs() < 1e-6 * scale1,
+            "param {k}: d1_loss mismatch: ad={}, fd={}",
+            loss_d2.d1[k],
+            fd1_loss
+        );
+        assert!(
+            (s0_d2.d1[k] - fd1_s0).abs() < 1e-6 * 1.0_f64.max(fd1_s0.abs()),
+            "param {k}: d1_s0 mismatch: ad={}, fd={}",
+            s0_d2.d1[k],
+            fd1_s0
+        );
+        assert!(
+            (p0_d2.d1[k] - fd1_p0).abs() < 1e-6 * 1.0_f64.max(fd1_p0.abs()),
+            "param {k}: d1_p0 mismatch: ad={}, fd={}",
+            p0_d2.d1[k],
+            fd1_p0
+        );
+
+        let scale2 = 1.0_f64.max(loss_d2.d2[k][k].abs()).max(fd2_loss.abs());
+        assert!(
+            (loss_d2.d2[k][k] - fd2_loss).abs() < 1e-4 * scale2,
+            "param {k}: d2_loss mismatch: ad={}, fd={}",
+            loss_d2.d2[k][k],
+            fd2_loss
+        );
+    }
+
+    // Check cross-Hessian entries (e.g. (e_1, gamma_0), (gamma_0, alpha_0), (e_1, DF_1))
+    // across Dual2, reverse-mode TapeVar Hessian, AND 4-point central FD!
+    let sub_map = [0usize, 4, 5, 9];
+    for (a_sub, &pa) in sub_map.iter().enumerate() {
+        assert!((tape_h_grad[a_sub] - loss_d2.d1[pa]).abs() < 1e-12);
+        for (b_sub, &pb) in sub_map.iter().enumerate() {
+            let scale = 1.0_f64.max(loss_d2.d2[pa][pb].abs());
+            assert!(
+                (tape_hess[a_sub][b_sub] - loss_d2.d2[pa][pb]).abs() < 1e-10 * scale,
+                "TapeVar Hessian vs Dual2 mismatch at ({pa},{pb}): tape={}, d2={}",
+                tape_hess[a_sub][b_sub],
+                loss_d2.d2[pa][pb]
+            );
+            if b_sub > a_sub {
+                let ha = h_steps[pa];
+                let hb = h_steps[pb];
+                let eval = |da: f64, db: f64| -> f64 {
+                    let mut sp = base.clone();
+                    mutate_param(&mut sp, pa, da);
+                    mutate_param(&mut sp, pb, db);
+                    try_solve_systemic_clearing_firesale(&sp, &cfg)
+                        .unwrap()
+                        .greatest
+                        .total_systemic_loss
+                };
+                let fd_cross = (eval(ha, hb) - eval(ha, -hb) - eval(-ha, hb) + eval(-ha, -hb))
+                    / (4.0 * ha * hb);
+                assert!(
+                    (loss_d2.d2[pa][pb] - fd_cross).abs() < 1e-4 * scale.max(fd_cross.abs()),
+                    "cross-Hessian ({pa},{pb}) mismatch: ad={}, fd={}",
+                    loss_d2.d2[pa][pb],
+                    fd_cross
+                );
+            }
+        }
+    }
+
+    // Check try_compute_differential_debtrank matches Dual2 & central FD!
+    let dr = try_compute_differential_debtrank(&base, ClearingEquilibriumBranch::Greatest, &cfg)
+        .unwrap();
+    assert!((dr.d_systemic_loss_d_buffer[1] - loss_d2.d1[0]).abs() < 1e-12);
+    assert!((dr.d2_systemic_loss_d_buffer2[1][1] - loss_d2.d2[0][0]).abs() < 1e-11);
+    assert!((dr.d_prices_d_impact_gamma[0][0] - s0_d2.d1[4]).abs() < 1e-12);
+    assert!((dr.d2_prices_d_impact_gamma2[0][0] - s0_d2.d2[4][4]).abs() < 1e-11);
+    assert!((dr.d_systemic_loss_d_im.as_ref().unwrap()[0] - loss_d2.d1[7]).abs() < 1e-12);
+    assert!((dr.d_systemic_loss_d_df.as_ref().unwrap()[0] - loss_d2.d1[8]).abs() < 1e-12);
+    assert!((dr.d_systemic_loss_d_df.as_ref().unwrap()[1] - loss_d2.d1[9]).abs() < 1e-12);
+
+    // Check off-diagonal DebtRank buffer Hessian d^2 L_sys / (de_0 de_1) vs central FD.
+    let h = 1e-4;
+    let eval_e01 = |d0: f64, d1: f64| -> f64 {
+        let mut s = base.clone();
+        s.liquid_buffers[0] += d0;
+        s.liquid_buffers[1] += d1;
+        try_solve_systemic_clearing_firesale(&s, &cfg)
+            .unwrap()
+            .greatest
+            .total_systemic_loss
+    };
+    let fd_h01 =
+        (eval_e01(h, h) - eval_e01(h, -h) - eval_e01(-h, h) + eval_e01(-h, -h)) / (4.0 * h * h);
+    assert!(
+        (dr.d2_systemic_loss_d_buffer2[0][1] - fd_h01).abs() < 1e-5 * 1.0_f64.max(fd_h01.abs()),
+        "DebtRank H[0][1] mismatch: dr={}, fd={}",
+        dr.d2_systemic_loss_d_buffer2[0][1],
+        fd_h01
+    );
+    assert!(
+        (dr.d2_systemic_loss_d_buffer2[0][1] - dr.d2_systemic_loss_d_buffer2[1][0]).abs() < 1e-13
+    );
+
+    // Check SITG sensitivity vs central FD.
+    let mut sp_sitg = base.clone();
+    let mut sm_sitg = base.clone();
+    sp_sitg.ccp_waterfall.as_mut().unwrap().skin_in_the_game += h;
+    sm_sitg.ccp_waterfall.as_mut().unwrap().skin_in_the_game -= h;
+    let fd_sitg = (try_solve_systemic_clearing_firesale(&sp_sitg, &cfg)
+        .unwrap()
+        .greatest
+        .total_systemic_loss
+        - try_solve_systemic_clearing_firesale(&sm_sitg, &cfg)
+            .unwrap()
+            .greatest
+            .total_systemic_loss)
+        / (2.0 * h);
+    assert!((dr.d_systemic_loss_d_sitg.unwrap() - fd_sitg).abs() < 1e-6);
+
+    // Check right-hand SITG sensitivity at SITG = 0.0 (boundary of non-negativity).
+    let mut zero_sitg = base.clone();
+    zero_sitg.ccp_waterfall.as_mut().unwrap().skin_in_the_game = 0.0;
+    let dr_z =
+        try_compute_differential_debtrank(&zero_sitg, ClearingEquilibriumBranch::Greatest, &cfg)
+            .unwrap();
+    let mut zero_sitg_p = zero_sitg.clone();
+    zero_sitg_p.ccp_waterfall.as_mut().unwrap().skin_in_the_game = h;
+    let fd_sitg_right = (try_solve_systemic_clearing_firesale(&zero_sitg_p, &cfg)
+        .unwrap()
+        .greatest
+        .total_systemic_loss
+        - try_solve_systemic_clearing_firesale(&zero_sitg, &cfg)
+            .unwrap()
+            .greatest
+            .total_systemic_loss)
+        / h;
+    assert!(
+        (dr_z.d_systemic_loss_d_sitg.unwrap() - fd_sitg_right).abs() < 1e-4,
+        "SITG=0 right-hand derivative mismatch: ad={}, fd={}",
+        dr_z.d_systemic_loss_d_sitg.unwrap(),
+        fd_sitg_right
+    );
+
+    // Check Differential DebtRank with M == 0 and no CCP (Rogers-Veraart Least branch).
+    let rv_m0 = SystemicClearingSpec {
+        liquid_buffers: vec![25.0, 25.0],
+        illiquid_holdings: Vec::new(),
+        initial_prices: Vec::new(),
+        interbank_liabilities: vec![vec![0.0, 100.0], vec![100.0, 0.0]],
+        external_liabilities: vec![20.0, 20.0],
+        liquid_recovery_alpha: vec![0.5, 0.5],
+        illiquid_recovery_beta: vec![1.0, 1.0],
+        liquidation_weights: Vec::new(),
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: Vec::new(),
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+    let dr_rv =
+        try_compute_differential_debtrank(&rv_m0, ClearingEquilibriumBranch::Least, &cfg).unwrap();
+    // L_sys = sum_i (bar_p_i - p_i), with dp_0/de_0 = 6/7 * (1/(1 + 5/12))? Exact:
+    // (I - (5/12) J_off)^{-1} * 0.5 = (1 / (1 - 25/144)) * [[1, 5/12], [5/12, 1]] * 0.5
+    // Column sum = 0.5 / (1 - 5/12) = 6/7 => d(L_sys)/d(e_0) = -6/7!
+    assert!((dr_rv.d_systemic_loss_d_buffer[0] + 6.0 / 7.0).abs() < 1e-12);
+    assert!(dr_rv.d2_systemic_loss_d_buffer2[0][0].abs() < 1e-12);
+    assert!(dr_rv.d_prices_d_impact_gamma.is_empty());
+    assert!(dr_rv.d_systemic_loss_d_im.is_none());
+}
+
+#[test]
+fn test_4b_degenerate_regime_boundary_and_tape_rollback_zero_leak() {
+    let cfg = SystemicClearingConfig::default();
+
+    // 1. Solvency threshold kink: single bank with e = l_ext = 50 (E_0 == 0 exact!).
+    let solv_kink_f64 = base_eisenberg_noe_spec(vec![50.0], vec![vec![0.0]], vec![50.0]);
+    // Primal f64 succeeds and flags at_degenerate_regime_boundary = true!
+    let rep_primal = try_solve_systemic_clearing_firesale(&solv_kink_f64, &cfg).unwrap();
+    assert!(rep_primal.greatest.at_degenerate_regime_boundary);
+    assert!(rep_primal.greatest.min_regime_margin < 1e-12);
+
+    // AD Dual<1> MUST reject with DegenerateRegimeBoundary!
+    let mut solv_kink_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&solv_kink_f64, Dual::from_f64);
+    solv_kink_d1.liquid_buffers[0] = Dual::variable(50.0, 0);
+    let err = try_solve_systemic_clearing_firesale(&solv_kink_d1, &cfg).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SystemicClearingError::DegenerateRegimeBoundary {
+                kind: "solvency_threshold",
+                index: 0,
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // 2. Liquidation lower-bound kink (theta_raw == 0): solvent bank with cash == bar_p and X > 0.
+    let liq_kink_f64 = SystemicClearingSpec {
+        liquid_buffers: vec![50.0],
+        illiquid_holdings: vec![vec![2.0]],
+        initial_prices: vec![10.0],
+        interbank_liabilities: vec![vec![0.0]],
+        external_liabilities: vec![50.0],
+        liquid_recovery_alpha: vec![1.0],
+        illiquid_recovery_beta: vec![1.0],
+        liquidation_weights: Vec::new(),
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::Exponential,
+        impact_gamma: vec![0.05],
+        linear_price_floor_fraction: 0.0,
+        ccp_waterfall: None,
+    };
+    let mut liq_kink_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&liq_kink_f64, Dual::from_f64);
+    liq_kink_d1.liquid_buffers[0] = Dual::variable(50.0, 0);
+    let err_liq = try_solve_systemic_clearing_firesale(&liq_kink_d1, &cfg).unwrap_err();
+    assert!(
+        matches!(
+            err_liq,
+            SystemicClearingError::DegenerateRegimeBoundary {
+                kind: "liquidation_lower_bound",
+                index: 0,
+                ..
+            }
+        ),
+        "unexpected error: {err_liq:?}"
+    );
+
+    // 3. Clipped-linear price-floor kink: 1 - gamma * Q == floor_frac.
+    // Bank 0 defaults and dumps Q = 4.0; gamma = 0.2, floor_frac = 0.2 => 1 - 0.8 = 0.2!
+    let floor_kink_f64 = SystemicClearingSpec {
+        liquid_buffers: vec![0.0],
+        illiquid_holdings: vec![vec![4.0]],
+        initial_prices: vec![10.0],
+        interbank_liabilities: vec![vec![0.0]],
+        external_liabilities: vec![100.0],
+        liquid_recovery_alpha: vec![1.0],
+        illiquid_recovery_beta: vec![1.0],
+        liquidation_weights: Vec::new(),
+        leverage_caps: Vec::new(),
+        interbank_risk_weight: 1.0,
+        impact_model: PriceImpactModel::ClippedLinear,
+        impact_gamma: vec![0.2],
+        linear_price_floor_fraction: 0.2,
+        ccp_waterfall: None,
+    };
+    let mut floor_kink_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&floor_kink_f64, Dual::from_f64);
+    floor_kink_d1.impact_gamma[0] = Dual::variable(0.2, 0);
+    let err_floor = try_solve_systemic_clearing_firesale(&floor_kink_d1, &cfg).unwrap_err();
+    assert!(
+        matches!(
+            err_floor,
+            SystemicClearingError::DegenerateRegimeBoundary {
+                kind: "linear_price_floor",
+                index: 0,
+                ..
+            }
+        ),
+        "unexpected error: {err_floor:?}"
+    );
+
+    // 4. CCP defaulter IM kink: c_0 == IM_0!
+    let mut ccp_kink_f64 = build_rich_coupled_spec(VmghPlacement::AfterDefaulterIm);
+    ccp_kink_f64.ccp_waterfall.as_mut().unwrap().initial_margin[0] = 85.0; // == member_default_loss[0]
+    let err_ccp =
+        try_compute_differential_debtrank(&ccp_kink_f64, ClearingEquilibriumBranch::Greatest, &cfg)
+            .unwrap_err();
+    assert!(
+        matches!(
+            err_ccp,
+            SystemicClearingError::DegenerateRegimeBoundary {
+                kind: "ccp_defaulter_im",
+                index: 0,
+                ..
+            }
+        ),
+        "unexpected error: {err_ccp:?}"
+    );
+
+    // 5. Closed zero-leakage defaulting cycle triggers SingularJacobian on Least equilibrium.
+    // 2 banks owing each other 100 with l_ext = 0, e = 0, alpha = 1 => Least is p_* = [0, 0]
+    // with J_xi = [[1, -1], [-1, 1]] (rank 1, singular!).
+    let singular_f64 = base_eisenberg_noe_spec(
+        vec![0.0, 0.0],
+        vec![vec![0.0, 100.0], vec![100.0, 0.0]],
+        vec![0.0, 0.0],
+    );
+    let rep_sing_primal = try_solve_systemic_clearing_firesale(&singular_f64, &cfg).unwrap();
+    assert!(rep_sing_primal.has_multiple_equilibria);
+    assert!((rep_sing_primal.greatest.payments[0] - 100.0).abs() < 1e-12);
+    assert!(rep_sing_primal.least.payments[0].abs() < 1e-12);
+    let mut singular_d1: SystemicClearingSpec<Dual<1>> =
+        convert_spec(&singular_f64, Dual::from_f64);
+    singular_d1.liquid_buffers[0] = Dual::variable(0.0, 0);
+    let err_sing =
+        try_solve_systemic_clearing_branch(&singular_d1, ClearingEquilibriumBranch::Least, &cfg)
+            .unwrap_err();
+    assert!(
+        matches!(err_sing, SystemicClearingError::SingularJacobian { .. }),
+        "expected SingularJacobian, got {err_sing:?}"
+    );
+
+    // 6. TapeScope::rollback_on_err ZERO-LEAK verification across DegenerateRegimeBoundary,
+    //    SingularJacobian, and InvalidInput failures while a live prefix computation is recorded!
+    let _guard = TapeScope::guard();
+    let prefix_x = TapeScope::with_active(|t| {
+        let x = t.input(3.5);
+        t.set_mark();
+        x
+    });
+    let prefix_out = prefix_x * prefix_x + prefix_x * 2.0; // d(out)/dx = 2*3.5 + 2 = 9.0
+    let (len_before, mark_before) = TapeScope::with_active(|t| (t.len(), t.mark()));
+
+    // Trigger DegenerateRegimeBoundary with live TapeVar inputs!
+    let mut tape_kink: SystemicClearingSpec<TapeVar<f64>> =
+        convert_spec(&ccp_kink_f64, TapeVar::from_f64);
+    tape_kink.liquid_buffers[1] = prefix_x; // active tape node!
+    let res_kink = try_solve_systemic_clearing_firesale(&tape_kink, &cfg);
+    assert!(matches!(
+        res_kink,
+        Err(SystemicClearingError::DegenerateRegimeBoundary { .. })
+    ));
+
+    let (len_after_kink, mark_after_kink) = TapeScope::with_active(|t| (t.len(), t.mark()));
+    assert_eq!(
+        len_after_kink, len_before,
+        "tape leaked nodes on DegenerateRegimeBoundary"
+    );
+    assert_eq!(
+        mark_after_kink, mark_before,
+        "tape mark corrupted on DegenerateRegimeBoundary"
+    );
+
+    // Trigger InvalidInput with live TapeVar inputs!
+    let mut tape_bad = tape_kink;
+    tape_bad.interbank_liabilities[0][0] = TapeVar::from_f64(1.0); // violates L_ii == 0
+    let res_bad =
+        try_solve_systemic_clearing_branch(&tape_bad, ClearingEquilibriumBranch::Greatest, &cfg);
+    assert!(matches!(
+        res_bad,
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+
+    let (len_after_bad, mark_after_bad) = TapeScope::with_active(|t| (t.len(), t.mark()));
+    assert_eq!(
+        len_after_bad, len_before,
+        "tape leaked nodes on InvalidInput"
+    );
+    assert_eq!(
+        mark_after_bad, mark_before,
+        "tape mark corrupted on InvalidInput"
+    );
+
+    // Trigger SingularJacobian with live TapeVar inputs!
+    let mut tape_sing: SystemicClearingSpec<TapeVar<f64>> =
+        convert_spec(&singular_f64, TapeVar::from_f64);
+    tape_sing.liquid_buffers[0] = prefix_x - 3.5; // primal 0.0, active tape node
+    let (len_before_sing, mark_before_sing) = TapeScope::with_active(|t| (t.len(), t.mark()));
+    let res_sing =
+        try_solve_systemic_clearing_branch(&tape_sing, ClearingEquilibriumBranch::Least, &cfg);
+    assert!(matches!(
+        res_sing,
+        Err(SystemicClearingError::SingularJacobian { .. })
+    ));
+    let (len_after_sing, mark_after_sing) = TapeScope::with_active(|t| (t.len(), t.mark()));
+    assert_eq!(
+        len_after_sing, len_before_sing,
+        "tape leaked nodes on SingularJacobian"
+    );
+    assert_eq!(
+        mark_after_sing, mark_before_sing,
+        "tape mark corrupted on SingularJacobian"
+    );
+
+    // Verify prefix adjoint is completely intact!
+    let adj = TapeScope::gradient_from(prefix_out);
+    assert!((adj.gradient(prefix_x) - 9.0).abs() < 1e-14);
+}
+
+// ============================================================================
+// Test 5: Parallel Rayon Stress Sweeps & Strict Contract Validation
+// ============================================================================
+
+#[test]
+fn test_5_parallel_stress_sweep_and_contract_validation() {
+    let cfg = SystemicClearingConfig::default();
+    let base = build_rich_coupled_spec(VmghPlacement::AfterDefaulterIm);
+
+    // Build 32 deterministic shock scenarios spanning mild to severe liquidity & buffer shocks.
+    let scenarios: Vec<SystemicStressScenario> = (0..32)
+        .map(|k| {
+            let sev = k as f64 / 31.0;
+            SystemicStressScenario {
+                buffer_shocks: vec![
+                    -5.0 * sev,
+                    -18.0 * sev,
+                    -20.0 * sev,
+                    -15.0 * sev,
+                    -30.0 * sev,
+                ],
+                initial_price_multipliers: vec![1.0 - 0.35 * sev, 1.0 - 0.30 * sev],
+                impact_gamma_multipliers: vec![1.0 + 1.5 * sev, 1.0 + 1.2 * sev],
+                ccp_loss_shocks: vec![25.0 * sev, 10.0 * sev, 5.0 * sev, 5.0 * sev, 0.0],
+            }
+        })
+        .collect();
+
+    let sweep = try_run_systemic_stress_sweep(&base, &scenarios, &cfg, true).unwrap();
+    assert_eq!(sweep.outcomes.len(), scenarios.len());
+    // Monotonicity across escalating shock severity: worst scenario must be the severest one!
+    assert_eq!(sweep.worst_scenario_index, 31);
+    assert!(sweep.worst_systemic_loss > sweep.outcomes[0].report.greatest.total_systemic_loss);
+    assert!(sweep.mean_systemic_loss <= sweep.worst_systemic_loss);
+
+    for (idx, out) in sweep.outcomes.iter().enumerate() {
+        assert_eq!(out.scenario_index, idx);
+        assert!(out.report.greatest.flow_of_funds_residual.abs() < 1e-12);
+        assert!(out.report.least.flow_of_funds_residual.abs() < 1e-12);
+        if idx > 0 {
+            assert!(
+                out.report.greatest.total_systemic_loss
+                    >= sweep.outcomes[idx - 1].report.greatest.total_systemic_loss - 1e-9
+            );
+        }
+    }
+
+    // Strict input validation checks.
+    // 1. Empty network
+    let empty = base_eisenberg_noe_spec(vec![], vec![], vec![]);
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&empty, &cfg),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+
+    // 2. Non-zero diagonal L_{ii}
+    let mut bad_diag = base.clone();
+    bad_diag.interbank_liabilities[1][1] = 0.01;
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&bad_diag, &cfg),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+
+    // 3. Invalid alpha / beta outside (0, 1]
+    let mut bad_alpha = base.clone();
+    bad_alpha.liquid_recovery_alpha[0] = 0.0;
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&bad_alpha, &cfg),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+    let mut bad_beta = base.clone();
+    bad_beta.illiquid_recovery_beta[2] = 1.05;
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&bad_beta, &cfg),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+
+    // 4. Non-positive initial price S_0
+    let mut bad_s0 = base.clone();
+    bad_s0.initial_prices[0] = 0.0;
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&bad_s0, &cfg),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+
+    // 5. Negative liquid buffer / holdings / gamma
+    let mut bad_e = base.clone();
+    bad_e.liquid_buffers[0] = -1.0;
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&bad_e, &cfg),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+    let mut bad_g = base.clone();
+    bad_g.impact_gamma[0] = -0.01;
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&bad_g, &cfg),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+
+    // 6. Leverage cap < 1.0
+    let mut bad_lev = base.clone();
+    bad_lev.leverage_caps[2] = Some(0.8);
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&bad_lev, &cfg),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+
+    // 7. Dimension cap exceeded (institutions & assets)
+    let over_n = base_eisenberg_noe_spec(
+        vec![1.0; MAX_SYSTEMIC_INSTITUTIONS + 1],
+        vec![vec![0.0; MAX_SYSTEMIC_INSTITUTIONS + 1]; MAX_SYSTEMIC_INSTITUTIONS + 1],
+        vec![0.0; MAX_SYSTEMIC_INSTITUTIONS + 1],
+    );
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&over_n, &cfg),
+        Err(SystemicClearingError::DimensionCapExceeded {
+            kind: "institutions",
+            ..
+        })
+    ));
+    let mut over_m = base_eisenberg_noe_spec(vec![10.0], vec![vec![0.0]], vec![5.0]);
+    over_m.initial_prices = vec![1.0; MAX_SYSTEMIC_ASSETS + 1];
+    over_m.impact_gamma = vec![0.0; MAX_SYSTEMIC_ASSETS + 1];
+    over_m.illiquid_holdings = vec![vec![0.0; MAX_SYSTEMIC_ASSETS + 1]];
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&over_m, &cfg),
+        Err(SystemicClearingError::DimensionCapExceeded { kind: "assets", .. })
+    ));
+
+    // 8. Non-finite Dual derivative lane rejected
+    let mut bad_dual: SystemicClearingSpec<Dual<1>> = convert_spec(&base, Dual::from_f64);
+    bad_dual.liquid_buffers[0] = Dual {
+        val: 10.0,
+        d: [f64::NAN],
+    };
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&bad_dual, &cfg),
+        Err(SystemicClearingError::InvalidInput(_))
+    ));
+}

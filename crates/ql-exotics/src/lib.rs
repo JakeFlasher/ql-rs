@@ -1,3 +1,4 @@
+#![feature(portable_simd)]
 pub mod asian;
 pub mod autocallable;
 pub mod barrier;
@@ -83,3 +84,6 @@ pub use accumulator_and_tarf::*;
 
 pub mod worstof_resettable_fva_and_autohedge;
 pub use worstof_resettable_fva_and_autohedge::*;
+
+pub mod lsc_dispersion_and_autocall;
+pub use lsc_dispersion_and_autocall::*;

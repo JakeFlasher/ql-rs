@@ -141,6 +141,9 @@ pub use dynamic_simm_and_smrc::*;
 pub mod fhs_ccp_margin;
 pub use fhs_ccp_margin::*;
 
+pub mod dynamic_capital_kva;
+pub use dynamic_capital_kva::*;
+
 #[inline]
 pub(crate) fn bachelier_pos_mean<T: ql_ad::Real>(mu: T, sigma: T) -> T {
     let z = mu / sigma;

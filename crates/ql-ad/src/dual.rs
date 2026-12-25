@@ -1,6 +1,8 @@
 use crate::scalar::{Jet2Term, RationalJet2Term, Real, ScaledJetCoeff, WideVal, sym_rational_hess};
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+use core::simd::prelude::{SimdFloat, SimdPartialEq, SimdPartialOrd};
+use core::simd::{Mask, Simd};
 use std::cmp::Ordering;
 
 #[inline(always)]
@@ -12,7 +14,7 @@ pub(crate) fn pdf0(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn tanh_with_slope(x: f64) -> (f64, f64) {
     let value = x.tanh();
     // The primal can round to ±1 long before the slope underflows.
@@ -24,13 +26,13 @@ pub(crate) fn tanh_with_slope(x: f64) -> (f64, f64) {
     (value, slope)
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn erf_partials(x: f64) -> (f64, f64) {
     let first = 2.0 / std::f64::consts::PI.sqrt() * (-x * x).exp();
     (first, -2.0 * (x * first))
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn normal_pdf_jet(x: f64) -> (f64, f64, f64) {
     let p = pdf0(x);
     let second = if p == 0.0 && x.is_finite() {
@@ -189,100 +191,586 @@ fn quotient_lane<const M: usize>(terms: [(f64, f64); M], b: f64) -> f64 {
 
 const DIVISION_LOWER_BITS: u64 = 0x37f0_0000_0000_0000;
 const DIVISION_UPPER_BITS: u64 = 0x47f0_0000_0000_0000;
-const ABS_BITS_MASK: u64 = 0x7fff_ffff_ffff_ffff;
-const DIVISION_SPAN_BITS: u64 = DIVISION_UPPER_BITS - DIVISION_LOWER_BITS;
+const DIVISION_LOWER: f64 = f64::from_bits(DIVISION_LOWER_BITS);
+const DIVISION_UPPER: f64 = f64::from_bits(DIVISION_UPPER_BITS);
+
+#[inline(always)]
+fn is_finite_fp(x: f64) -> bool {
+    x.abs() < f64::INFINITY
+}
 
 #[inline(always)]
 fn denominator_in_division_box(x: f64) -> bool {
-    let abs_bits = x.to_bits() & ABS_BITS_MASK;
-    abs_bits.wrapping_sub(DIVISION_LOWER_BITS) <= DIVISION_SPAN_BITS
+    let ax = x.abs();
+    (DIVISION_LOWER..=DIVISION_UPPER).contains(&ax)
 }
 
 #[inline(always)]
 fn lane_in_division_box(x: f64) -> bool {
-    let abs_bits = x.to_bits() & ABS_BITS_MASK;
-    (abs_bits == 0) | (abs_bits.wrapping_sub(DIVISION_LOWER_BITS) <= DIVISION_SPAN_BITS)
+    let ax = x.abs();
+    ((ax == 0.0) | (ax >= DIVISION_LOWER)) & (ax <= DIVISION_UPPER)
+}
+
+#[inline(always)]
+fn simd_lanes_in_division_box<const L: usize>(v: Simd<f64, L>) -> Mask<i64, L> {
+    let ax = v.abs();
+    (ax.simd_eq(Simd::splat(0.0)) | ax.simd_ge(Simd::splat(DIVISION_LOWER)))
+        & ax.simd_le(Simd::splat(DIVISION_UPPER))
 }
 
 #[inline(always)]
 fn dual_lanes_in_division_box<const N: usize>(d: &[f64; N]) -> bool {
-    if N == 4 {
-        return lane_in_division_box(d[0])
-            & lane_in_division_box(d[1])
-            & lane_in_division_box(d[2])
-            & lane_in_division_box(d[3]);
+    let mut i = 0;
+    let mut ok = true;
+    if N >= 4 {
+        let mut m4 = Mask::splat(true);
+        while i + 4 <= N {
+            m4 &= simd_lanes_in_division_box(Simd::<f64, 4>::from_slice(&d[i..i + 4]));
+            i += 4;
+        }
+        ok &= m4.all();
     }
-    let mut valid = true;
-    for &lane in d {
-        valid &= lane_in_division_box(lane);
+    if i + 2 <= N {
+        ok &= simd_lanes_in_division_box(Simd::<f64, 2>::from_slice(&d[i..i + 2])).all();
+        i += 2;
     }
-    valid
+    if i < N {
+        ok &= lane_in_division_box(d[i]);
+    }
+    ok
 }
 
 #[inline(always)]
-fn dual_division_in_fast_box<const N: usize>(a: &Dual<N>, b: &Dual<N>) -> bool {
-    if N == 4 {
-        let ok = denominator_in_division_box(b.val)
-            & lane_in_division_box(a.val)
-            & lane_in_division_box(a.d[0])
-            & lane_in_division_box(a.d[1])
-            & lane_in_division_box(a.d[2])
-            & lane_in_division_box(a.d[3])
-            & lane_in_division_box(b.d[0])
-            & lane_in_division_box(b.d[1])
-            & lane_in_division_box(b.d[2])
-            & lane_in_division_box(b.d[3]);
-        return ok;
+fn simd_all_finite<const N: usize>(d: &[f64; N]) -> bool {
+    let mut i = 0;
+    let mut ok = true;
+    if N >= 4 {
+        let inf4 = Simd::<f64, 4>::splat(f64::INFINITY);
+        let mut m4 = Mask::splat(true);
+        while i + 4 <= N {
+            m4 &= Simd::<f64, 4>::from_slice(&d[i..i + 4]).abs().simd_lt(inf4);
+            i += 4;
+        }
+        ok &= m4.all();
     }
-    let mut valid = denominator_in_division_box(b.val) & lane_in_division_box(a.val);
-    for i in 0..N {
-        valid &= lane_in_division_box(a.d[i]);
-        valid &= lane_in_division_box(b.d[i]);
+    if i + 2 <= N {
+        let inf2 = Simd::<f64, 2>::splat(f64::INFINITY);
+        ok &= Simd::<f64, 2>::from_slice(&d[i..i + 2])
+            .abs()
+            .simd_lt(inf2)
+            .all();
+        i += 2;
+    }
+    if i < N {
+        ok &= is_finite_fp(d[i]);
+    }
+    ok
+}
+
+#[inline(always)]
+fn simd_any_nonzero<const N: usize>(d: &[f64; N]) -> bool {
+    let mut i = 0;
+    let mut any = false;
+    if N >= 4 {
+        let z4 = Simd::<f64, 4>::splat(0.0);
+        let mut m4 = Mask::splat(false);
+        while i + 4 <= N {
+            m4 |= Simd::<f64, 4>::from_slice(&d[i..i + 4]).simd_ne(z4);
+            i += 4;
+        }
+        any |= m4.any();
+    }
+    if i + 2 <= N {
+        any |= Simd::<f64, 2>::from_slice(&d[i..i + 2])
+            .simd_ne(Simd::splat(0.0))
+            .any();
+        i += 2;
+    }
+    if i < N {
+        any |= d[i] != 0.0;
+    }
+    any
+}
+
+#[inline(always)]
+fn simd_add<const N: usize>(a: &[f64; N], b: &[f64; N]) -> [f64; N] {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    while i + 8 <= N {
+        let va = Simd::<f64, 8>::from_slice(&a[i..i + 8]);
+        let vb = Simd::<f64, 8>::from_slice(&b[i..i + 8]);
+        (va + vb).copy_to_slice(&mut out[i..i + 8]);
+        i += 8;
+    }
+    if i + 4 <= N {
+        let va = Simd::<f64, 4>::from_slice(&a[i..i + 4]);
+        let vb = Simd::<f64, 4>::from_slice(&b[i..i + 4]);
+        (va + vb).copy_to_slice(&mut out[i..i + 4]);
+        i += 4;
+    }
+    if i + 2 <= N {
+        let va = Simd::<f64, 2>::from_slice(&a[i..i + 2]);
+        let vb = Simd::<f64, 2>::from_slice(&b[i..i + 2]);
+        (va + vb).copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        out[i] = a[i] + b[i];
+    }
+    out
+}
+
+#[inline(always)]
+fn simd_add_assign<const N: usize>(a: &mut [f64; N], b: &[f64; N]) {
+    let mut i = 0;
+    while i + 8 <= N {
+        let va = Simd::<f64, 8>::from_slice(&a[i..i + 8]);
+        let vb = Simd::<f64, 8>::from_slice(&b[i..i + 8]);
+        (va + vb).copy_to_slice(&mut a[i..i + 8]);
+        i += 8;
+    }
+    if i + 4 <= N {
+        let va = Simd::<f64, 4>::from_slice(&a[i..i + 4]);
+        let vb = Simd::<f64, 4>::from_slice(&b[i..i + 4]);
+        (va + vb).copy_to_slice(&mut a[i..i + 4]);
+        i += 4;
+    }
+    if i + 2 <= N {
+        let va = Simd::<f64, 2>::from_slice(&a[i..i + 2]);
+        let vb = Simd::<f64, 2>::from_slice(&b[i..i + 2]);
+        (va + vb).copy_to_slice(&mut a[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        a[i] += b[i];
+    }
+}
+
+#[inline(always)]
+fn simd_sub<const N: usize>(a: &[f64; N], b: &[f64; N]) -> [f64; N] {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    while i + 8 <= N {
+        let va = Simd::<f64, 8>::from_slice(&a[i..i + 8]);
+        let vb = Simd::<f64, 8>::from_slice(&b[i..i + 8]);
+        (va - vb).copy_to_slice(&mut out[i..i + 8]);
+        i += 8;
+    }
+    if i + 4 <= N {
+        let va = Simd::<f64, 4>::from_slice(&a[i..i + 4]);
+        let vb = Simd::<f64, 4>::from_slice(&b[i..i + 4]);
+        (va - vb).copy_to_slice(&mut out[i..i + 4]);
+        i += 4;
+    }
+    if i + 2 <= N {
+        let va = Simd::<f64, 2>::from_slice(&a[i..i + 2]);
+        let vb = Simd::<f64, 2>::from_slice(&b[i..i + 2]);
+        (va - vb).copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        out[i] = a[i] - b[i];
+    }
+    out
+}
+
+#[inline(always)]
+fn simd_sub_assign<const N: usize>(a: &mut [f64; N], b: &[f64; N]) {
+    let mut i = 0;
+    while i + 8 <= N {
+        let va = Simd::<f64, 8>::from_slice(&a[i..i + 8]);
+        let vb = Simd::<f64, 8>::from_slice(&b[i..i + 8]);
+        (va - vb).copy_to_slice(&mut a[i..i + 8]);
+        i += 8;
+    }
+    if i + 4 <= N {
+        let va = Simd::<f64, 4>::from_slice(&a[i..i + 4]);
+        let vb = Simd::<f64, 4>::from_slice(&b[i..i + 4]);
+        (va - vb).copy_to_slice(&mut a[i..i + 4]);
+        i += 4;
+    }
+    if i + 2 <= N {
+        let va = Simd::<f64, 2>::from_slice(&a[i..i + 2]);
+        let vb = Simd::<f64, 2>::from_slice(&b[i..i + 2]);
+        (va - vb).copy_to_slice(&mut a[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        a[i] -= b[i];
+    }
+}
+
+#[inline(always)]
+fn simd_neg<const N: usize>(a: &[f64; N]) -> [f64; N] {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    while i + 8 <= N {
+        (-Simd::<f64, 8>::from_slice(&a[i..i + 8])).copy_to_slice(&mut out[i..i + 8]);
+        i += 8;
+    }
+    if i + 4 <= N {
+        (-Simd::<f64, 4>::from_slice(&a[i..i + 4])).copy_to_slice(&mut out[i..i + 4]);
+        i += 4;
+    }
+    if i + 2 <= N {
+        (-Simd::<f64, 2>::from_slice(&a[i..i + 2])).copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        out[i] = -a[i];
+    }
+    out
+}
+
+#[inline(always)]
+fn simd_scale_finite<const N: usize>(a: &[f64; N], s: f64) -> [f64; N] {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    if N >= 8 {
+        let vs = Simd::<f64, 8>::splat(s);
+        let z = Simd::<f64, 8>::splat(0.0);
+        while i + 8 <= N {
+            (Simd::<f64, 8>::from_slice(&a[i..i + 8]) * vs + z).copy_to_slice(&mut out[i..i + 8]);
+            i += 8;
+        }
+    }
+    if i + 4 <= N {
+        let vs = Simd::<f64, 4>::splat(s);
+        let z = Simd::<f64, 4>::splat(0.0);
+        (Simd::<f64, 4>::from_slice(&a[i..i + 4]) * vs + z).copy_to_slice(&mut out[i..i + 4]);
+        i += 4;
+    }
+    if i + 2 <= N {
+        let vs = Simd::<f64, 2>::splat(s);
+        let z = Simd::<f64, 2>::splat(0.0);
+        (Simd::<f64, 2>::from_slice(&a[i..i + 2]) * vs + z).copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        out[i] = (a[i] * s) + 0.0;
+    }
+    out
+}
+
+#[inline(always)]
+fn simd_div_scalar_add_zero<const N: usize>(a: &[f64; N], u: f64) -> [f64; N] {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    if N >= 8 {
+        let vu = Simd::<f64, 8>::splat(u);
+        let z = Simd::<f64, 8>::splat(0.0);
+        while i + 8 <= N {
+            (Simd::<f64, 8>::from_slice(&a[i..i + 8]) / vu + z).copy_to_slice(&mut out[i..i + 8]);
+            i += 8;
+        }
+    }
+    if i + 4 <= N {
+        let vu = Simd::<f64, 4>::splat(u);
+        let z = Simd::<f64, 4>::splat(0.0);
+        (Simd::<f64, 4>::from_slice(&a[i..i + 4]) / vu + z).copy_to_slice(&mut out[i..i + 4]);
+        i += 4;
+    }
+    if i + 2 <= N {
+        let vu = Simd::<f64, 2>::splat(u);
+        let z = Simd::<f64, 2>::splat(0.0);
+        (Simd::<f64, 2>::from_slice(&a[i..i + 2]) / vu + z).copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        out[i] = (a[i] / u) + 0.0;
+    }
+    out
+}
+
+#[inline(always)]
+fn simd_bilinear_finite<const N: usize>(dx: &[f64; N], a: f64, dy: &[f64; N], b: f64) -> [f64; N] {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    if N >= 8 {
+        let va = Simd::<f64, 8>::splat(a);
+        let vb = Simd::<f64, 8>::splat(b);
+        let z = Simd::<f64, 8>::splat(0.0);
+        while i + 8 <= N {
+            let vdx = Simd::<f64, 8>::from_slice(&dx[i..i + 8]);
+            let vdy = Simd::<f64, 8>::from_slice(&dy[i..i + 8]);
+            ((vdx * va + vb * vdy) + z).copy_to_slice(&mut out[i..i + 8]);
+            i += 8;
+        }
+    }
+    if i + 4 <= N {
+        let va = Simd::<f64, 4>::splat(a);
+        let vb = Simd::<f64, 4>::splat(b);
+        let z = Simd::<f64, 4>::splat(0.0);
+        let vdx = Simd::<f64, 4>::from_slice(&dx[i..i + 4]);
+        let vdy = Simd::<f64, 4>::from_slice(&dy[i..i + 4]);
+        ((vdx * va + vb * vdy) + z).copy_to_slice(&mut out[i..i + 4]);
+        i += 4;
+    }
+    if i + 2 <= N {
+        let va = Simd::<f64, 2>::splat(a);
+        let vb = Simd::<f64, 2>::splat(b);
+        let z = Simd::<f64, 2>::splat(0.0);
+        let vdx = Simd::<f64, 2>::from_slice(&dx[i..i + 2]);
+        let vdy = Simd::<f64, 2>::from_slice(&dy[i..i + 2]);
+        ((vdx * va + vb * vdy) + z).copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        out[i] = (dx[i] * a + b * dy[i]) + 0.0;
+    }
+    out
+}
+
+#[inline(always)]
+fn simd_scale_in_division_box<const N: usize>(
+    d: &[f64; N],
+    s: f64,
+    scalars_ok: bool,
+) -> Option<[f64; N]> {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    let mut ok = scalars_ok;
+    if N >= 4 {
+        let vs = Simd::<f64, 4>::splat(s);
+        let z = Simd::<f64, 4>::splat(0.0);
+        let mut m4 = Mask::splat(true);
+        while i + 4 <= N {
+            let vd = Simd::<f64, 4>::from_slice(&d[i..i + 4]);
+            m4 &= simd_lanes_in_division_box(vd);
+            (vd * vs + z).copy_to_slice(&mut out[i..i + 4]);
+            i += 4;
+        }
+        ok &= m4.all();
+    }
+    if i + 2 <= N {
+        let vs = Simd::<f64, 2>::splat(s);
+        let z = Simd::<f64, 2>::splat(0.0);
+        let vd = Simd::<f64, 2>::from_slice(&d[i..i + 2]);
+        ok &= simd_lanes_in_division_box(vd).all();
+        (vd * vs + z).copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        ok &= lane_in_division_box(d[i]);
+        out[i] = (d[i] * s) + 0.0;
+    }
+    ok.then_some(out)
+}
+
+#[inline(always)]
+fn simd_div_fast_box<const N: usize>(
+    ad: &[f64; N],
+    av: f64,
+    bd: &[f64; N],
+    bv: f64,
+    inv_b: f64,
+    scalars_ok: bool,
+) -> Option<[f64; N]> {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    let mut ok = scalars_ok;
+    if N >= 4 {
+        let vav = Simd::<f64, 4>::splat(av);
+        let vbv = Simd::<f64, 4>::splat(bv);
+        let vinv = Simd::<f64, 4>::splat(inv_b);
+        let mut m4 = Mask::splat(true);
+        while i + 4 <= N {
+            let vad = Simd::<f64, 4>::from_slice(&ad[i..i + 4]);
+            let vbd = Simd::<f64, 4>::from_slice(&bd[i..i + 4]);
+            m4 &= simd_lanes_in_division_box(vad) & simd_lanes_in_division_box(vbd);
+            (((vad * vbv - vav * vbd) * vinv) * vinv).copy_to_slice(&mut out[i..i + 4]);
+            i += 4;
+        }
+        ok &= m4.all();
+    }
+    if i + 2 <= N {
+        let vav = Simd::<f64, 2>::splat(av);
+        let vbv = Simd::<f64, 2>::splat(bv);
+        let vinv = Simd::<f64, 2>::splat(inv_b);
+        let vad = Simd::<f64, 2>::from_slice(&ad[i..i + 2]);
+        let vbd = Simd::<f64, 2>::from_slice(&bd[i..i + 2]);
+        ok &= (simd_lanes_in_division_box(vad) & simd_lanes_in_division_box(vbd)).all();
+        (((vad * vbv - vav * vbd) * vinv) * vinv).copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        ok &= lane_in_division_box(ad[i]) & lane_in_division_box(bd[i]);
+        out[i] = ((ad[i] * bv - av * bd[i]) * inv_b) * inv_b;
+    }
+    ok.then_some(out)
+}
+
+#[inline(always)]
+fn simd_mul_add_finite<const N: usize>(
+    xd: &[f64; N],
+    xv: f64,
+    ad: &[f64; N],
+    av: f64,
+    bd: &[f64; N],
+    scalars_ok: bool,
+) -> Option<[f64; N]> {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    let mut ok = scalars_ok;
+    if N >= 4 {
+        let vxv = Simd::<f64, 4>::splat(xv);
+        let vav = Simd::<f64, 4>::splat(av);
+        let z = Simd::<f64, 4>::splat(0.0);
+        let inf = Simd::<f64, 4>::splat(f64::INFINITY);
+        let mut m4 = Mask::splat(true);
+        while i + 4 <= N {
+            let vxd = Simd::<f64, 4>::from_slice(&xd[i..i + 4]);
+            let vad = Simd::<f64, 4>::from_slice(&ad[i..i + 4]);
+            let vbd = Simd::<f64, 4>::from_slice(&bd[i..i + 4]);
+            let res = ((vxd * vav + vxv * vad) + z) + vbd;
+            m4 &= res.abs().simd_lt(inf);
+            res.copy_to_slice(&mut out[i..i + 4]);
+            i += 4;
+        }
+        ok &= m4.all();
+    }
+    if i + 2 <= N {
+        let vxv = Simd::<f64, 2>::splat(xv);
+        let vav = Simd::<f64, 2>::splat(av);
+        let z = Simd::<f64, 2>::splat(0.0);
+        let inf = Simd::<f64, 2>::splat(f64::INFINITY);
+        let vxd = Simd::<f64, 2>::from_slice(&xd[i..i + 2]);
+        let vad = Simd::<f64, 2>::from_slice(&ad[i..i + 2]);
+        let vbd = Simd::<f64, 2>::from_slice(&bd[i..i + 2]);
+        let res = ((vxd * vav + vxv * vad) + z) + vbd;
+        ok &= res.abs().simd_lt(inf).all();
+        res.copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        let res = ((xd[i] * av + xv * ad[i]) + 0.0) + bd[i];
+        ok &= is_finite_fp(res);
+        out[i] = res;
+    }
+    ok.then_some(out)
+}
+
+#[inline(always)]
+fn simd_dual2_ln_row<const N: usize>(
+    d2_row: &[f64; N],
+    u: f64,
+    d1_i: f64,
+    d1: &[f64; N],
+) -> [f64; N] {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    if N >= 8 {
+        let vu = Simd::<f64, 8>::splat(u);
+        let vd1_i = Simd::<f64, 8>::splat(d1_i);
+        let z = Simd::<f64, 8>::splat(0.0);
+        while i + 8 <= N {
+            let first = Simd::<f64, 8>::from_slice(&d2_row[i..i + 8]) / vu;
+            let second = vd1_i * Simd::<f64, 8>::from_slice(&d1[i..i + 8]);
+            ((first - second) + z).copy_to_slice(&mut out[i..i + 8]);
+            i += 8;
+        }
+    }
+    if i + 4 <= N {
+        let vu = Simd::<f64, 4>::splat(u);
+        let vd1_i = Simd::<f64, 4>::splat(d1_i);
+        let z = Simd::<f64, 4>::splat(0.0);
+        let first = Simd::<f64, 4>::from_slice(&d2_row[i..i + 4]) / vu;
+        let second = vd1_i * Simd::<f64, 4>::from_slice(&d1[i..i + 4]);
+        ((first - second) + z).copy_to_slice(&mut out[i..i + 4]);
+        i += 4;
+    }
+    if i + 2 <= N {
+        let vu = Simd::<f64, 2>::splat(u);
+        let vd1_i = Simd::<f64, 2>::splat(d1_i);
+        let z = Simd::<f64, 2>::splat(0.0);
+        let first = Simd::<f64, 2>::from_slice(&d2_row[i..i + 2]) / vu;
+        let second = vd1_i * Simd::<f64, 2>::from_slice(&d1[i..i + 2]);
+        ((first - second) + z).copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        out[i] = ((d2_row[i] / u) - d1_i * d1[i]) + 0.0;
+    }
+    out
+}
+
+#[inline(always)]
+fn simd_dual2_mul_row_finite<const N: usize>(
+    sd2_row: &[f64; N],
+    od1: &[f64; N],
+    sd1: &[f64; N],
+    od2_row: &[f64; N],
+    [ov, sd1_i, od1_i, sv]: [f64; 4],
+) -> [f64; N] {
+    let mut out = [0.0; N];
+    let mut i = 0;
+    if N >= 8 {
+        let vov = Simd::<f64, 8>::splat(ov);
+        let vsd1_i = Simd::<f64, 8>::splat(sd1_i);
+        let vod1_i = Simd::<f64, 8>::splat(od1_i);
+        let vsv = Simd::<f64, 8>::splat(sv);
+        let z = Simd::<f64, 8>::splat(0.0);
+        while i + 8 <= N {
+            let a = Simd::<f64, 8>::from_slice(&sd2_row[i..i + 8]) * vov;
+            let b = vsd1_i * Simd::<f64, 8>::from_slice(&od1[i..i + 8]);
+            let c = Simd::<f64, 8>::from_slice(&sd1[i..i + 8]) * vod1_i;
+            let d = vsv * Simd::<f64, 8>::from_slice(&od2_row[i..i + 8]);
+            (((a + b) + c) + d + z).copy_to_slice(&mut out[i..i + 8]);
+            i += 8;
+        }
+    }
+    if i + 4 <= N {
+        let vov = Simd::<f64, 4>::splat(ov);
+        let vsd1_i = Simd::<f64, 4>::splat(sd1_i);
+        let vod1_i = Simd::<f64, 4>::splat(od1_i);
+        let vsv = Simd::<f64, 4>::splat(sv);
+        let z = Simd::<f64, 4>::splat(0.0);
+        let a = Simd::<f64, 4>::from_slice(&sd2_row[i..i + 4]) * vov;
+        let b = vsd1_i * Simd::<f64, 4>::from_slice(&od1[i..i + 4]);
+        let c = Simd::<f64, 4>::from_slice(&sd1[i..i + 4]) * vod1_i;
+        let d = vsv * Simd::<f64, 4>::from_slice(&od2_row[i..i + 4]);
+        (((a + b) + c) + d + z).copy_to_slice(&mut out[i..i + 4]);
+        i += 4;
+    }
+    if i + 2 <= N {
+        let vov = Simd::<f64, 2>::splat(ov);
+        let vsd1_i = Simd::<f64, 2>::splat(sd1_i);
+        let vod1_i = Simd::<f64, 2>::splat(od1_i);
+        let vsv = Simd::<f64, 2>::splat(sv);
+        let z = Simd::<f64, 2>::splat(0.0);
+        let a = Simd::<f64, 2>::from_slice(&sd2_row[i..i + 2]) * vov;
+        let b = vsd1_i * Simd::<f64, 2>::from_slice(&od1[i..i + 2]);
+        let c = Simd::<f64, 2>::from_slice(&sd1[i..i + 2]) * vod1_i;
+        let d = vsv * Simd::<f64, 2>::from_slice(&od2_row[i..i + 2]);
+        (((a + b) + c) + d + z).copy_to_slice(&mut out[i..i + 2]);
+        i += 2;
+    }
+    if i < N {
+        out[i] = (((sd2_row[i] * ov + sd1_i * od1[i]) + sd1[i] * od1_i) + sv * od2_row[i]) + 0.0;
+    }
+    out
+}
+
+#[inline(always)]
+fn dual2_lanes_in_division_box<const N: usize>(x: &Dual2<N>) -> bool {
+    let mut valid = dual_lanes_in_division_box(&x.d1);
+    for row in &x.d2 {
+        valid &= dual_lanes_in_division_box(row);
     }
     valid
 }
 
 #[inline(always)]
 fn dual2_division_in_fast_box<const N: usize>(a: &Dual2<N>, b: &Dual2<N>) -> bool {
-    let mut valid = denominator_in_division_box(b.val) & lane_in_division_box(a.val);
-    for i in 0..N {
-        valid &= lane_in_division_box(a.d1[i]);
-        valid &= lane_in_division_box(b.d1[i]);
-        for j in 0..N {
-            valid &= lane_in_division_box(a.d2[i][j]);
-            valid &= lane_in_division_box(b.d2[i][j]);
-        }
-    }
-    valid
-}
-
-#[inline(always)]
-fn dual_scalar_division_in_fast_box<const N: usize>(a: &Dual<N>, b: f64) -> bool {
-    if N == 4 {
-        return denominator_in_division_box(b)
-            & lane_in_division_box(a.val)
-            & lane_in_division_box(a.d[0])
-            & lane_in_division_box(a.d[1])
-            & lane_in_division_box(a.d[2])
-            & lane_in_division_box(a.d[3]);
-    }
-    let mut valid = denominator_in_division_box(b) & lane_in_division_box(a.val);
-    for &lane in &a.d {
-        valid &= lane_in_division_box(lane);
-    }
-    valid
+    denominator_in_division_box(b.val)
+        & lane_in_division_box(a.val)
+        & dual2_lanes_in_division_box(a)
+        & dual2_lanes_in_division_box(b)
 }
 
 #[inline(always)]
 fn dual2_scalar_division_in_fast_box<const N: usize>(a: &Dual2<N>, b: f64) -> bool {
-    let mut valid = denominator_in_division_box(b) & lane_in_division_box(a.val);
-    for i in 0..N {
-        valid &= lane_in_division_box(a.d1[i]);
-        for &lane in &a.d2[i] {
-            valid &= lane_in_division_box(lane);
-        }
-    }
-    valid
+    denominator_in_division_box(b) & lane_in_division_box(a.val) & dual2_lanes_in_division_box(a)
 }
 
 #[inline]
@@ -439,8 +927,9 @@ pub(crate) fn pow_nonpositive_base_partials(x: f64, q: f64) -> (f64, f64, f64, [
     }
 }
 
-#[inline]
-fn dual2_ln_u<const N: usize>(input: Dual2<N>, val: f64, u: f64) -> Dual2<N> {
+#[cold]
+#[inline(never)]
+fn dual2_ln_u_slow<const N: usize>(input: Dual2<N>, val: f64, u: f64) -> Dual2<N> {
     if u > 0.0 && u.is_finite() {
         let d1 = input.d1.map(|x| (x / u) + 0.0);
         let d2 = core::array::from_fn(|i| {
@@ -478,6 +967,20 @@ fn dual2_ln_u<const N: usize>(input: Dual2<N>, val: f64, u: f64) -> Dual2<N> {
     }
 }
 
+#[inline]
+fn dual2_ln_u<const N: usize>(input: Dual2<N>, val: f64, u: f64) -> Dual2<N> {
+    if (DIVISION_LOWER..=DIVISION_UPPER).contains(&u) & dual2_lanes_in_division_box(&input) {
+        let d1 = simd_div_scalar_add_zero(&input.d1, u);
+        let mut d2 = [[0.0; N]; N];
+        for i in 0..N {
+            d2[i] = simd_dual2_ln_row(&input.d2[i], u, d1[i], &d1);
+        }
+        Dual2 { val, d1, d2 }
+    } else {
+        dual2_ln_u_slow(input, val, u)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn dual2_exp_wide<const N: usize>(x: Dual2<N>, primal: f64) -> Dual2<N> {
@@ -504,7 +1007,14 @@ fn dual2_exp_wide<const N: usize>(x: Dual2<N>, primal: f64) -> Dual2<N> {
 
 #[cold]
 #[inline(never)]
-fn dual_division_slow<const N: usize>(a: Dual<N>, b: Dual<N>) -> Dual<N> {
+fn dual_division_slow<const N: usize>(
+    a_val: f64,
+    a_d: [f64; N],
+    b_val: f64,
+    b_d: [f64; N],
+) -> Dual<N> {
+    let a = Dual { val: a_val, d: a_d };
+    let b = Dual { val: b_val, d: b_d };
     let primal = quotient_primal_val(a.val, b.val);
     // Preserve IEEE behaviour for zero/non-finite inputs.  The scaled
     // recurrence is only meaningful for a finite, non-zero denominator and
@@ -546,7 +1056,8 @@ fn dual_division_slow<const N: usize>(a: Dual<N>, b: Dual<N>) -> Dual<N> {
 
 #[cold]
 #[inline(never)]
-fn dual_scalar_division_slow<const N: usize>(a: Dual<N>, b: f64) -> Dual<N> {
+fn dual_scalar_division_slow<const N: usize>(a_val: f64, a_d: [f64; N], b: f64) -> Dual<N> {
+    let a = Dual { val: a_val, d: a_d };
     let primal = quotient_primal_val(a.val, b);
     if b == 0.0 || !b.is_finite() || !a.all_lanes_finite() {
         let mut out = a * (1.0 / b);
@@ -564,6 +1075,200 @@ fn dual_scalar_division_slow<const N: usize>(a: Dual<N>, b: f64) -> Dual<N> {
         val: primal,
         d: a.d.map(|x| quotient_lane([(x, 1.0)], b)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn dual_scale_nonfinite<const N: usize>(v: f64, s: f64, mut d: [f64; N]) -> Dual<N> {
+    for lane in &mut d {
+        *lane = if *lane == 0.0 { 0.0 } else { *lane * s };
+    }
+    Dual { val: v, d }
+}
+
+#[cold]
+#[inline(never)]
+fn dual_mul_slow<const N: usize>(
+    a_val: f64,
+    a_d: [f64; N],
+    b_val: f64,
+    b_d: [f64; N],
+    val: f64,
+) -> Dual<N> {
+    if a_val.is_finite() && b_val.is_finite() {
+        return Dual {
+            val,
+            d: simd_bilinear_finite(&a_d, b_val, &b_d, a_val),
+        };
+    }
+    let mut d = [0.0; N];
+    for i in 0..N {
+        let lhs = if a_d[i] == 0.0 { 0.0 } else { a_d[i] * b_val };
+        let rhs = if b_d[i] == 0.0 { 0.0 } else { a_val * b_d[i] };
+        d[i] = lhs + rhs;
+    }
+    Dual { val, d }
+}
+
+#[cold]
+#[inline(never)]
+fn dual_mul_scalar_slow<const N: usize>(mut a_d: [f64; N], o: f64, val: f64) -> Dual<N> {
+    if o.is_finite() {
+        return Dual {
+            val,
+            d: simd_scale_finite(&a_d, o),
+        };
+    }
+    for x in &mut a_d {
+        if *x != 0.0 {
+            *x *= o;
+        }
+    }
+    Dual { val, d: a_d }
+}
+
+#[cold]
+#[inline(never)]
+fn dual_exp_slow<const N: usize>(val: f64, g: f64, d: [f64; N]) -> Dual<N> {
+    if !val.is_finite() {
+        return Dual { val, d }.scale(g, g);
+    }
+    dual_exp_wide(val, g, d)
+}
+
+#[cold]
+#[inline(never)]
+fn dual_ln_slow<const N: usize>(u: f64, d: [f64; N], val: f64) -> Dual<N> {
+    if u > 0.0 && u.is_finite() {
+        Dual {
+            val,
+            d: simd_div_scalar_add_zero(&d, u),
+        }
+    } else {
+        Dual { val: u, d }.scale(val, 1.0 / u)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dual_ln_1p_slow<const N: usize>(u: f64, d: [f64; N], val: f64) -> Dual<N> {
+    if u >= f64::MIN_POSITIVE && u.is_finite() {
+        Dual {
+            val,
+            d: simd_div_scalar_add_zero(&d, u),
+        }
+    } else {
+        Dual { val: u, d }.scale(val, 1.0 / u)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dual_sqrt_slow<const N: usize>(d: [f64; N], g: f64) -> Dual<N> {
+    if g == 0.0 {
+        Dual {
+            val: g,
+            d: simd_scale_finite(&d, 0.0),
+        }
+    } else {
+        Dual { val: g, d }.scale(g, 0.5 / g)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dual_atan_slow<const N: usize>(x_val: f64, x_d: [f64; N], inv: f64) -> Dual<N> {
+    let x = Dual { val: x_val, d: x_d };
+    if x.val.is_finite() && x.all_lanes_finite() {
+        return Dual::lift_jet2_terms(&[x], x.val.atan(), &[atan_jet2(x.val)]);
+    }
+    x.scale(x.val.atan(), inv)
+}
+
+#[cold]
+#[inline(never)]
+fn dual_mul_add_slow<const N: usize>(
+    x_val: f64,
+    x_d: [f64; N],
+    a_val: f64,
+    a_d: [f64; N],
+    b_val: f64,
+    b_d: [f64; N],
+    val: f64,
+) -> Dual<N> {
+    let x = Dual { val: x_val, d: x_d };
+    let a = Dual { val: a_val, d: a_d };
+    let b = Dual { val: b_val, d: b_d };
+    Dual {
+        val,
+        ..mul_add_lanes(x, a, b)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dual_pow_slow<const N: usize>(x_val: f64, x_d: [f64; N], p_val: f64, p_d: [f64; N]) -> Dual<N> {
+    let x = Dual { val: x_val, d: x_d };
+    let p = Dual { val: p_val, d: p_d };
+    if x.val <= 0.0 && x.val.is_finite() {
+        let (g, fx, fp, _) = pow_nonpositive_base_partials(x.val, p.val);
+        let mut d = [0.0; N];
+        for i in 0..N {
+            let tx = if x.d[i] == 0.0 { 0.0 } else { fx * x.d[i] };
+            let tp = if p.d[i] == 0.0 { 0.0 } else { fp * p.d[i] };
+            d[i] = (tx + tp) + 0.0;
+        }
+        return Dual { val: g, d };
+    }
+    if x.val > 0.0 && x.val.is_finite() && p.val.is_finite() {
+        let xv = x.val;
+        let q = p.val;
+        let g = if q == 1.0 {
+            xv
+        } else if q == 0.0 {
+            1.0
+        } else {
+            xv.powf(q)
+        };
+        let x_qm1 = if q == 1.0 {
+            1.0
+        } else if xv >= f64::MIN_POSITIVE && g.is_finite() && g >= f64::MIN_POSITIVE {
+            g / xv
+        } else {
+            xv.powf(q - 1.0)
+        };
+        let fx = if q == 0.0 {
+            0.0
+        } else if q == 1.0 {
+            1.0
+        } else {
+            q * x_qm1
+        };
+        let ln_x = xv.ln();
+        let fp = if g == 0.0 { 0.0 } else { g * ln_x };
+        let mut d = [0.0; N];
+        for i in 0..N {
+            let tx = if x.d[i] == 0.0 { 0.0 } else { fx * x.d[i] };
+            let tp = if p.d[i] == 0.0 { 0.0 } else { fp * p.d[i] };
+            d[i] = tx + tp;
+        }
+        return Dual { val: g, d };
+    }
+    let g = x.val.powf(p.val);
+    let ln_x = x.val.ln();
+    let p_over_x = p.val / x.val;
+    let mut d = [0.0; N];
+    for i in 0..N {
+        let a = if p.d[i] == 0.0 { 0.0 } else { p.d[i] * ln_x };
+        let b = if x.d[i] == 0.0 {
+            0.0
+        } else {
+            p_over_x * x.d[i]
+        };
+        let q = a + b;
+        d[i] = if q == 0.0 { 0.0 } else { g * q };
+    }
+    Dual { val: g, d }
 }
 
 #[repr(C, align(32))]
@@ -597,36 +1302,44 @@ impl<const N: usize> Dual<N> {
         Self { val, d: [0.0; N] }
     }
     #[inline(always)]
-    fn scale(&self, v: f64, s: f64) -> Self {
-        let mut d = [0.0; N];
-        if s.is_finite() {
-            for (out, &x) in d.iter_mut().zip(self.d.iter()) {
-                // Canonicalize signed zero while retaining inactive lanes.
-                *out = (x * s) + 0.0;
-            }
-        } else {
-            for (out, &x) in d.iter_mut().zip(self.d.iter()) {
-                *out = if x == 0.0 { 0.0 } else { x * s };
-            }
+    fn scale_finite(&self, v: f64, s: f64) -> Self {
+        Self {
+            val: v,
+            d: simd_scale_finite(&self.d, s),
         }
-        Self { val: v, d }
+    }
+    #[inline(always)]
+    fn scale(&self, v: f64, s: f64) -> Self {
+        let d_in = self.d;
+        let d = simd_scale_finite(&d_in, s);
+        if is_finite_fp(s) {
+            Self { val: v, d }
+        } else {
+            dual_scale_nonfinite(v, s, d_in)
+        }
     }
     #[inline(always)]
     fn unary(self, g: f64, g1: f64) -> Self {
         self.scale(g, g1)
+    }
+    #[inline(always)]
+    fn add_assign_in_place(&mut self, o: Self) {
+        self.val += o.val;
+        simd_add_assign(&mut self.d, &o.d);
+    }
+    #[inline(always)]
+    fn sub_assign_in_place(&mut self, o: Self) {
+        self.val -= o.val;
+        simd_sub_assign(&mut self.d, &o.d);
     }
 }
 impl<const N: usize> Add for Dual<N> {
     type Output = Self;
     #[inline(always)]
     fn add(self, o: Self) -> Self {
-        let mut d = [0.0; N];
-        for i in 0..N {
-            d[i] = self.d[i] + o.d[i];
-        }
         Self {
             val: self.val + o.val,
-            d,
+            d: simd_add(&self.d, &o.d),
         }
     }
 }
@@ -634,13 +1347,9 @@ impl<const N: usize> Sub for Dual<N> {
     type Output = Self;
     #[inline(always)]
     fn sub(self, o: Self) -> Self {
-        let mut d = [0.0; N];
-        for i in 0..N {
-            d[i] = self.d[i] - o.d[i];
-        }
         Self {
             val: self.val - o.val,
-            d,
+            d: simd_sub(&self.d, &o.d),
         }
     }
 }
@@ -648,31 +1357,16 @@ impl<const N: usize> Mul for Dual<N> {
     type Output = Self;
     #[inline(always)]
     fn mul(self, o: Self) -> Self {
-        let mut d = [0.0; N];
-        if self.val.is_finite() && o.val.is_finite() {
-            for i in 0..N {
-                // The final addition canonicalizes inactive -0.0 lanes while
-                // allowing the compiler to vectorize the finite hot path.
-                d[i] = (self.d[i] * o.val + self.val * o.d[i]) + 0.0;
-            }
+        let av = self.val;
+        let bv = o.val;
+        let ad = self.d;
+        let bd = o.d;
+        let val = av * bv;
+        let d = simd_bilinear_finite(&ad, bv, &bd, av);
+        if is_finite_fp(val) {
+            Self { val, d }
         } else {
-            for i in 0..N {
-                let lhs = if self.d[i] == 0.0 {
-                    0.0
-                } else {
-                    self.d[i] * o.val
-                };
-                let rhs = if o.d[i] == 0.0 {
-                    0.0
-                } else {
-                    self.val * o.d[i]
-                };
-                d[i] = lhs + rhs;
-            }
-        }
-        Self {
-            val: self.val * o.val,
-            d,
+            dual_mul_slow(av, ad, bv, bd, val)
         }
     }
 }
@@ -680,27 +1374,26 @@ impl<const N: usize> Div for Dual<N> {
     type Output = Self;
     #[inline(always)]
     fn div(self, o: Self) -> Self {
-        if dual_division_in_fast_box(&self, &o) {
-            let inv_b = 1.0 / o.val;
-            let d =
-                core::array::from_fn(|i| (self.d[i] * o.val - self.val * o.d[i]) * inv_b * inv_b);
-            return Self {
-                val: self.val * inv_b,
-                d,
-            };
+        let av = self.val;
+        let bv = o.val;
+        let ad = self.d;
+        let bd = o.d;
+        let inv_b = 1.0 / bv;
+        let scalars_ok = denominator_in_division_box(bv) & lane_in_division_box(av);
+        if let Some(d) = simd_div_fast_box(&ad, av, &bd, bv, inv_b, scalars_ok) {
+            return Self { val: av * inv_b, d };
         }
-        dual_division_slow(self, o)
+        dual_division_slow(av, ad, bv, bd)
     }
 }
 impl<const N: usize> Neg for Dual<N> {
     type Output = Self;
     #[inline(always)]
     fn neg(self) -> Self {
-        let mut d = [0.0; N];
-        for i in 0..N {
-            d[i] = -self.d[i];
+        Self {
+            val: -self.val,
+            d: simd_neg(&self.d),
         }
-        Self { val: -self.val, d }
     }
 }
 impl<const N: usize> Add<f64> for Dual<N> {
@@ -727,21 +1420,14 @@ impl<const N: usize> Mul<f64> for Dual<N> {
     type Output = Self;
     #[inline(always)]
     fn mul(self, o: f64) -> Self {
-        let mut d = self.d;
-        if o.is_finite() {
-            for x in &mut d {
-                *x = (*x * o) + 0.0;
-            }
+        let av = self.val;
+        let ad = self.d;
+        let val = av * o;
+        let d = simd_scale_finite(&ad, o);
+        if is_finite_fp(val) {
+            Self { val, d }
         } else {
-            for x in &mut d {
-                if *x != 0.0 {
-                    *x *= o;
-                }
-            }
-        }
-        Self {
-            val: self.val * o,
-            d,
+            dual_mul_scalar_slow(ad, o, val)
         }
     }
 }
@@ -749,15 +1435,14 @@ impl<const N: usize> Div<f64> for Dual<N> {
     type Output = Self;
     #[inline(always)]
     fn div(self, o: f64) -> Self {
-        if dual_scalar_division_in_fast_box(&self, o) {
-            let inv = 1.0 / o;
-            Self {
-                val: self.val * inv,
-                d: self.d.map(|x| x * inv + 0.0),
-            }
-        } else {
-            dual_scalar_division_slow(self, o)
+        let av = self.val;
+        let ad = self.d;
+        let inv = 1.0 / o;
+        let scalars_ok = denominator_in_division_box(o) & lane_in_division_box(av);
+        if let Some(d) = simd_scale_in_division_box(&ad, inv, scalars_ok) {
+            return Self { val: av * inv, d };
         }
+        dual_scalar_division_slow(av, ad, o)
     }
 }
 impl<const N: usize> Real for Dual<N> {
@@ -850,11 +1535,11 @@ impl<const N: usize> Real for Dual<N> {
     }
     #[inline(always)]
     fn all_lanes_finite(&self) -> bool {
-        self.val.is_finite() && self.d.iter().all(|x| x.is_finite())
+        is_finite_fp(self.val) & simd_all_finite(&self.d)
     }
     #[inline(always)]
     fn has_nonzero_derivative_lanes(&self) -> bool {
-        self.d.iter().any(|&x| x != 0.0)
+        simd_any_nonzero(&self.d)
     }
     #[inline]
     fn nonzero_derivative_lane_mask(&self) -> u64 {
@@ -873,66 +1558,75 @@ impl<const N: usize> Real for Dual<N> {
     #[inline(always)]
     fn abs(self) -> Self {
         let s = if self.val >= 0.0 { 1.0 } else { -1.0 };
-        self.unary(self.val.abs(), s)
+        self.scale_finite(self.val.abs(), s)
     }
     #[inline(always)]
     fn sqrt(self) -> Self {
         let g = self.val.sqrt();
-        if g == 0.0 {
-            // The classical derivative is singular at the origin.  Returning
-            // the finite subgradient keeps AD expressions well-defined for
-            // non-negative quantities that can legitimately hit zero.
-            self.unary(g, 0.0)
+        let d_in = self.d;
+        if (g > 0.0) & (g <= f64::MAX) {
+            Self {
+                val: g,
+                d: simd_scale_finite(&d_in, 0.5 / g),
+            }
         } else {
-            self.unary(g, 0.5 / g)
+            dual_sqrt_slow(d_in, g)
         }
     }
     #[inline(always)]
     fn exp(self) -> Self {
-        let g = self.val.exp();
-        if g.is_normal() || !self.val.is_finite() {
-            return self.unary(g, g);
+        let val = self.val;
+        let d_in = self.d;
+        let g = val.exp();
+        if (f64::MIN_POSITIVE..=f64::MAX).contains(&g) {
+            Self {
+                val: g,
+                d: simd_scale_finite(&d_in, g),
+            }
+        } else {
+            dual_exp_slow(val, g, d_in)
         }
-        dual_exp_wide(self.val, g, self.d)
     }
     #[inline(always)]
     fn exp_m1(self) -> Self {
-        if self.val.abs() <= 500.0 && dual_lanes_in_division_box(&self.d) {
-            return self.unary(self.val.exp_m1(), self.val.exp());
+        let val = self.val;
+        let d_in = self.d;
+        let primal = val.exp_m1();
+        if val.abs() <= 500.0
+            && let Some(d) = simd_scale_in_division_box(&d_in, val.exp(), true)
+        {
+            return Self { val: primal, d };
         }
-        dual_exp_wide(self.val, self.val.exp_m1(), self.d)
+        dual_exp_wide(val, primal, d_in)
     }
     #[inline(always)]
     fn ln_1p(self) -> Self {
         let u = 1.0 + self.val;
+        let d_in = self.d;
         let val = self.val.ln_1p();
-        if u >= f64::MIN_POSITIVE && u.is_finite() {
-            let inv = 1.0 / u;
-            if inv >= f64::MIN_POSITIVE && inv.is_finite() {
-                return self.unary(val, inv);
-            }
-            return Self {
+        let inv = 1.0 / u;
+        if (f64::MIN_POSITIVE..=f64::MAX).contains(&u)
+            & (f64::MIN_POSITIVE..=f64::MAX).contains(&inv)
+        {
+            Self {
                 val,
-                d: self.d.map(|x| (x / u) + 0.0),
-            };
+                d: simd_scale_finite(&d_in, inv),
+            }
+        } else {
+            dual_ln_1p_slow(u, d_in, val)
         }
-        self.unary(val, 1.0 / u)
     }
     #[inline(always)]
     fn ln(self) -> Self {
         let u = self.val;
+        let d_in = self.d;
         let val = u.ln();
-        if u > 0.0 && u.is_finite() {
-            let inv = 1.0 / u;
-            if inv.is_normal() && dual_lanes_in_division_box(&self.d) {
-                return self.unary(val, inv);
-            }
-            return Self {
-                val,
-                d: self.d.map(|x| (x / u) + 0.0),
-            };
+        let inv = 1.0 / u;
+        let scalars_ok = (u > 0.0) & (f64::MIN_POSITIVE..=f64::MAX).contains(&inv);
+        if let Some(d) = simd_scale_in_division_box(&d_in, inv, scalars_ok) {
+            return Self { val, d };
         }
-        self.unary(val, 1.0 / u)
+        dual_ln_slow(u, d_in, val)
     }
     #[inline(always)]
     fn sin(self) -> Self {
@@ -949,15 +1643,18 @@ impl<const N: usize> Real for Dual<N> {
     }
     #[inline(always)]
     fn atan(self) -> Self {
-        let denom = 1.0 + self.val * self.val;
+        let x_val = self.val;
+        let d_in = self.d;
+        let denom = 1.0 + x_val * x_val;
         let inv = 1.0 / denom;
-        if self.val.is_finite()
-            && self.all_lanes_finite()
-            && (!denom.is_normal() || !inv.is_normal())
-        {
-            return Self::lift_jet2_terms(&[self], self.val.atan(), &[atan_jet2(self.val)]);
+        if (denom <= f64::MAX) & (inv >= f64::MIN_POSITIVE) {
+            Self {
+                val: x_val.atan(),
+                d: simd_scale_finite(&d_in, inv),
+            }
+        } else {
+            dual_atan_slow(x_val, d_in, inv)
         }
-        self.unary(self.val.atan(), inv)
     }
     #[inline(always)]
     fn sinh(self) -> Self {
@@ -1011,21 +1708,7 @@ impl<const N: usize> Real for Dual<N> {
         if !p.has_nonzero_derivative_lanes() {
             return self.powf(p.val);
         }
-        if self.val <= 0.0 && self.val.is_finite() {
-            let (g, fx, fp, _) = pow_nonpositive_base_partials(self.val, p.val);
-            let mut d = [0.0; N];
-            for i in 0..N {
-                let tx = if self.d[i] == 0.0 {
-                    0.0
-                } else {
-                    fx * self.d[i]
-                };
-                let tp = if p.d[i] == 0.0 { 0.0 } else { fp * p.d[i] };
-                d[i] = (tx + tp) + 0.0;
-            }
-            return Self { val: g, d };
-        }
-        if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
+        if self.val > 0.0 && is_finite_fp(self.val) && is_finite_fp(p.val) {
             let x = self.val;
             let q = p.val;
             let g = if q == 1.0 {
@@ -1037,7 +1720,7 @@ impl<const N: usize> Real for Dual<N> {
             };
             let x_qm1 = if q == 1.0 {
                 1.0
-            } else if x >= f64::MIN_POSITIVE && g.is_finite() && g >= f64::MIN_POSITIVE {
+            } else if x >= f64::MIN_POSITIVE && is_finite_fp(g) && g >= f64::MIN_POSITIVE {
                 g / x
             } else {
                 x.powf(q - 1.0)
@@ -1051,46 +1734,29 @@ impl<const N: usize> Real for Dual<N> {
             };
             let ln_x = x.ln();
             let fp = if g == 0.0 { 0.0 } else { g * ln_x };
-            let mut d = [0.0; N];
-            if fx.is_finite() && fp.is_finite() {
-                for i in 0..N {
-                    d[i] = (fx * self.d[i] + fp * p.d[i]) + 0.0;
-                }
-            } else {
-                for i in 0..N {
-                    let tx = if self.d[i] == 0.0 {
-                        0.0
-                    } else {
-                        fx * self.d[i]
-                    };
-                    let tp = if p.d[i] == 0.0 { 0.0 } else { fp * p.d[i] };
-                    d[i] = tx + tp;
-                }
+            if is_finite_fp(fx) & is_finite_fp(fp) {
+                return Self {
+                    val: g,
+                    d: simd_bilinear_finite(&self.d, fx, &p.d, fp),
+                };
             }
-            return Self { val: g, d };
         }
-        let g = self.val.powf(p.val);
-        let ln_x = self.val.ln();
-        let p_over_x = p.val / self.val;
-        let mut d = [0.0; N];
-        for i in 0..N {
-            let a = if p.d[i] == 0.0 { 0.0 } else { p.d[i] * ln_x };
-            let b = if self.d[i] == 0.0 {
-                0.0
-            } else {
-                p_over_x * self.d[i]
-            };
-            let q = a + b;
-            d[i] = if q == 0.0 { 0.0 } else { g * q };
-        }
-        Self { val: g, d }
+        dual_pow_slow(self.val, self.d, p.val, p.d)
     }
     #[inline(always)]
     fn mul_add(self, a: Self, b: Self) -> Self {
-        Self {
-            val: self.val.mul_add(a.val, b.val),
-            ..mul_add_lanes(self, a, b)
+        let xv = self.val;
+        let av = a.val;
+        let bv = b.val;
+        let xd = self.d;
+        let ad = a.d;
+        let bd = b.d;
+        let val = xv.mul_add(av, bv);
+        let scalars_ok = is_finite_fp(xv * av) & is_finite_fp(val);
+        if let Some(d) = simd_mul_add_finite(&xd, xv, &ad, av, &bd, scalars_ok) {
+            return Self { val, d };
         }
+        dual_mul_add_slow(xv, xd, av, ad, bv, bd, val)
     }
     #[inline(always)]
     fn erf(self) -> Self {
@@ -1127,6 +1793,90 @@ impl<const N: usize> Real for Dual<N> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn dual2_unary_slow<const N: usize>(x: Dual2<N>, g: f64, g1: f64, g2: f64) -> Dual2<N> {
+    let mut d1 = [0.0; N];
+    let mut d2 = [[0.0; N]; N];
+    for i in 0..N {
+        d1[i] = if x.d1[i] == 0.0 { 0.0 } else { g1 * x.d1[i] };
+        for j in 0..N {
+            let first = if x.d2[i][j] == 0.0 {
+                0.0
+            } else {
+                g1 * x.d2[i][j]
+            };
+            let second = if x.d1[i] == 0.0 || x.d1[j] == 0.0 {
+                0.0
+            } else {
+                g2 * x.d1[i] * x.d1[j]
+            };
+            d2[i][j] = first + second;
+        }
+    }
+    Dual2 { val: g, d1, d2 }
+}
+
+#[cold]
+#[inline(never)]
+fn dual2_mul_slow<const N: usize>(a: Dual2<N>, b: Dual2<N>) -> Dual2<N> {
+    let mut d1 = [0.0; N];
+    let mut d2 = [[0.0; N]; N];
+    for i in 0..N {
+        let lhs = if a.d1[i] == 0.0 { 0.0 } else { a.d1[i] * b.val };
+        let rhs = if b.d1[i] == 0.0 { 0.0 } else { a.val * b.d1[i] };
+        d1[i] = lhs + rhs;
+        for j in 0..N {
+            let t0 = if a.d2[i][j] == 0.0 {
+                0.0
+            } else {
+                a.d2[i][j] * b.val
+            };
+            let t1 = if a.d1[i] == 0.0 || b.d1[j] == 0.0 {
+                0.0
+            } else {
+                a.d1[i] * b.d1[j]
+            };
+            let t2 = if a.d1[j] == 0.0 || b.d1[i] == 0.0 {
+                0.0
+            } else {
+                a.d1[j] * b.d1[i]
+            };
+            let t3 = if b.d2[i][j] == 0.0 {
+                0.0
+            } else {
+                a.val * b.d2[i][j]
+            };
+            d2[i][j] = t0 + t1 + t2 + t3;
+        }
+    }
+    Dual2 {
+        val: a.val * b.val,
+        d1,
+        d2,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dual2_mul_scalar_slow<const N: usize>(mut a: Dual2<N>, o: f64) -> Dual2<N> {
+    for i in 0..N {
+        if a.d1[i] != 0.0 {
+            a.d1[i] *= o;
+        }
+        for x in &mut a.d2[i] {
+            if *x != 0.0 {
+                *x *= o;
+            }
+        }
+    }
+    Dual2 {
+        val: a.val * o,
+        d1: a.d1,
+        d2: a.d2,
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct Dual2<const N: usize> {
@@ -1135,7 +1885,7 @@ pub struct Dual2<const N: usize> {
     pub d2: [[f64; N]; N],
 }
 impl<const N: usize> Default for Dual2<N> {
-    #[inline]
+    #[inline(always)]
     fn default() -> Self {
         Self {
             val: 0.0,
@@ -1147,7 +1897,7 @@ impl<const N: usize> Default for Dual2<N> {
 impl<const N: usize> Dual2<N> {
     /// Seed one first-order derivative lane. Out-of-range indices preserve
     /// the legacy constant result; use [`Self::try_variable`] dynamically.
-    #[inline]
+    #[inline(always)]
     pub fn variable(val: f64, index: usize) -> Self {
         let mut x = Self {
             val,
@@ -1159,6 +1909,7 @@ impl<const N: usize> Dual2<N> {
         }
         x
     }
+    #[inline(always)]
     pub fn from_value(val: f64) -> Self {
         Self {
             val,
@@ -1166,66 +1917,65 @@ impl<const N: usize> Dual2<N> {
             d2: [[0.0; N]; N],
         }
     }
+    #[inline]
     fn unary(self, g: f64, g1: f64, g2: f64) -> Self {
-        let mut d1 = [0.0; N];
+        if !(is_finite_fp(g1) & is_finite_fp(g2) & simd_all_finite(&self.d1)) {
+            return dual2_unary_slow(self, g, g1, g2);
+        }
+        let g2_d1 = simd_scale_finite(&self.d1, g2);
+        if !simd_all_finite(&g2_d1) {
+            return dual2_unary_slow(self, g, g1, g2);
+        }
+        let d1 = simd_scale_finite(&self.d1, g1);
         let mut d2 = [[0.0; N]; N];
         for i in 0..N {
-            d1[i] = if self.d1[i] == 0.0 {
-                0.0
-            } else {
-                g1 * self.d1[i]
-            };
-            for j in 0..N {
-                let first = if self.d2[i][j] == 0.0 {
-                    0.0
-                } else {
-                    g1 * self.d2[i][j]
-                };
-                let second = if self.d1[i] == 0.0 || self.d1[j] == 0.0 {
-                    0.0
-                } else {
-                    g2 * self.d1[i] * self.d1[j]
-                };
-                d2[i][j] = first + second;
-            }
+            d2[i] = simd_bilinear_finite(&self.d2[i], g1, &self.d1, g2_d1[i]);
         }
         Self { val: g, d1, d2 }
+    }
+    #[inline(always)]
+    fn add_assign_in_place(&mut self, o: Self) {
+        self.val += o.val;
+        simd_add_assign(&mut self.d1, &o.d1);
+        for i in 0..N {
+            simd_add_assign(&mut self.d2[i], &o.d2[i]);
+        }
+    }
+    #[inline(always)]
+    fn sub_assign_in_place(&mut self, o: Self) {
+        self.val -= o.val;
+        simd_sub_assign(&mut self.d1, &o.d1);
+        for i in 0..N {
+            simd_sub_assign(&mut self.d2[i], &o.d2[i]);
+        }
     }
 }
 impl<const N: usize> Add for Dual2<N> {
     type Output = Self;
-    #[inline]
+    #[inline(always)]
     fn add(self, o: Self) -> Self {
-        let mut d1 = [0.0; N];
         let mut d2 = [[0.0; N]; N];
         for i in 0..N {
-            d1[i] = self.d1[i] + o.d1[i];
-            for j in 0..N {
-                d2[i][j] = self.d2[i][j] + o.d2[i][j];
-            }
+            d2[i] = simd_add(&self.d2[i], &o.d2[i]);
         }
         Self {
             val: self.val + o.val,
-            d1,
+            d1: simd_add(&self.d1, &o.d1),
             d2,
         }
     }
 }
 impl<const N: usize> Sub for Dual2<N> {
     type Output = Self;
-    #[inline]
+    #[inline(always)]
     fn sub(self, o: Self) -> Self {
-        let mut d1 = [0.0; N];
         let mut d2 = [[0.0; N]; N];
         for i in 0..N {
-            d1[i] = self.d1[i] - o.d1[i];
-            for j in 0..N {
-                d2[i][j] = self.d2[i][j] - o.d2[i][j];
-            }
+            d2[i] = simd_sub(&self.d2[i], &o.d2[i]);
         }
         Self {
             val: self.val - o.val,
-            d1,
+            d1: simd_sub(&self.d1, &o.d1),
             d2,
         }
     }
@@ -1234,43 +1984,23 @@ impl<const N: usize> Mul for Dual2<N> {
     type Output = Self;
     #[inline]
     fn mul(self, o: Self) -> Self {
-        let mut d1 = [0.0; N];
+        if !(is_finite_fp(self.val)
+            & is_finite_fp(o.val)
+            & simd_all_finite(&self.d1)
+            & simd_all_finite(&o.d1))
+        {
+            return dual2_mul_slow(self, o);
+        }
+        let d1 = simd_bilinear_finite(&self.d1, o.val, &o.d1, self.val);
         let mut d2 = [[0.0; N]; N];
         for i in 0..N {
-            let lhs = if self.d1[i] == 0.0 {
-                0.0
-            } else {
-                self.d1[i] * o.val
-            };
-            let rhs = if o.d1[i] == 0.0 {
-                0.0
-            } else {
-                self.val * o.d1[i]
-            };
-            d1[i] = lhs + rhs;
-            for j in 0..N {
-                let a = if self.d2[i][j] == 0.0 {
-                    0.0
-                } else {
-                    self.d2[i][j] * o.val
-                };
-                let b = if self.d1[i] == 0.0 || o.d1[j] == 0.0 {
-                    0.0
-                } else {
-                    self.d1[i] * o.d1[j]
-                };
-                let c = if self.d1[j] == 0.0 || o.d1[i] == 0.0 {
-                    0.0
-                } else {
-                    self.d1[j] * o.d1[i]
-                };
-                let d = if o.d2[i][j] == 0.0 {
-                    0.0
-                } else {
-                    self.val * o.d2[i][j]
-                };
-                d2[i][j] = a + b + c + d;
-            }
+            d2[i] = simd_dual2_mul_row_finite(
+                &self.d2[i],
+                &o.d1,
+                &self.d1,
+                &o.d2[i],
+                [o.val, self.d1[i], o.d1[i], self.val],
+            );
         }
         Self {
             val: self.val * o.val,
@@ -1391,26 +2121,22 @@ impl<const N: usize> Div for Dual2<N> {
 }
 impl<const N: usize> Neg for Dual2<N> {
     type Output = Self;
-    #[inline]
+    #[inline(always)]
     fn neg(self) -> Self {
-        let mut d1 = [0.0; N];
         let mut d2 = [[0.0; N]; N];
         for i in 0..N {
-            d1[i] = -self.d1[i];
-            for j in 0..N {
-                d2[i][j] = -self.d2[i][j];
-            }
+            d2[i] = simd_neg(&self.d2[i]);
         }
         Self {
             val: -self.val,
-            d1,
+            d1: simd_neg(&self.d1),
             d2,
         }
     }
 }
 impl<const N: usize> Add<f64> for Dual2<N> {
     type Output = Self;
-    #[inline]
+    #[inline(always)]
     fn add(self, o: f64) -> Self {
         Self {
             val: self.val + o,
@@ -1421,7 +2147,7 @@ impl<const N: usize> Add<f64> for Dual2<N> {
 }
 impl<const N: usize> Sub<f64> for Dual2<N> {
     type Output = Self;
-    #[inline]
+    #[inline(always)]
     fn sub(self, o: f64) -> Self {
         Self {
             val: self.val - o,
@@ -1434,22 +2160,18 @@ impl<const N: usize> Mul<f64> for Dual2<N> {
     type Output = Self;
     #[inline]
     fn mul(self, o: f64) -> Self {
-        let mut d1 = self.d1;
-        let mut d2 = self.d2;
-        for i in 0..N {
-            if d1[i] != 0.0 {
-                d1[i] *= o;
+        if is_finite_fp(o) {
+            let mut d2 = [[0.0; N]; N];
+            for i in 0..N {
+                d2[i] = simd_scale_finite(&self.d2[i], o);
             }
-            for x in &mut d2[i] {
-                if *x != 0.0 {
-                    *x *= o;
-                }
+            Self {
+                val: self.val * o,
+                d1: simd_scale_finite(&self.d1, o),
+                d2,
             }
-        }
-        Self {
-            val: self.val * o,
-            d1,
-            d2,
+        } else {
+            dual2_mul_scalar_slow(self, o)
         }
     }
 }
@@ -1627,29 +2349,33 @@ impl<const N: usize> Real for Dual2<N> {
         Self { val: value, d1, d2 }
     }
 
-    #[inline]
+    #[inline(always)]
     fn from_f64(v: f64) -> Self {
         Self::from_value(v)
     }
-    #[inline]
+    #[inline(always)]
     fn val(self) -> f64 {
         self.val
     }
     #[inline]
     fn all_lanes_finite(&self) -> bool {
-        self.val.is_finite()
-            && self
-                .d1
-                .iter()
-                .chain(self.d2.iter().flatten())
-                .all(|x| x.is_finite())
+        let mut ok = is_finite_fp(self.val) & simd_all_finite(&self.d1);
+        for row in &self.d2 {
+            ok &= simd_all_finite(row);
+        }
+        ok
     }
     #[inline]
     fn has_nonzero_derivative_lanes(&self) -> bool {
-        self.d1
-            .iter()
-            .chain(self.d2.iter().flatten())
-            .any(|&x| x != 0.0)
+        if simd_any_nonzero(&self.d1) {
+            return true;
+        }
+        for row in &self.d2 {
+            if simd_any_nonzero(row) {
+                return true;
+            }
+        }
+        false
     }
     #[inline]
     fn nonzero_derivative_lane_mask(&self) -> u64 {
@@ -1668,6 +2394,7 @@ impl<const N: usize> Real for Dual2<N> {
             mask
         }
     }
+    #[inline]
     fn abs(self) -> Self {
         self.unary(
             self.val.abs(),
@@ -1675,33 +2402,25 @@ impl<const N: usize> Real for Dual2<N> {
             0.0,
         )
     }
+    #[inline]
     fn sqrt(self) -> Self {
         let g = self.val.sqrt();
         if g == 0.0 {
             return self.unary(g, 0.0, 0.0);
         }
-        if self.val > 0.0 && self.val.is_finite() && self.all_lanes_finite() {
-            let fast = denominator_in_division_box(self.val)
-                && self
-                    .d1
-                    .iter()
-                    .chain(self.d2.iter().flatten())
-                    .all(|&x| lane_in_division_box(x));
-            if !fast {
-                return Self::lift_jet2_terms(&[self], g, &[sqrt_jet2(self.val)]);
-            }
+        if self.val > 0.0
+            && is_finite_fp(self.val)
+            && !(denominator_in_division_box(self.val) & dual2_lanes_in_division_box(&self))
+            && self.all_lanes_finite()
+        {
+            return Self::lift_jet2_terms(&[self], g, &[sqrt_jet2(self.val)]);
         }
         self.unary(g, 0.5 / g, -0.25 / (g * g * g))
     }
+    #[inline]
     fn exp(self) -> Self {
         let g = self.val.exp();
-        if self.val.abs() <= 500.0
-            && self
-                .d1
-                .iter()
-                .chain(self.d2.iter().flatten())
-                .all(|&x| lane_in_division_box(x))
-        {
+        if self.val.abs() <= 500.0 && dual2_lanes_in_division_box(&self) {
             return self.unary(g, g, g);
         }
         dual2_exp_wide(self, g)
@@ -1709,13 +2428,7 @@ impl<const N: usize> Real for Dual2<N> {
     #[inline]
     fn exp_m1(self) -> Self {
         let g = self.val.exp();
-        if self.val.abs() <= 500.0
-            && self
-                .d1
-                .iter()
-                .chain(self.d2.iter().flatten())
-                .all(|&x| lane_in_division_box(x))
-        {
+        if self.val.abs() <= 500.0 && dual2_lanes_in_division_box(&self) {
             return self.unary(self.val.exp_m1(), g, g);
         }
         dual2_exp_wide(self, self.val.exp_m1())
@@ -1724,34 +2437,34 @@ impl<const N: usize> Real for Dual2<N> {
     fn ln_1p(self) -> Self {
         dual2_ln_u(self, self.val.ln_1p(), 1.0 + self.val)
     }
+    #[inline]
     fn ln(self) -> Self {
         dual2_ln_u(self, self.val.ln(), self.val)
     }
+    #[inline]
     fn sin(self) -> Self {
         let s = self.val.sin();
         self.unary(s, self.val.cos(), -s)
     }
+    #[inline]
     fn cos(self) -> Self {
         let c = self.val.cos();
         self.unary(c, -self.val.sin(), -c)
     }
+    #[inline]
     fn tan(self) -> Self {
         let c = self.val.cos();
         let g = 1.0 / (c * c);
         let t = self.val.tan();
         self.unary(t, g, 2.0 * t * g)
     }
+    #[inline]
     fn atan(self) -> Self {
-        if self.val.is_finite() && self.all_lanes_finite() {
-            let fast = lane_in_division_box(self.val)
-                && self
-                    .d1
-                    .iter()
-                    .chain(self.d2.iter().flatten())
-                    .all(|&x| lane_in_division_box(x));
-            if !fast {
-                return Self::lift_jet2_terms(&[self], self.val.atan(), &[atan_jet2(self.val)]);
-            }
+        if is_finite_fp(self.val)
+            && !(lane_in_division_box(self.val) & dual2_lanes_in_division_box(&self))
+            && self.all_lanes_finite()
+        {
+            return Self::lift_jet2_terms(&[self], self.val.atan(), &[atan_jet2(self.val)]);
         }
         let denom = 1.0 + self.val * self.val;
         self.unary(
@@ -1760,18 +2473,22 @@ impl<const N: usize> Real for Dual2<N> {
             -2.0 * self.val / (denom * denom),
         )
     }
+    #[inline]
     fn sinh(self) -> Self {
         let s = self.val.sinh();
         self.unary(s, self.val.cosh(), s)
     }
+    #[inline]
     fn cosh(self) -> Self {
         let c = self.val.cosh();
         self.unary(c, self.val.sinh(), c)
     }
+    #[inline]
     fn tanh(self) -> Self {
         let (g, slope) = tanh_with_slope(self.val);
         self.unary(g, slope, -2.0 * g * slope)
     }
+    #[inline]
     fn powf(self, p: f64) -> Self {
         if p == 0.0 {
             return Self::one();
@@ -1953,28 +2670,34 @@ impl<const N: usize> Real for Dual2<N> {
         }
         (p * self.ln()).exp()
     }
+    #[inline]
     fn mul_add(self, a: Self, b: Self) -> Self {
         Self {
             val: self.val.mul_add(a.val, b.val),
             ..mul_add_lanes(self, a, b)
         }
     }
+    #[inline]
     fn erf(self) -> Self {
         let (first, second) = erf_partials(self.val);
         self.unary(libm::erf(self.val), first, second)
     }
+    #[inline]
     fn erfc(self) -> Self {
         let (first, second) = erf_partials(self.val);
         self.unary(libm::erfc(self.val), -first, -second)
     }
+    #[inline]
     fn norm_cdf(self) -> Self {
         let p = pdf0(self.val);
         self.unary(cdf0(self.val), p, -self.val * p)
     }
+    #[inline]
     fn norm_pdf(self) -> Self {
         let (p, first, second) = normal_pdf_jet(self.val);
         self.unary(p, first, second)
     }
+    #[inline(always)]
     fn min_val(self, o: Self) -> Self {
         if o.val.is_nan() || self.val <= o.val {
             self
@@ -1982,6 +2705,7 @@ impl<const N: usize> Real for Dual2<N> {
             o
         }
     }
+    #[inline(always)]
     fn max_val(self, o: Self) -> Self {
         if o.val.is_nan() || self.val >= o.val {
             self
@@ -2036,13 +2760,13 @@ macro_rules! impl_dual_common {
         impl<const N: usize> AddAssign for $ty<N> {
             #[$inline]
             fn add_assign(&mut self, o: Self) {
-                *self = *self + o
+                self.add_assign_in_place(o);
             }
         }
         impl<const N: usize> SubAssign for $ty<N> {
             #[$inline]
             fn sub_assign(&mut self, o: Self) {
-                *self = *self - o
+                self.sub_assign_in_place(o);
             }
         }
         impl<const N: usize> MulAssign for $ty<N> {

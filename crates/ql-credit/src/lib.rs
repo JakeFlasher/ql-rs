@@ -1706,6 +1706,9 @@ pub use index_cds_and_decomposition::*;
 pub mod hawkes_dynamic_contagion;
 pub use hawkes_dynamic_contagion::*;
 
+pub mod markov_loss_smile;
+pub use markov_loss_smile::*;
+
 #[doc(hidden)]
 pub mod __internal_test_hooks {
     use ql_ad::Real;

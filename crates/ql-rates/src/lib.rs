@@ -1,3 +1,4 @@
+#![feature(portable_simd)]
 pub mod capfloor;
 pub mod cheyette;
 pub mod cheyette_smile_and_rfr;
@@ -191,3 +192,6 @@ pub use rfr_spike_hike::*;
 
 pub mod fmm_rfr_sv;
 pub use fmm_rfr_sv::*;
+
+pub mod qg2f_sv_cms_bermudan;
+pub use qg2f_sv_cms_bermudan::*;

@@ -1,3 +1,4 @@
+#![feature(portable_simd)]
 use ql_ad::Real;
 use ql_math::ou_moments::{decay_moment2, integrated_b_product};
 
@@ -27,6 +28,8 @@ pub mod fx_first_exit;
 pub use fx_first_exit::*;
 pub mod fx_slv_tarf_adi;
 pub use fx_slv_tarf_adi::*;
+pub mod fx_triangle_local_corr;
+pub use fx_triangle_local_corr::*;
 pub mod lsv_tarf_cross;
 pub use lsv_tarf_cross::*;
 pub mod mtm_reset_xccy_kiko_and_vol_weight;

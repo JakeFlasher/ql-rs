@@ -54,3 +54,6 @@ pub use simd_aad_basket_and_autocall::*;
 
 pub mod mlmc_greeks;
 pub use mlmc_greeks::*;
+
+pub mod mlqmc;
+pub use mlqmc::*;

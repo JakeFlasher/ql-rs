@@ -1,3 +1,4 @@
+#![feature(min_specialization, portable_simd)]
 use ql_ad::Real;
 pub trait LevyModel<T: Real> {
     /// Certify a point strictly inside the exponential-moment strip.
@@ -46,6 +47,7 @@ pub mod kou;
 pub mod merton;
 pub mod multi_asset_fourier;
 pub mod proj;
+pub mod time_changed_and_sato;
 pub mod vg;
 pub use cgmy::*;
 pub use cos::*;
@@ -54,4 +56,5 @@ pub use kou::*;
 pub use merton::*;
 pub use multi_asset_fourier::*;
 pub use proj::*;
+pub use time_changed_and_sato::*;
 pub use vg::*;
